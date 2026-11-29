@@ -50,8 +50,6 @@ struct AstcCandidate
 // and array-by-value copies across functions (prevents FXC/HLSLcc/DXC compile timeouts).
 static float g_AstcGrid0[ASTC_MAX_GRID];
 static float g_AstcGrid1[ASTC_MAX_GRID];
-static float g_AstcDecimNum[ASTC_MAX_GRID];
-static float g_AstcDecimDen[ASTC_MAX_GRID];
 #if !defined(ASTC_FAST_ONLY)
 static uint  g_AstcGridUq0[ASTC_MAX_GRID];
 static uint  g_AstcGridUq1[ASTC_MAX_GRID];
@@ -573,7 +571,7 @@ void AstcFitSubsetEndpoints(
     outE1 = e1;
 }
 
-// Projects block pixels onto (e0, e1) and decimates onto g_AstcGrid0 (gridW x gridH).
+// Projects block pixels onto (e0, e1) and decimates onto g_AstcGrid0 (gridW x gridH) using register-only Gather.
 void AstcComputeWeightGrid1P(
     uint baseX, uint baseY,
     uint effMode,
@@ -581,17 +579,7 @@ void AstcComputeWeightGrid1P(
     float4 e0, float4 e1,
     uint gridW, uint gridH)
 {
-    uint gridCount = gridW * gridH;
     bool exactGrid = (gridW == BLOCK_X && gridH == BLOCK_Y);
-    if (!exactGrid)
-    {
-        [loop] for (uint i = 0u; i < gridCount; ++i)
-        {
-            g_AstcDecimNum[i] = 0.0;
-            g_AstcDecimDen[i] = 0.0;
-        }
-    }
-
     float4 mask = AstcChannelMaskEx(effMode, excludedChannel);
     float4 dir = (e1 - e0) * mask;
     float dirLenSq = dot(dir, dir);
@@ -607,54 +595,78 @@ void AstcComputeWeightGrid1P(
     bool alphaWeightsRgbOnly = (mask.a == 0.0 && useAlphaW);
 #endif
 
-    [loop] for (uint y = 0u; y < BLOCK_Y; ++y)
+    if (exactGrid)
     {
-        [loop] for (uint x = 0u; x < BLOCK_X; ++x)
+        [loop] for (uint y = 0u; y < BLOCK_Y; ++y)
         {
-            float imp;
-            float4 p = AstcFetchWorkingPixel(baseX, baseY, x, y, effMode, imp);
-            float t;
-            if (useAlphaW)
+            uint rowOff = y * gridW;
+            [loop] for (uint x = 0u; x < BLOCK_X; ++x)
             {
-                float4 chImp = AstcGetChannelImp(effMode, imp);
-                float4 wDir = dir * chImp;
-                float denom = dot(wDir, dir);
-                t = (denom > 1e-6) ? saturate(dot((p - e0) * mask, wDir) / denom) : 0.0;
-            }
-            else
-            {
-                t = saturate(dot(p, scaledDir) + projBias);
-            }
-
-            if (exactGrid)
-            {
-                g_AstcGrid0[y * gridW + x] = t;
-            }
-            else
-            {
-                uint js, jt;
-                uint4 tw;
-                AstcComputeInfillTap(x, y, BLOCK_X, BLOCK_Y, gridW, gridH, js, jt, tw);
-                uint idx00 = jt * gridW + js;
-                float decW = alphaWeightsRgbOnly ? imp : 1.0;
-                float f00 = (float)tw.x * decW;
-                float f10 = (float)tw.y * decW;
-                float f01 = (float)tw.z * decW;
-                float f11 = (float)tw.w * decW;
-
-                g_AstcDecimNum[idx00] += f00 * t; g_AstcDecimDen[idx00] += f00;
-                if (tw.y > 0u) { g_AstcDecimNum[idx00 + 1u] += f10 * t;         g_AstcDecimDen[idx00 + 1u] += f10; }
-                if (tw.z > 0u) { g_AstcDecimNum[idx00 + gridW] += f01 * t;      g_AstcDecimDen[idx00 + gridW] += f01; }
-                if (tw.w > 0u) { g_AstcDecimNum[idx00 + gridW + 1u] += f11 * t; g_AstcDecimDen[idx00 + gridW + 1u] += f11; }
+                float imp;
+                float4 p = AstcFetchWorkingPixel(baseX, baseY, x, y, effMode, imp);
+                float t;
+                if (useAlphaW)
+                {
+                    float4 chImp = AstcGetChannelImp(effMode, imp);
+                    float4 wDir = dir * chImp;
+                    float denom = dot(wDir, dir);
+                    t = (denom > 1e-6) ? saturate(dot((p - e0) * mask, wDir) / denom) : 0.0;
+                }
+                else
+                {
+                    t = saturate(dot(p, scaledDir) + projBias);
+                }
+                g_AstcGrid0[rowOff + x] = t;
             }
         }
+        return;
     }
 
-    if (!exactGrid)
+    // Gather tent-kernel decimation (exact transpose of Khronos bilinear infill; zero local-memory scatter arrays).
+    float stepX = (float)(BLOCK_X - 1u) / (float)(gridW - 1u);
+    float stepY = (float)(BLOCK_Y - 1u) / (float)(gridH - 1u);
+    float invStepX = (float)(gridW - 1u) / (float)(BLOCK_X - 1u);
+    float invStepY = (float)(gridH - 1u) / (float)(BLOCK_Y - 1u);
+
+    [loop] for (uint gy = 0u; gy < gridH; ++gy)
     {
-        [loop] for (uint k = 0u; k < gridCount; ++k)
+        uint yStart = (gy == 0u) ? 0u : ((uint)floor((float)(gy - 1u) * stepY) + 1u);
+        uint yEnd   = (gy + 1u >= gridH) ? (BLOCK_Y - 1u) : min(BLOCK_Y - 1u, (uint)ceil((float)(gy + 1u) * stepY) - 1u);
+        uint gRow = gy * gridW;
+
+        [loop] for (uint gx = 0u; gx < gridW; ++gx)
         {
-            g_AstcGrid0[k] = (g_AstcDecimDen[k] > 1e-6) ? saturate(g_AstcDecimNum[k] / g_AstcDecimDen[k]) : 0.0;
+            uint xStart = (gx == 0u) ? 0u : ((uint)floor((float)(gx - 1u) * stepX) + 1u);
+            uint xEnd   = (gx + 1u >= gridW) ? (BLOCK_X - 1u) : min(BLOCK_X - 1u, (uint)ceil((float)(gx + 1u) * stepX) - 1u);
+
+            float num = 0.0;
+            float den = 0.0;
+            [loop] for (uint y = yStart; y <= yEnd; ++y)
+            {
+                float wy = max(0.0, 1.0 - abs((float)y * invStepY - (float)gy));
+                [loop] for (uint x = xStart; x <= xEnd; ++x)
+                {
+                    float wx = max(0.0, 1.0 - abs((float)x * invStepX - (float)gx));
+                    float imp;
+                    float4 p = AstcFetchWorkingPixel(baseX, baseY, x, y, effMode, imp);
+                    float t;
+                    if (useAlphaW)
+                    {
+                        float4 chImp = AstcGetChannelImp(effMode, imp);
+                        float4 wDir = dir * chImp;
+                        float denom = dot(wDir, dir);
+                        t = (denom > 1e-6) ? saturate(dot((p - e0) * mask, wDir) / denom) : 0.0;
+                    }
+                    else
+                    {
+                        t = saturate(dot(p, scaledDir) + projBias);
+                    }
+                    float fw = (wx * wy) * (alphaWeightsRgbOnly ? imp : 1.0);
+                    num += fw * t;
+                    den += fw;
+                }
+            }
+            g_AstcGrid0[gRow + gx] = (den > 1e-6) ? saturate(num / den) : 0.0;
         }
     }
 }
@@ -667,57 +679,65 @@ void AstcComputePlane1WeightGrid(
     float c0, float c1,
     uint gridW, uint gridH)
 {
-    uint gridCount = gridW * gridH;
-    [loop] for (uint i = 0u; i < ASTC_MAX_GRID_U; ++i)
-    {
-        g_AstcGrid1[i] = 0.0;
-        g_AstcDecimNum[i] = 0.0;
-        g_AstcDecimDen[i] = 0.0;
-    }
-
     float delta = c1 - c0;
     float invDelta = (abs(delta) > 1e-6) ? (1.0 / delta) : 0.0;
     bool exactGrid = (gridW == BLOCK_X && gridH == BLOCK_Y);
+#if defined(ASTC_HDR_VARIANT)
+    bool weightByAlpha = false;
+#else
     bool weightByAlpha = (plane1Channel < 3u && effMode == ASTC_EFF_LDR_RGBA && _AstcUseAlphaWeight != 0u);
+#endif
 
-    [loop] for (uint y = 0u; y < BLOCK_Y; ++y)
+    if (exactGrid)
     {
-        [loop] for (uint x = 0u; x < BLOCK_X; ++x)
+        [loop] for (uint y = 0u; y < BLOCK_Y; ++y)
         {
-            float imp;
-            float4 p = AstcFetchWorkingPixel(baseX, baseY, x, y, effMode, imp);
-            float pv = AstcGetChannel(p, plane1Channel);
-            float t = (abs(delta) > 1e-6) ? saturate((pv - c0) * invDelta) : 0.0;
-
-            if (exactGrid)
+            uint rowOff = y * gridW;
+            [loop] for (uint x = 0u; x < BLOCK_X; ++x)
             {
-                g_AstcGrid1[y * gridW + x] = t;
-            }
-            else
-            {
-                uint js, jt;
-                uint4 tw;
-                AstcComputeInfillTap(x, y, BLOCK_X, BLOCK_Y, gridW, gridH, js, jt, tw);
-                uint idx00 = jt * gridW + js;
-                float decW = weightByAlpha ? imp : 1.0;
-                float f00 = (float)tw.x * decW;
-                float f10 = (float)tw.y * decW;
-                float f01 = (float)tw.z * decW;
-                float f11 = (float)tw.w * decW;
-
-                g_AstcDecimNum[idx00] += f00 * t; g_AstcDecimDen[idx00] += f00;
-                if (tw.y > 0u) { g_AstcDecimNum[idx00 + 1u] += f10 * t;         g_AstcDecimDen[idx00 + 1u] += f10; }
-                if (tw.z > 0u) { g_AstcDecimNum[idx00 + gridW] += f01 * t;      g_AstcDecimDen[idx00 + gridW] += f01; }
-                if (tw.w > 0u) { g_AstcDecimNum[idx00 + gridW + 1u] += f11 * t; g_AstcDecimDen[idx00 + gridW + 1u] += f11; }
+                float imp;
+                float4 p = AstcFetchWorkingPixel(baseX, baseY, x, y, effMode, imp);
+                float pv = AstcGetChannel(p, plane1Channel);
+                g_AstcGrid1[rowOff + x] = saturate((pv - c0) * invDelta);
             }
         }
+        return;
     }
 
-    if (!exactGrid)
+    float stepX = (float)(BLOCK_X - 1u) / (float)(gridW - 1u);
+    float stepY = (float)(BLOCK_Y - 1u) / (float)(gridH - 1u);
+    float invStepX = (float)(gridW - 1u) / (float)(BLOCK_X - 1u);
+    float invStepY = (float)(gridH - 1u) / (float)(BLOCK_Y - 1u);
+
+    [loop] for (uint gy = 0u; gy < gridH; ++gy)
     {
-        [loop] for (uint k = 0u; k < gridCount; ++k)
+        uint yStart = (gy == 0u) ? 0u : ((uint)floor((float)(gy - 1u) * stepY) + 1u);
+        uint yEnd   = (gy + 1u >= gridH) ? (BLOCK_Y - 1u) : min(BLOCK_Y - 1u, (uint)ceil((float)(gy + 1u) * stepY) - 1u);
+        uint gRow = gy * gridW;
+
+        [loop] for (uint gx = 0u; gx < gridW; ++gx)
         {
-            g_AstcGrid1[k] = (g_AstcDecimDen[k] > 1e-6) ? saturate(g_AstcDecimNum[k] / g_AstcDecimDen[k]) : 0.0;
+            uint xStart = (gx == 0u) ? 0u : ((uint)floor((float)(gx - 1u) * stepX) + 1u);
+            uint xEnd   = (gx + 1u >= gridW) ? (BLOCK_X - 1u) : min(BLOCK_X - 1u, (uint)ceil((float)(gx + 1u) * stepX) - 1u);
+
+            float num = 0.0;
+            float den = 0.0;
+            [loop] for (uint y = yStart; y <= yEnd; ++y)
+            {
+                float wy = max(0.0, 1.0 - abs((float)y * invStepY - (float)gy));
+                [loop] for (uint x = xStart; x <= xEnd; ++x)
+                {
+                    float wx = max(0.0, 1.0 - abs((float)x * invStepX - (float)gx));
+                    float imp;
+                    float4 p = AstcFetchWorkingPixel(baseX, baseY, x, y, effMode, imp);
+                    float pv = AstcGetChannel(p, plane1Channel);
+                    float t = saturate((pv - c0) * invDelta);
+                    float fw = (wx * wy) * (weightByAlpha ? imp : 1.0);
+                    num += fw * t;
+                    den += fw;
+                }
+            }
+            g_AstcGrid1[gRow + gx] = (den > 1e-6) ? saturate(num / den) : 0.0;
         }
     }
 }
@@ -733,72 +753,121 @@ void AstcComputeWeightGrid2P(
     float4 e0_p1, float4 e1_p1,
     uint gridW, uint gridH)
 {
-    uint gridCount = gridW * gridH;
-    [loop] for (uint i = 0u; i < ASTC_MAX_GRID_U; ++i)
-    {
-        g_AstcGrid0[i] = 0.0;
-        g_AstcDecimNum[i] = 0.0;
-        g_AstcDecimDen[i] = 0.0;
-    }
-
     float4 mask = AstcChannelMaskEx(effMode, 4u);
     float4 dir0 = (e1_p0 - e0_p0) * mask;
     float4 dir1 = (e1_p1 - e0_p1) * mask;
+    float lenSq0 = dot(dir0, dir0);
+    float lenSq1 = dot(dir1, dir1);
+    float4 scaledDir0 = dir0 * ((lenSq0 > 1e-6) ? (1.0 / lenSq0) : 0.0);
+    float4 scaledDir1 = dir1 * ((lenSq1 > 1e-6) ? (1.0 / lenSq1) : 0.0);
+    float projBias0 = -dot(e0_p0, scaledDir0);
+    float projBias1 = -dot(e0_p1, scaledDir1);
+
+#if defined(ASTC_HDR_VARIANT)
+    bool useAlphaW = false;
+#else
+    bool useAlphaW = (effMode == ASTC_EFF_LDR_RGBA && _AstcUseAlphaWeight != 0u);
+#endif
 
     bool exactGrid = (gridW == BLOCK_X && gridH == BLOCK_Y);
     bool smallBlock = (BLOCK_X * BLOCK_Y) < 32u;
     AstcPart2Params p2 = AstcPreparePartition2(partSeed, smallBlock);
 
-    [loop] for (uint y = 0u; y < BLOCK_Y; ++y)
+    if (exactGrid)
     {
-        [loop] for (uint x = 0u; x < BLOCK_X; ++x)
+        [loop] for (uint y = 0u; y < BLOCK_Y; ++y)
         {
-            float imp;
-            float4 p = AstcFetchWorkingPixel(baseX, baseY, x, y, effMode, imp);
-            float4 chImp = AstcGetChannelImp(effMode, imp);
-            uint part = AstcEvalPartition2(p2, x, y);
-            float t;
-            if (part == 0u)
+            uint rowOff = y * gridW;
+            [loop] for (uint x = 0u; x < BLOCK_X; ++x)
             {
-                float4 wDir0 = dir0 * chImp;
-                float denom0 = dot(wDir0, dir0);
-                t = (denom0 > 1e-6) ? saturate(dot((p - e0_p0) * mask, wDir0) / denom0) : 0.0;
-            }
-            else
-            {
-                float4 wDir1 = dir1 * chImp;
-                float denom1 = dot(wDir1, dir1);
-                t = (denom1 > 1e-6) ? saturate(dot((p - e0_p1) * mask, wDir1) / denom1) : 0.0;
-            }
-
-            if (exactGrid)
-            {
-                g_AstcGrid0[y * gridW + x] = t;
-            }
-            else
-            {
-                uint js, jt;
-                uint4 tw;
-                AstcComputeInfillTap(x, y, BLOCK_X, BLOCK_Y, gridW, gridH, js, jt, tw);
-                uint idx00 = jt * gridW + js;
-                float f00 = (float)tw.x;
-                float f10 = (float)tw.y;
-                float f01 = (float)tw.z;
-                float f11 = (float)tw.w;
-
-                g_AstcDecimNum[idx00] += f00 * t; g_AstcDecimDen[idx00] += f00;
-                if (tw.y > 0u) { g_AstcDecimNum[idx00 + 1u] += f10 * t;         g_AstcDecimDen[idx00 + 1u] += f10; }
-                if (tw.z > 0u) { g_AstcDecimNum[idx00 + gridW] += f01 * t;      g_AstcDecimDen[idx00 + gridW] += f01; }
-                if (tw.w > 0u) { g_AstcDecimNum[idx00 + gridW + 1u] += f11 * t; g_AstcDecimDen[idx00 + gridW + 1u] += f11; }
+                float imp;
+                float4 p = AstcFetchWorkingPixel(baseX, baseY, x, y, effMode, imp);
+                uint part = AstcEvalPartition2(p2, x, y);
+                float t;
+                if (useAlphaW)
+                {
+                    float4 chImp = AstcGetChannelImp(effMode, imp);
+                    if (part == 0u)
+                    {
+                        float4 wDir0 = dir0 * chImp;
+                        float denom0 = dot(wDir0, dir0);
+                        t = (denom0 > 1e-6) ? saturate(dot((p - e0_p0) * mask, wDir0) / denom0) : 0.0;
+                    }
+                    else
+                    {
+                        float4 wDir1 = dir1 * chImp;
+                        float denom1 = dot(wDir1, dir1);
+                        t = (denom1 > 1e-6) ? saturate(dot((p - e0_p1) * mask, wDir1) / denom1) : 0.0;
+                    }
+                }
+                else
+                {
+                    t = (part == 0u)
+                        ? saturate(dot(p, scaledDir0) + projBias0)
+                        : saturate(dot(p, scaledDir1) + projBias1);
+                }
+                g_AstcGrid0[rowOff + x] = t;
             }
         }
+        return;
     }
 
-    if (!exactGrid)
+    float stepX = (float)(BLOCK_X - 1u) / (float)(gridW - 1u);
+    float stepY = (float)(BLOCK_Y - 1u) / (float)(gridH - 1u);
+    float invStepX = (float)(gridW - 1u) / (float)(BLOCK_X - 1u);
+    float invStepY = (float)(gridH - 1u) / (float)(BLOCK_Y - 1u);
+
+    [loop] for (uint gy = 0u; gy < gridH; ++gy)
     {
-        [loop] for (uint k = 0u; k < gridCount; ++k)
+        uint yStart = (gy == 0u) ? 0u : ((uint)floor((float)(gy - 1u) * stepY) + 1u);
+        uint yEnd   = (gy + 1u >= gridH) ? (BLOCK_Y - 1u) : min(BLOCK_Y - 1u, (uint)ceil((float)(gy + 1u) * stepY) - 1u);
+        uint gRow = gy * gridW;
+
+        [loop] for (uint gx = 0u; gx < gridW; ++gx)
         {
-            g_AstcGrid0[k] = (g_AstcDecimDen[k] > 1e-6) ? saturate(g_AstcDecimNum[k] / g_AstcDecimDen[k]) : 0.0;
+            uint xStart = (gx == 0u) ? 0u : ((uint)floor((float)(gx - 1u) * stepX) + 1u);
+            uint xEnd   = (gx + 1u >= gridW) ? (BLOCK_X - 1u) : min(BLOCK_X - 1u, (uint)ceil((float)(gx + 1u) * stepX) - 1u);
+
+            float num = 0.0;
+            float den = 0.0;
+            [loop] for (uint y = yStart; y <= yEnd; ++y)
+            {
+                float wy = max(0.0, 1.0 - abs((float)y * invStepY - (float)gy));
+                [loop] for (uint x = xStart; x <= xEnd; ++x)
+                {
+                    float wx = max(0.0, 1.0 - abs((float)x * invStepX - (float)gx));
+                    float imp;
+                    float4 p = AstcFetchWorkingPixel(baseX, baseY, x, y, effMode, imp);
+                    uint part = AstcEvalPartition2(p2, x, y);
+                    float t;
+                    if (useAlphaW)
+                    {
+                        float4 chImp = AstcGetChannelImp(effMode, imp);
+                        if (part == 0u)
+                        {
+                            float4 wDir0 = dir0 * chImp;
+                            float denom0 = dot(wDir0, dir0);
+                            t = (denom0 > 1e-6) ? saturate(dot((p - e0_p0) * mask, wDir0) / denom0) : 0.0;
+                        }
+                        else
+                        {
+                            float4 wDir1 = dir1 * chImp;
+                            float denom1 = dot(wDir1, dir1);
+                            t = (denom1 > 1e-6) ? saturate(dot((p - e0_p1) * mask, wDir1) / denom1) : 0.0;
+                        }
+                    }
+                    else
+                    {
+                        t = (part == 0u)
+                            ? saturate(dot(p, scaledDir0) + projBias0)
+                            : saturate(dot(p, scaledDir1) + projBias1);
+                    }
+                    float fw = wx * wy;
+                    num += fw * t;
+                    den += fw;
+                }
+            }
+            g_AstcGrid0[gRow + gx] = (den > 1e-6) ? saturate(num / den) : 0.0;
         }
     }
 }
@@ -836,11 +905,6 @@ float AstcEvalCandidateError(
     }
 
     uint gridCount = gridW * gridH;
-    [loop] for (uint i = 0u; i < ASTC_MAX_GRID_U; ++i)
-    {
-        g_AstcGridUq0[i] = 0u;
-        if (isDual) g_AstcGridUq1[i] = 0u;
-    }
     [loop] for (uint k = 0u; k < gridCount; ++k)
     {
         uint uq0;
@@ -1296,13 +1360,6 @@ uint4 AstcAssembleBlock(uint baseX, uint baseY, uint effMode, AstcCandidate c)
                 AstcComputePlane1WeightGrid(baseX, baseY, effMode, c.dualPlaneChannel, AstcGetChannel(uqE0, c.dualPlaneChannel), AstcGetChannel(uqE1, c.dualPlaneChannel), c.gridW, c.gridH);
             }
 
-#if !defined(ASTC_FAST_ONLY)
-            [loop] for (uint zi = 0u; zi < ASTC_MAX_GRID_U; ++zi)
-            {
-                g_AstcGridUq0[zi] = 0u;
-                if (isDual) g_AstcGridUq1[zi] = 0u;
-            }
-#endif
             [loop] for (uint k = 0u; k < gridCount; ++k)
             {
                 uint uq0;
@@ -1334,10 +1391,24 @@ uint4 AstcAssembleBlock(uint baseX, uint baseY, uint effMode, AstcCandidate c)
 #endif
         }
 
-        // Encode weights at bit 0 into wBuf, then reverse all 128 bits so weights sit at MSB descending.
-        uint4 wBuf = uint4(0u, 0u, 0u, 0u);
-        AstcEncodeBise(wBuf, 0u, c.wQuant, totalWeights);
-        block = AstcReverse128(wBuf);
+        // Fast direct MSB-descending weight packing when weight quant is pure power-of-2 (1..4 bits);
+        // otherwise pack via BISE at bit 0 and reverse all 128 bits.
+        uint wRange2, wBits2, wTrits2, wQuints2;
+        AstcGetQuantParams(c.wQuant, wRange2, wBits2, wTrits2, wQuints2);
+        if (wTrits2 == 0u && wQuints2 == 0u && wBits2 >= 1u && wBits2 <= 4u)
+        {
+            [loop] for (uint wi = 0u; wi < totalWeights; ++wi)
+            {
+                uint revW = AstcReverseSmallBits(g_AstcBiseVals[wi], wBits2);
+                AstcWriteBits128(block, 128u - (wi + 1u) * wBits2, wBits2, revW);
+            }
+        }
+        else
+        {
+            uint4 wBuf = uint4(0u, 0u, 0u, 0u);
+            AstcEncodeBise(wBuf, 0u, c.wQuant, totalWeights);
+            block = AstcReverse128(wBuf);
+        }
     }
 
     // Header: BlockMode (11 bits) + PartitionCount-1 (2 bits)

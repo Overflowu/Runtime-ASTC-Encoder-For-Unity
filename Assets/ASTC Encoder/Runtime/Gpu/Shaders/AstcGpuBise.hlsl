@@ -132,6 +132,7 @@ uint AstcPack3Quints(uint q0, uint q1, uint q2)
 }
 
 // Maps a monotonically ordered quantized level k in [0, range-1] to the ASTC BISE code.
+// Uses exact reciprocal multiplies for /3 and /5 (valid for all k < 256) to avoid GPU integer div/mod.
 uint AstcLinearToCode(uint k, uint q)
 {
     uint rangeVal, b, t, qu;
@@ -142,20 +143,21 @@ uint AstcLinearToCode(uint k, uint q)
     }
 
     uint halfR = rangeVal >> 1u;
-    uint baseVal = (t != 0u) ? 3u : 5u;
-    if (k < halfR)
+    uint val = (k < halfR) ? k : ((rangeVal - 1u) - k);
+    uint oddBit = (k < halfR) ? 0u : 1u;
+
+    uint m, d;
+    if (t != 0u)
     {
-        uint d = k % baseVal;
-        uint m = k / baseVal;
-        return (d << b) | (m << 1u);
+        m = (val * 0xAAABu) >> 17u;
+        d = val - m * 3u;
     }
     else
     {
-        uint rk = (rangeVal - 1u) - k;
-        uint d = rk % baseVal;
-        uint m = rk / baseVal;
-        return (d << b) | (m << 1u) | 1u;
+        m = (val * 0xCCCDu) >> 18u;
+        d = val - m * 5u;
     }
+    return (d << b) | (m << 1u) | oddBit;
 }
 
 // Exact Khronos ASTC color unquantization: BISE code v -> [0, 255].
@@ -341,6 +343,25 @@ uint AstcReverseSmallBits(uint v, uint b)
     return v & 1u;
 }
 
+// Compact 56-entry packed LUT for all non-power-of-2 ASTC weight quant modes (QUANT_3/5/6/10/12/20).
+// Each entry packs (code | (unquantizedWeight64 << 8)) in monotonic order of unquantized weight.
+static const uint kAstcWeightLut[56] =
+{
+    // QUANT_3 (offset 0, range 3)
+    0x0000u, 0x2001u, 0x4002u,
+    // QUANT_5 (offset 3, range 5)
+    0x0000u, 0x1001u, 0x2002u, 0x3003u, 0x4004u,
+    // QUANT_6 (offset 8, range 6)
+    0x0000u, 0x0C02u, 0x1904u, 0x2705u, 0x3403u, 0x4001u,
+    // QUANT_10 (offset 14, range 10)
+    0x0000u, 0x0702u, 0x0E04u, 0x1506u, 0x1C08u, 0x2409u, 0x2B07u, 0x3205u, 0x3903u, 0x4001u,
+    // QUANT_12 (offset 24, range 12)
+    0x0000u, 0x0504u, 0x0B08u, 0x1102u, 0x1706u, 0x1C0Au, 0x240Bu, 0x2907u, 0x2F03u, 0x3509u, 0x3B05u, 0x4001u,
+    // QUANT_20 (offset 36, range 20)
+    0x0000u, 0x0304u, 0x0608u, 0x090Cu, 0x0D10u, 0x1002u, 0x1306u, 0x170Au, 0x1A0Eu, 0x1D12u,
+    0x2313u, 0x260Fu, 0x290Bu, 0x2D07u, 0x3003u, 0x3311u, 0x370Du, 0x3A09u, 0x3D05u, 0x4001u
+};
+
 // Quantizes a normalized weight w01 in [0, 1] to the exact nearest BISE code and returns unquantized [0, 64].
 uint AstcQuantizeWeight(float w01, uint q, out uint unquantOut)
 {
@@ -348,42 +369,45 @@ uint AstcQuantizeWeight(float w01, uint q, out uint unquantOut)
     AstcGetQuantParams(q, rangeVal, b, t, qu);
 
     float sw = saturate(w01);
-    int maxK = (int)rangeVal - 1;
-    int kEst = clamp((int)floor(sw * (float)maxK + 0.5), 0, maxK);
+    uint maxK = rangeVal - 1u;
+    uint kEst = min((uint)floor(sw * (float)maxK + 0.5), maxK);
 
     // O(1) fast path for pure power-of-2 weight ranges (QUANT_2/4/8/16/32).
     if (t == 0u && qu == 0u)
     {
-        uint v = (uint)kEst;
         uint T;
-        if (b == 1u)      T = (v != 0u) ? 63u : 0u;
-        else if (b == 2u) T = v * 21u;
-        else if (b == 3u) T = (v << 3u) | v;
-        else if (b == 4u) T = (v << 2u) | (v >> 2u);
-        else              T = (v << 1u) | (v >> 4u);
+        if (b == 1u)      T = (kEst != 0u) ? 63u : 0u;
+        else if (b == 2u) T = kEst * 21u;
+        else if (b == 3u) T = (kEst << 3u) | kEst;
+        else if (b == 4u) T = (kEst << 2u) | (kEst >> 2u);
+        else              T = (kEst << 1u) | (kEst >> 4u);
         if (T > 32u) T += 1u;
         unquantOut = T;
-        return v;
+        return kEst;
     }
 
+    // O(1) exact LUT path for all trit/quint weight ranges (QUANT_3/5/6/10/12/20):
+    // because unquantized weights are strictly monotonic, checking kEst and 1 neighbor in the
+    // direction of (w64 - uqEst) guarantees the exact nearest BISE code with zero loops.
+    uint lutBase = (q == ASTC_QUANT_3)  ? 0u
+                 : (q == ASTC_QUANT_5)  ? 3u
+                 : (q == ASTC_QUANT_6)  ? 8u
+                 : (q == ASTC_QUANT_10) ? 14u
+                 : (q == ASTC_QUANT_12) ? 24u
+                                        : 36u;
+
+    uint e0 = kAstcWeightLut[lutBase + kEst];
+    uint uq0 = e0 >> 8u;
     float w64 = sw * 64.0;
-    uint bestCode = 0u;
-    uint bestUq = 0u;
-    float bestErr = 1e30;
+    float diff0 = w64 - (float)uq0;
 
-    [loop] for (int step = 0; step < 3; ++step)
-    {
-        int dk = (step == 0) ? 0 : ((step == 1) ? -1 : 1);
-        int k = kEst + dk;
-        if (k < 0 || k > maxK) continue;
-        uint code = AstcLinearToCode((uint)k, q);
-        uint uq = AstcUnquantizeWeight(code, q);
-        float err = abs((float)uq - w64);
-        if (err < bestErr) { bestErr = err; bestCode = code; bestUq = uq; }
-    }
+    uint kNbr = (diff0 > 0.0) ? min(kEst + 1u, maxK) : ((kEst > 0u) ? (kEst - 1u) : 0u);
+    uint e1 = kAstcWeightLut[lutBase + kNbr];
+    uint uq1 = e1 >> 8u;
 
-    unquantOut = bestUq;
-    return bestCode;
+    uint bestEntry = (abs(w64 - (float)uq1) < abs(diff0)) ? e1 : e0;
+    unquantOut = bestEntry >> 8u;
+    return bestEntry & 0xFFu;
 }
 
 // Writes up to 24 bits into a 128-bit block (little-endian uint4), branchless.

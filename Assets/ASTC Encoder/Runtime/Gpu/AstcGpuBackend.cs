@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -554,8 +555,95 @@ namespace Aperture.Astcenc.Runtime
             };
         }
 
+        private const int k_MaxPooledBuffers = 4;
+        private const int k_MinPooledBufferBlocks = 1024;
+        private static readonly List<ComputeBuffer> s_BufferPool = new List<ComputeBuffer>(k_MaxPooledBuffers);
+
+        private static int RoundUpBufferBlocks(int requiredBlocks)
+        {
+            int alloc = k_MinPooledBufferBlocks;
+            while (alloc < requiredBlocks && alloc < (1 << 29))
+                alloc <<= 1;
+            return Math.Max(alloc, requiredBlocks);
+        }
+
+        private static ComputeBuffer AcquireBlockBuffer(int requiredBlocks)
+        {
+            int bestIdx = -1;
+            int bestCount = int.MaxValue;
+            for (int i = s_BufferPool.Count - 1; i >= 0; i--)
+            {
+                ComputeBuffer candidate = s_BufferPool[i];
+                if (candidate == null || !candidate.IsValid())
+                {
+                    s_BufferPool.RemoveAt(i);
+                    continue;
+                }
+
+                if (candidate.count >= requiredBlocks && candidate.count < bestCount)
+                {
+                    bestCount = candidate.count;
+                    bestIdx = i;
+                }
+            }
+
+            if (bestIdx >= 0)
+            {
+                ComputeBuffer reused = s_BufferPool[bestIdx];
+                s_BufferPool.RemoveAt(bestIdx);
+                return reused;
+            }
+
+            int allocBlocks = RoundUpBufferBlocks(requiredBlocks);
+            return new ComputeBuffer(allocBlocks, k_BytesPerBlock, ComputeBufferType.Structured);
+        }
+
+        private static void ReturnBlockBuffer(ComputeBuffer buffer)
+        {
+            if (buffer == null)
+                return;
+
+            if (!buffer.IsValid())
+            {
+                buffer.Release();
+                return;
+            }
+
+            if (s_BufferPool.Count < k_MaxPooledBuffers)
+            {
+                s_BufferPool.Add(buffer);
+            }
+            else
+            {
+                // Evict the smallest pooled buffer if the returned buffer is larger (better reuse for high-res textures).
+                int smallestIdx = 0;
+                for (int i = 1; i < s_BufferPool.Count; i++)
+                {
+                    if (s_BufferPool[i].count < s_BufferPool[smallestIdx].count)
+                        smallestIdx = i;
+                }
+
+                if (buffer.count > s_BufferPool[smallestIdx].count)
+                {
+                    s_BufferPool[smallestIdx].Release();
+                    s_BufferPool[smallestIdx] = buffer;
+                }
+                else
+                {
+                    buffer.Release();
+                }
+            }
+        }
+
         internal static void ReleaseCache()
         {
+            for (int i = 0; i < s_BufferPool.Count; i++)
+            {
+                if (s_BufferPool[i] != null)
+                    s_BufferPool[i].Release();
+            }
+            s_BufferPool.Clear();
+
             s_Shader = null;
             s_ShaderLoadAttempted = false;
             s_KwHdrVariant = default;
@@ -651,7 +739,7 @@ namespace Aperture.Astcenc.Runtime
             bool useFloat16Mip = (isHdr || isSRGB) && textureType != TextureType.Normal;
             int mipKernel = textureType == TextureType.Normal ? s_MipKernelNormal : s_MipKernelColor;
 
-            var buffer = new ComputeBuffer(totalBlocks, k_BytesPerBlock, ComputeBufferType.Structured);
+            ComputeBuffer buffer = AcquireBlockBuffer(totalBlocks);
             RenderTexture prevMipRT = null;
             RenderTexture currMipRT = null;
             try
@@ -719,7 +807,7 @@ namespace Aperture.Astcenc.Runtime
             }
             catch
             {
-                buffer.Release();
+                ReturnBlockBuffer(buffer);
                 throw;
             }
             finally
@@ -771,7 +859,7 @@ namespace Aperture.Astcenc.Runtime
                 // Avoid LOH managed array allocation when AsyncGPUReadback is available.
                 if (SystemInfo.supportsAsyncGPUReadback)
                 {
-                    AsyncGPUReadbackRequest req = AsyncGPUReadback.Request(buffer);
+                    AsyncGPUReadbackRequest req = AsyncGPUReadback.Request(buffer, totalBytes, 0);
                     req.WaitForCompletion();
                     if (req.hasError)
                     {
@@ -799,7 +887,7 @@ namespace Aperture.Astcenc.Runtime
 
                 int totalBlocks = totalBytes / k_BytesPerBlock;
                 var blocks = new AstcBlock128[totalBlocks];
-                buffer.GetData(blocks);
+                buffer.GetData(blocks, 0, 0, totalBlocks);
 
                 IntPtr fallbackUnmanaged = Marshal.AllocHGlobal(totalBytes);
                 try
@@ -821,7 +909,7 @@ namespace Aperture.Astcenc.Runtime
             }
             finally
             {
-                buffer.Release();
+                ReturnBlockBuffer(buffer);
             }
         }
 
@@ -869,7 +957,7 @@ namespace Aperture.Astcenc.Runtime
 
             try
             {
-                AsyncGPUReadback.Request(buffer, request =>
+                AsyncGPUReadback.Request(buffer, totalBytes, 0, request =>
                 {
                     cancelReg.Dispose();
                     try
@@ -916,14 +1004,14 @@ namespace Aperture.Astcenc.Runtime
                     }
                     finally
                     {
-                        buffer.Release();
+                        ReturnBlockBuffer(buffer);
                     }
                 });
             }
             catch
             {
                 cancelReg.Dispose();
-                buffer.Release();
+                ReturnBlockBuffer(buffer);
                 throw;
             }
 
