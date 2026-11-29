@@ -49,6 +49,7 @@ namespace Aperture.Astcenc.Runtime
 
         private static ComputeShader s_Shader;
         private static bool s_ShaderLoadAttempted;
+        private static LocalKeyword s_KwHdrVariant;
         private static int[] s_TexKernels;
         private static int[] s_BufKernels;
         private static int[] s_TexFastKernels;
@@ -337,6 +338,8 @@ namespace Aperture.Astcenc.Runtime
                 return false;
             }
 
+            s_KwHdrVariant = new LocalKeyword(s_Shader, "ASTC_HDR_VARIANT");
+
             s_TexKernels = new int[6]
             {
                 s_Shader.FindKernel("EncodeTex4x4"),
@@ -555,6 +558,7 @@ namespace Aperture.Astcenc.Runtime
         {
             s_Shader = null;
             s_ShaderLoadAttempted = false;
+            s_KwHdrVariant = default;
             s_TexKernels = null;
             s_BufKernels = null;
             s_TexFastKernels = null;
@@ -569,6 +573,8 @@ namespace Aperture.Astcenc.Runtime
             int blockCountX, int blockCountY, int bufferBlockOffset,
             uint mode, bool isSRGB, bool useAlphaWeight, uint qualityTier)
         {
+            bool isHdrMode = mode == k_ModeHdrRgb || mode == k_ModeHdrRgba;
+            shader.SetKeyword(s_KwHdrVariant, isHdrMode);
             shader.SetInt(s_PropSrcWidth, srcWidth);
             shader.SetInt(s_PropSrcHeight, srcHeight);
             shader.SetInt(s_PropMipLevel, mipLevel);
@@ -588,6 +594,8 @@ namespace Aperture.Astcenc.Runtime
             int blockCountX, int blockCountY, int bufferBlockOffset,
             uint mode, bool isSRGB, bool useAlphaWeight, uint qualityTier)
         {
+            bool isHdrMode = mode == k_ModeHdrRgb || mode == k_ModeHdrRgba;
+            cmd.SetKeyword(shader, s_KwHdrVariant, isHdrMode);
             cmd.SetComputeIntParam(shader, s_PropSrcWidth, srcWidth);
             cmd.SetComputeIntParam(shader, s_PropSrcHeight, srcHeight);
             cmd.SetComputeIntParam(shader, s_PropMipLevel, mipLevel);

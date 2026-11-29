@@ -27,6 +27,8 @@ float3 AstcLinearToSRGB(float3 rgb)
     return lerp(hi, c * 12.92, float3(c <= 0.0031308));
 }
 
+#if defined(ASTC_HDR_VARIANT)
+
 // Exact Khronos ASTC float4 -> 16-bit LNS [0, 65535] conversion (branchless vectorized).
 // Negative values and NaNs clamp to 0; values >= 65536 clamp to 65535.
 float4 AstcFloatToLns4(float4 c)
@@ -375,6 +377,10 @@ void AstcQuantizeHdrAlphaEndpoints(
     uqA1Lns = (float)((uq1 & 0x7Fu) << 9u);
 }
 
+#endif // ASTC_HDR_VARIANT
+
+#if !defined(ASTC_FAST_ONLY)
+
 // ============================================================================
 // ASTC 2-Partition Procedural Hash (Khronos Spec Section 22.21)
 // ============================================================================
@@ -461,6 +467,8 @@ uint AstcSelectPartition2(uint seed, uint x, uint y, bool smallBlock)
 {
     return AstcEvalPartition2(AstcPreparePartition2(seed, smallBlock), x, y);
 }
+
+#endif // !ASTC_FAST_ONLY
 
 // ============================================================================
 // ASTC Hardware Bilinear Weight Grid Infill (Khronos Spec Section 22.17)

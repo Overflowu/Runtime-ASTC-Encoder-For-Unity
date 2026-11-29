@@ -289,6 +289,20 @@ uint AstcQuantizeColorRange(uint c8, uint q, bool min128, out uint unquantOut)
     int maxK = (int)rangeVal - 1;
     int kEst = clamp((int)floor((float)c8 * (float)maxK / 255.0 + 0.5), minK, maxK);
 
+    // O(1) fast path for pure power-of-2 quantization ranges (no trit/quint search loop or integer div/mod).
+    if (t == 0u && qu == 0u)
+    {
+        uint v = (uint)kEst;
+        uint r = v << (8u - b);
+        if (b < 8u) r |= v >> max((int)b * 2 - 8, 0);
+        if (b <= 3u)
+        {
+            r = (b == 3u) ? ((v << 5u) | (v << 2u) | (v >> 1u)) : ((b == 2u) ? (v * 85u) : (v * 255u));
+        }
+        unquantOut = r & 0xFFu;
+        return v;
+    }
+
     uint bestCode = 0u;
     uint bestUq = 0u;
     int bestErr = 10000;
@@ -318,16 +332,41 @@ uint AstcQuantizeColorMin128(uint c8, uint q, out uint unquantOut)
     return AstcQuantizeColorRange(c8, q, true, unquantOut);
 }
 
+// Reverses the lowest b bits (b in 1..4) of a power-of-2 weight code for direct MSB-descending packing.
+uint AstcReverseSmallBits(uint v, uint b)
+{
+    if (b == 2u) return ((v & 1u) << 1u) | (v >> 1u);
+    if (b == 3u) return ((v & 1u) << 2u) | (v & 2u) | (v >> 2u);
+    if (b == 4u) return ((v & 1u) << 3u) | ((v & 2u) << 1u) | ((v & 4u) >> 1u) | (v >> 3u);
+    return v & 1u;
+}
+
 // Quantizes a normalized weight w01 in [0, 1] to the exact nearest BISE code and returns unquantized [0, 64].
 uint AstcQuantizeWeight(float w01, uint q, out uint unquantOut)
 {
     uint rangeVal, b, t, qu;
     AstcGetQuantParams(q, rangeVal, b, t, qu);
 
-    float w64 = saturate(w01) * 64.0;
+    float sw = saturate(w01);
     int maxK = (int)rangeVal - 1;
-    int kEst = clamp((int)floor(saturate(w01) * (float)maxK + 0.5), 0, maxK);
+    int kEst = clamp((int)floor(sw * (float)maxK + 0.5), 0, maxK);
 
+    // O(1) fast path for pure power-of-2 weight ranges (QUANT_2/4/8/16/32).
+    if (t == 0u && qu == 0u)
+    {
+        uint v = (uint)kEst;
+        uint T;
+        if (b == 1u)      T = (v != 0u) ? 63u : 0u;
+        else if (b == 2u) T = v * 21u;
+        else if (b == 3u) T = (v << 3u) | v;
+        else if (b == 4u) T = (v << 2u) | (v >> 2u);
+        else              T = (v << 1u) | (v >> 4u);
+        if (T > 32u) T += 1u;
+        unquantOut = T;
+        return v;
+    }
+
+    float w64 = sw * 64.0;
     uint bestCode = 0u;
     uint bestUq = 0u;
     float bestErr = 1e30;
