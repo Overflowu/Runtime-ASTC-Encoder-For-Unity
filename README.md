@@ -6,7 +6,7 @@
 [![Unity Multi-Platform E2E](https://github.com/Overflowu/Runtime-ASTC-Encoder-For-Unity/actions/workflows/unity-multiplatform-e2e.yml/badge.svg)](https://github.com/Overflowu/Runtime-ASTC-Encoder-For-Unity/actions/workflows/unity-multiplatform-e2e.yml)
 [![Build Native Plugins](https://github.com/Overflowu/Runtime-ASTC-Encoder-For-Unity/actions/workflows/build-native-plugins.yml/badge.svg)](https://github.com/Overflowu/Runtime-ASTC-Encoder-For-Unity/actions/workflows/build-native-plugins.yml)
 ![Unity 2021.3+](https://img.shields.io/badge/Unity-2021.3%2B-black?logo=unity)
-![UPM v2.3.0](https://img.shields.io/badge/UPM-v2.3.0-blue)
+![UPM v2.3.1](https://img.shields.io/badge/UPM-v2.3.1-blue)
 ![astc-encoder v5.7.1](https://img.shields.io/badge/astc--encoder-v5.7.1-informational)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](Assets/ASTC%20Encoder/LICENSE.md)
 
@@ -45,10 +45,10 @@ A production-ready **runtime ASTC texture compression package** for Unity (`com.
 In Unity, open **Window → Package Manager → `+` → Add package from git URL...**:
 
 ```text
-https://github.com/Overflowu/Runtime-ASTC-Encoder-For-Unity.git?path=/Assets/ASTC%20Encoder#v2.3.0
+https://github.com/Overflowu/Runtime-ASTC-Encoder-For-Unity.git?path=/Assets/ASTC%20Encoder#v2.3.1
 ```
 
-*(Omit `#v2.3.0` to track the latest `master` branch.)*
+*(Omit `#v2.3.1` to track the latest `master` branch.)*
 
 ### Option 2: Local Clone / Direct Copy
 
