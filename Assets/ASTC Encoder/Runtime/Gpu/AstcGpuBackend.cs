@@ -53,6 +53,8 @@ namespace Aperture.Astcenc.Runtime
         private static LocalKeyword s_KwHdrVariant;
         private static int[] s_TexKernels;
         private static int[] s_BufKernels;
+        private static int[] s_TexMedKernels;
+        private static int[] s_BufMedKernels;
         private static int[] s_TexFastKernels;
         private static int[] s_BufFastKernels;
 
@@ -295,12 +297,16 @@ namespace Aperture.Astcenc.Runtime
 
         private static int GetTexKernel(int slot, uint qualityTier)
         {
-            return qualityTier == 0u ? s_TexFastKernels[slot] : s_TexKernels[slot];
+            if (qualityTier == 0u) return s_TexFastKernels[slot];
+            if (qualityTier == 1u) return s_TexMedKernels[slot];
+            return s_TexKernels[slot];
         }
 
         private static int GetBufKernel(int slot, uint qualityTier)
         {
-            return qualityTier == 0u ? s_BufFastKernels[slot] : s_BufKernels[slot];
+            if (qualityTier == 0u) return s_BufFastKernels[slot];
+            if (qualityTier == 1u) return s_BufMedKernels[slot];
+            return s_BufKernels[slot];
         }
 
         private static uint ResolveShaderMode(GraphicsFormat sourceFormat, TextureType textureType, out bool isSRGB, out bool isHdr)
@@ -361,6 +367,26 @@ namespace Aperture.Astcenc.Runtime
                 s_Shader.FindKernel("EncodeBuf12x12"),
             };
 
+            s_TexMedKernels = new int[6]
+            {
+                s_Shader.FindKernel("EncodeTex4x4Med"),
+                s_Shader.FindKernel("EncodeTex5x5Med"),
+                s_Shader.FindKernel("EncodeTex6x6Med"),
+                s_Shader.FindKernel("EncodeTex8x8Med"),
+                s_Shader.FindKernel("EncodeTex10x10Med"),
+                s_Shader.FindKernel("EncodeTex12x12Med"),
+            };
+
+            s_BufMedKernels = new int[6]
+            {
+                s_Shader.FindKernel("EncodeBuf4x4Med"),
+                s_Shader.FindKernel("EncodeBuf5x5Med"),
+                s_Shader.FindKernel("EncodeBuf6x6Med"),
+                s_Shader.FindKernel("EncodeBuf8x8Med"),
+                s_Shader.FindKernel("EncodeBuf10x10Med"),
+                s_Shader.FindKernel("EncodeBuf12x12Med"),
+            };
+
             s_TexFastKernels = new int[6]
             {
                 s_Shader.FindKernel("EncodeTex4x4Fast"),
@@ -413,7 +439,7 @@ namespace Aperture.Astcenc.Runtime
                 rt.Create();
                 buf = new ComputeBuffer(1, k_BytesPerBlock, ComputeBufferType.Structured);
 
-                // Warm up both Fast and Full kernels for Texture and Buffer outputs to prevent first-use PSO stalls.
+                // Warm up Fast, Medium, and Full kernels for Texture and Buffer outputs to prevent first-use PSO stalls.
                 int texFastKernel = s_TexFastKernels[slot];
                 s_Shader.SetTexture(texFastKernel, s_PropSourceTex, dummySrc);
                 s_Shader.SetTexture(texFastKernel, s_PropDestTex, rt);
@@ -426,16 +452,28 @@ namespace Aperture.Astcenc.Runtime
                 SetCommonUniforms(s_Shader, 4, 4, 0, 1, 1, 0, k_ModeLdrRgb, false, false, 0u);
                 s_Shader.Dispatch(bufFastKernel, 1, 1, 1);
 
+                int texMedKernel = s_TexMedKernels[slot];
+                s_Shader.SetTexture(texMedKernel, s_PropSourceTex, dummySrc);
+                s_Shader.SetTexture(texMedKernel, s_PropDestTex, rt);
+                SetCommonUniforms(s_Shader, 4, 4, 0, 1, 1, 0, k_ModeLdrRgb, false, false, 1u);
+                s_Shader.Dispatch(texMedKernel, 1, 1, 1);
+
+                int bufMedKernel = s_BufMedKernels[slot];
+                s_Shader.SetTexture(bufMedKernel, s_PropSourceTex, dummySrc);
+                s_Shader.SetBuffer(bufMedKernel, s_PropDestBuffer, buf);
+                SetCommonUniforms(s_Shader, 4, 4, 0, 1, 1, 0, k_ModeLdrRgb, false, false, 1u);
+                s_Shader.Dispatch(bufMedKernel, 1, 1, 1);
+
                 int texKernel = s_TexKernels[slot];
                 s_Shader.SetTexture(texKernel, s_PropSourceTex, dummySrc);
                 s_Shader.SetTexture(texKernel, s_PropDestTex, rt);
-                SetCommonUniforms(s_Shader, 4, 4, 0, 1, 1, 0, k_ModeLdrRgb, false, false, 1u);
+                SetCommonUniforms(s_Shader, 4, 4, 0, 1, 1, 0, k_ModeLdrRgb, false, false, 2u);
                 s_Shader.Dispatch(texKernel, 1, 1, 1);
 
                 int bufKernel = s_BufKernels[slot];
                 s_Shader.SetTexture(bufKernel, s_PropSourceTex, dummySrc);
                 s_Shader.SetBuffer(bufKernel, s_PropDestBuffer, buf);
-                SetCommonUniforms(s_Shader, 4, 4, 0, 1, 1, 0, k_ModeLdrRgb, false, false, 1u);
+                SetCommonUniforms(s_Shader, 4, 4, 0, 1, 1, 0, k_ModeLdrRgb, false, false, 2u);
                 s_Shader.Dispatch(bufKernel, 1, 1, 1);
 
                 if (EnsureMipShaderLoaded())
@@ -649,6 +687,8 @@ namespace Aperture.Astcenc.Runtime
             s_KwHdrVariant = default;
             s_TexKernels = null;
             s_BufKernels = null;
+            s_TexMedKernels = null;
+            s_BufMedKernels = null;
             s_TexFastKernels = null;
             s_BufFastKernels = null;
             s_MipShader = null;

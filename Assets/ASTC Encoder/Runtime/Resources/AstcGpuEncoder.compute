@@ -15,6 +15,20 @@
 #pragma kernel EncodeBuf10x10     ASTC_BLOCK_10X10
 #pragma kernel EncodeBuf12x12     ASTC_BLOCK_12X12
 
+#pragma kernel EncodeTex4x4Med    ASTC_BLOCK_4X4   ASTC_NO_2P
+#pragma kernel EncodeTex5x5Med    ASTC_BLOCK_5X5   ASTC_NO_2P
+#pragma kernel EncodeTex6x6Med    ASTC_BLOCK_6X6   ASTC_NO_2P
+#pragma kernel EncodeTex8x8Med    ASTC_BLOCK_8X8   ASTC_NO_2P
+#pragma kernel EncodeTex10x10Med  ASTC_BLOCK_10X10 ASTC_NO_2P
+#pragma kernel EncodeTex12x12Med  ASTC_BLOCK_12X12 ASTC_NO_2P
+
+#pragma kernel EncodeBuf4x4Med    ASTC_BLOCK_4X4   ASTC_NO_2P
+#pragma kernel EncodeBuf5x5Med    ASTC_BLOCK_5X5   ASTC_NO_2P
+#pragma kernel EncodeBuf6x6Med    ASTC_BLOCK_6X6   ASTC_NO_2P
+#pragma kernel EncodeBuf8x8Med    ASTC_BLOCK_8X8   ASTC_NO_2P
+#pragma kernel EncodeBuf10x10Med  ASTC_BLOCK_10X10 ASTC_NO_2P
+#pragma kernel EncodeBuf12x12Med  ASTC_BLOCK_12X12 ASTC_NO_2P
+
 #pragma kernel EncodeTex4x4Fast   ASTC_BLOCK_4X4   ASTC_FAST_ONLY
 #pragma kernel EncodeTex5x5Fast   ASTC_BLOCK_5X5   ASTC_FAST_ONLY
 #pragma kernel EncodeTex6x6Fast   ASTC_BLOCK_6X6   ASTC_FAST_ONLY
@@ -94,6 +108,20 @@ void DispatchToBuffer(uint3 id)
 [numthreads(8, 4, 1)] void EncodeBuf8x8(uint3 id : SV_DispatchThreadID)       { DispatchToBuffer(id); }
 [numthreads(8, 4, 1)] void EncodeBuf10x10(uint3 id : SV_DispatchThreadID)     { DispatchToBuffer(id); }
 [numthreads(8, 4, 1)] void EncodeBuf12x12(uint3 id : SV_DispatchThreadID)     { DispatchToBuffer(id); }
+
+[numthreads(8, 8, 1)] void EncodeTex4x4Med(uint3 id : SV_DispatchThreadID)    { DispatchToTexture(id); }
+[numthreads(8, 8, 1)] void EncodeTex5x5Med(uint3 id : SV_DispatchThreadID)    { DispatchToTexture(id); }
+[numthreads(8, 8, 1)] void EncodeTex6x6Med(uint3 id : SV_DispatchThreadID)    { DispatchToTexture(id); }
+[numthreads(8, 4, 1)] void EncodeTex8x8Med(uint3 id : SV_DispatchThreadID)    { DispatchToTexture(id); }
+[numthreads(8, 4, 1)] void EncodeTex10x10Med(uint3 id : SV_DispatchThreadID)  { DispatchToTexture(id); }
+[numthreads(8, 4, 1)] void EncodeTex12x12Med(uint3 id : SV_DispatchThreadID)  { DispatchToTexture(id); }
+
+[numthreads(8, 8, 1)] void EncodeBuf4x4Med(uint3 id : SV_DispatchThreadID)    { DispatchToBuffer(id); }
+[numthreads(8, 8, 1)] void EncodeBuf5x5Med(uint3 id : SV_DispatchThreadID)    { DispatchToBuffer(id); }
+[numthreads(8, 8, 1)] void EncodeBuf6x6Med(uint3 id : SV_DispatchThreadID)    { DispatchToBuffer(id); }
+[numthreads(8, 4, 1)] void EncodeBuf8x8Med(uint3 id : SV_DispatchThreadID)    { DispatchToBuffer(id); }
+[numthreads(8, 4, 1)] void EncodeBuf10x10Med(uint3 id : SV_DispatchThreadID)  { DispatchToBuffer(id); }
+[numthreads(8, 4, 1)] void EncodeBuf12x12Med(uint3 id : SV_DispatchThreadID)  { DispatchToBuffer(id); }
 
 [numthreads(8, 8, 1)] void EncodeTex4x4Fast(uint3 id : SV_DispatchThreadID)   { DispatchToTexture(id); }
 [numthreads(8, 8, 1)] void EncodeTex5x5Fast(uint3 id : SV_DispatchThreadID)   { DispatchToTexture(id); }

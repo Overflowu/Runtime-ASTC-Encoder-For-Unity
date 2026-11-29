@@ -379,7 +379,7 @@ void AstcQuantizeHdrAlphaEndpoints(
 
 #endif // ASTC_HDR_VARIANT
 
-#if !defined(ASTC_FAST_ONLY)
+#if !defined(ASTC_FAST_ONLY) && !defined(ASTC_NO_2P)
 
 // ============================================================================
 // ASTC 2-Partition Procedural Hash (Khronos Spec Section 22.21)
