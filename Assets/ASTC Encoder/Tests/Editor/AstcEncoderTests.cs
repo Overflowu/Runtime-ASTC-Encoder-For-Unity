@@ -1,10 +1,12 @@
 using System;
 using System.IO;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Aperture.Astcenc.Runtime;
 using NUnit.Framework;
+using UnityEditor;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 
@@ -146,6 +148,113 @@ namespace Aperture.Astcenc.Tests
 
             double psnr = ComputeRgba8Psnr(pixels, decoded);
             Assert.Greater(psnr, 32.0, $"Expected CPU ASTC 6x6 gradient PSNR > 32 dB, got {psnr:F2} dB");
+        }
+
+        [Test]
+        public void GpuWeightQuantization_PowerOfTwoModesChooseNearestDecodedValue()
+        {
+            int[][] decodedWeights =
+            {
+                new[] { 0, 64 },
+                new[] { 0, 21, 43, 64 },
+                new[] { 0, 9, 18, 27, 37, 46, 55, 64 },
+                new[] { 0, 4, 8, 12, 17, 21, 25, 29, 35, 39, 43, 47, 52, 56, 60, 64 },
+                new[] { 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30,
+                        34, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62, 64 },
+            };
+            const int samples = 1025;
+            uint[] results = RunGpuMathProbe("CheckWeightQuantization", samples * decodedWeights.Length, 17, decodedWeights.Length);
+            for (int mode = 0; mode < decodedWeights.Length; mode++)
+            {
+                int[] weights = decodedWeights[mode];
+                for (int sample = 0; sample < samples; sample++)
+                {
+                    uint result = results[mode * samples + sample];
+                    int code = (int)(result & 255u);
+                    int decoded = (int)(result >> 8);
+                    int bestError = int.MaxValue;
+                    foreach (int weight in weights)
+                        bestError = Math.Min(bestError, Math.Abs(sample - weight * 16));
+
+                    if (code >= weights.Length || weights[code] != decoded || Math.Abs(sample - decoded * 16) != bestError)
+                        Assert.Fail($"Invalid quantization: mode {weights.Length}, sample {sample}/1024, packed result {result:X8}");
+                }
+            }
+        }
+
+        [Test]
+        public void GpuWeightGather_MatchesIntegerInfillForSquareAndAnisotropicGrids()
+        {
+            const int texels = 144;
+            const int cases = 6 * 25;
+            uint[] results = RunGpuMathProbe("CheckGatherTaps", texels * cases, 9, cases);
+            for (int i = 0; i < results.Length; i++)
+                if (results[i] != 0u)
+                    Assert.Fail($"Gather mismatch: case {i / texels}, texel {i % texels}, error {results[i]}");
+        }
+
+        private static uint[] RunGpuMathProbe(string kernelName, int count, int groupsX, int groupsY)
+        {
+            if (!SystemInfo.supportsComputeShaders)
+                Assert.Ignore("GPU compute is required for the shader math probe.");
+
+            string path = AssetDatabase.GUIDToAssetPath("b7bcd59a372f42048c80eeb04c00f82b");
+            ComputeShader shader = AssetDatabase.LoadAssetAtPath<ComputeShader>(path);
+            Assert.IsNotNull(shader);
+            int kernel = shader.FindKernel(kernelName);
+            using var buffer = new ComputeBuffer(count, sizeof(uint));
+            shader.SetBuffer(kernel, "_Results", buffer);
+            shader.Dispatch(kernel, groupsX, groupsY, 1);
+            var results = new uint[count];
+            buffer.GetData(results);
+            return results;
+        }
+
+        [Test]
+        public void GpuBufferPool_EnforcesByteBudgetAndReleasesStaleRentals()
+        {
+            if (!SystemInfo.supportsComputeShaders)
+                Assert.Ignore("GPU compute buffer support is required.");
+
+            const BindingFlags flags = BindingFlags.Static | BindingFlags.NonPublic;
+            const int maxBlocks = (8 * 1024 * 1024) / 16;
+            Type backend = typeof(Encoder).Assembly.GetType("Aperture.Astcenc.Runtime.AstcGpuBackend", true);
+            MethodInfo acquire = backend.GetMethod("AcquireBlockBuffer", flags);
+            MethodInfo release = backend.GetMethod("ReturnBlockBuffer", flags);
+            FieldInfo generationField = backend.GetField("s_BufferPoolGeneration", flags);
+            ComputeBuffer Rent(int count) => (ComputeBuffer)acquire.Invoke(null, new object[] { count });
+            void Return(ComputeBuffer buffer, uint generation) => release.Invoke(null, new object[] { buffer, generation });
+
+            var buffers = new ComputeBuffer[5];
+            Encoder.ReleaseGpuCache();
+            try
+            {
+                uint generation = (uint)generationField.GetValue(null);
+                for (int i = 0; i < 3; i++)
+                    buffers[i] = Rent(maxBlocks);
+                buffers[3] = Rent(maxBlocks + 1);
+                Assert.AreEqual(maxBlocks + 1, buffers[3].count);
+                for (int i = 0; i < 4; i++)
+                    Return(buffers[i], generation);
+
+                Assert.IsTrue(buffers[0].IsValid() && buffers[1].IsValid());
+                Assert.IsFalse(buffers[2].IsValid(), "Third 8 MiB buffer must exceed the total budget.");
+                Assert.IsFalse(buffers[3].IsValid(), "Over-limit buffer must not be cached.");
+
+                buffers[4] = Rent(maxBlocks);
+                Assert.AreSame(buffers[1], buffers[4], "A current-generation rental should reuse the pool.");
+                Encoder.ReleaseGpuCache();
+                Assert.IsTrue(buffers[4].IsValid(), "Clearing idle buffers must not release an outstanding rental.");
+                Return(buffers[4], generation);
+                Assert.IsFalse(buffers[4].IsValid(), "Outstanding rentals from before a cache clear must be released on return.");
+            }
+            finally
+            {
+                Encoder.ReleaseGpuCache();
+                foreach (ComputeBuffer buffer in buffers)
+                    if (buffer != null && buffer.IsValid())
+                        buffer.Release();
+            }
         }
 
         [Test]

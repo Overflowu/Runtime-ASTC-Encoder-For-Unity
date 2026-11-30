@@ -211,6 +211,17 @@ uint AstcUnquantizeColor(uint v, uint q)
     return (A & 0x80u) | (T >> 2u);
 }
 
+uint AstcUnquantizePow2Weight(uint v, uint b)
+{
+    uint t;
+    if (b == 1u)      t = (v != 0u) ? 63u : 0u;
+    else if (b == 2u) t = v * 21u;
+    else if (b == 3u) t = (v << 3u) | v;
+    else if (b == 4u) t = (v << 2u) | (v >> 2u);
+    else              t = (v << 1u) | (v >> 4u);
+    return t + (t > 32u ? 1u : 0u);
+}
+
 // Exact Khronos ASTC weight unquantization: BISE code v -> [0, 64].
 uint AstcUnquantizeWeight(uint v, uint q)
 {
@@ -220,11 +231,7 @@ uint AstcUnquantizeWeight(uint v, uint q)
 
     if (t == 0u && qu == 0u)
     {
-        if (b == 1u)      T = (v != 0u) ? 63u : 0u;
-        else if (b == 2u) T = v * 21u;
-        else if (b == 3u) T = (v << 3u) | v;
-        else if (b == 4u) T = (v << 2u) | (v >> 2u);
-        else              T = (v << 1u) | (v >> 4u);
+        return AstcUnquantizePow2Weight(v, b);
     }
     else if (t != 0u)
     {
@@ -362,29 +369,40 @@ static const uint kAstcWeightLut[56] =
     0x2313u, 0x260Fu, 0x290Bu, 0x2D07u, 0x3003u, 0x3311u, 0x370Du, 0x3A09u, 0x3D05u, 0x4001u
 };
 
+uint AstcWeightNeighbor(uint k, uint maxK, float error)
+{
+    return (error > 0.0) ? min(k + 1u, maxK) : max(k, 1u) - 1u;
+}
+
+uint AstcQuantizePow2Weight(float w01, uint maxK, uint b, out uint unquantOut)
+{
+    float sw = saturate(w01);
+    uint k = min((uint)floor(sw * (float)maxK + 0.5), maxK);
+    uint uq = AstcUnquantizePow2Weight(k, b);
+    float target = sw * 64.0;
+    float error = target - (float)uq;
+
+    // Uniform rounding locates the candidates, but decoded weights are not uniformly spaced.
+    uint kNbr = AstcWeightNeighbor(k, maxK, error);
+    uint uqNbr = AstcUnquantizePow2Weight(kNbr, b);
+    bool useNeighbor = abs(target - (float)uqNbr) < abs(error);
+    unquantOut = useNeighbor ? uqNbr : uq;
+    return useNeighbor ? kNbr : k;
+}
+
 // Quantizes a normalized weight w01 in [0, 1] to the exact nearest BISE code and returns unquantized [0, 64].
 uint AstcQuantizeWeight(float w01, uint q, out uint unquantOut)
 {
     uint rangeVal, b, t, qu;
     AstcGetQuantParams(q, rangeVal, b, t, qu);
 
-    float sw = saturate(w01);
     uint maxK = rangeVal - 1u;
-    uint kEst = min((uint)floor(sw * (float)maxK + 0.5), maxK);
-
-    // O(1) fast path for pure power-of-2 weight ranges (QUANT_2/4/8/16/32).
     if (t == 0u && qu == 0u)
     {
-        uint T;
-        if (b == 1u)      T = (kEst != 0u) ? 63u : 0u;
-        else if (b == 2u) T = kEst * 21u;
-        else if (b == 3u) T = (kEst << 3u) | kEst;
-        else if (b == 4u) T = (kEst << 2u) | (kEst >> 2u);
-        else              T = (kEst << 1u) | (kEst >> 4u);
-        if (T > 32u) T += 1u;
-        unquantOut = T;
-        return kEst;
+        return AstcQuantizePow2Weight(w01, maxK, b, unquantOut);
     }
+    float sw = saturate(w01);
+    uint kEst = min((uint)floor(sw * (float)maxK + 0.5), maxK);
 
     // O(1) exact LUT path for all trit/quint weight ranges (QUANT_3/5/6/10/12/20):
     // because unquantized weights are strictly monotonic, checking kEst and 1 neighbor in the
@@ -401,7 +419,7 @@ uint AstcQuantizeWeight(float w01, uint q, out uint unquantOut)
     float w64 = sw * 64.0;
     float diff0 = w64 - (float)uq0;
 
-    uint kNbr = (diff0 > 0.0) ? min(kEst + 1u, maxK) : ((kEst > 0u) ? (kEst - 1u) : 0u);
+    uint kNbr = AstcWeightNeighbor(kEst, maxK, diff0);
     uint e1 = kAstcWeightLut[lutBase + kNbr];
     uint uq1 = e1 >> 8u;
 

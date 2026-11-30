@@ -640,31 +640,28 @@ void AstcComputeWeightGrid1P(
         return;
     }
 
-    // Gather tent-kernel decimation (exact transpose of Khronos bilinear infill; zero local-memory scatter arrays).
-    float stepX = (float)(BLOCK_X - 1u) / (float)(gridW - 1u);
-    float stepY = (float)(BLOCK_Y - 1u) / (float)(gridH - 1u);
-    float invStepX = (float)(gridW - 1u) / (float)(BLOCK_X - 1u);
-    float invStepY = (float)(gridH - 1u) / (float)(BLOCK_Y - 1u);
+    // Gather the decoder's integer taps without storing scatter accumulators.
+    uint scaleX = AstcInfillScale(BLOCK_X, gridW);
+    uint scaleY = AstcInfillScale(BLOCK_Y, gridH);
 
     [loop] for (uint gy = 0u; gy < gridH; ++gy)
     {
-        uint yStart = (gy == 0u) ? 0u : ((uint)floor((float)(gy - 1u) * stepY) + 1u);
-        uint yEnd   = (gy + 1u >= gridH) ? (BLOCK_Y - 1u) : min(BLOCK_Y - 1u, (uint)ceil((float)(gy + 1u) * stepY) - 1u);
+        uint2 ys = AstcGatherSpan(gy, scaleY, BLOCK_Y);
         uint gRow = gy * gridW;
 
         [loop] for (uint gx = 0u; gx < gridW; ++gx)
         {
-            uint xStart = (gx == 0u) ? 0u : ((uint)floor((float)(gx - 1u) * stepX) + 1u);
-            uint xEnd   = (gx + 1u >= gridW) ? (BLOCK_X - 1u) : min(BLOCK_X - 1u, (uint)ceil((float)(gx + 1u) * stepX) - 1u);
+            uint2 xs = AstcGatherSpan(gx, scaleX, BLOCK_X);
 
             float num = 0.0;
             float den = 0.0;
-            [loop] for (uint y = yStart; y <= yEnd; ++y)
+            [loop] for (uint y = ys.x; y <= ys.y; ++y)
             {
-                float wy = max(0.0, 1.0 - abs((float)y * invStepY - (float)gy));
-                [loop] for (uint x = xStart; x <= xEnd; ++x)
+                uint gt = AstcInfillCoord(y, scaleY);
+                [loop] for (uint x = xs.x; x <= xs.y; ++x)
                 {
-                    float wx = max(0.0, 1.0 - abs((float)x * invStepX - (float)gx));
+                    uint gs = AstcInfillCoord(x, scaleX);
+                    float tap = (float)AstcGatherTap(gs, gt, gx, gy);
                     float imp;
                     float4 p = AstcFetchWorkingPixel(baseX, baseY, x, y, effMode, imp);
                     float t;
@@ -679,7 +676,7 @@ void AstcComputeWeightGrid1P(
                     {
                         t = saturate(dot(p, scaledDir) + projBias);
                     }
-                    float fw = (wx * wy) * (alphaWeightsRgbOnly ? imp : 1.0);
+                    float fw = tap * (alphaWeightsRgbOnly ? imp : 1.0);
                     num += fw * t;
                     den += fw;
                 }
@@ -722,35 +719,32 @@ void AstcComputePlane1WeightGrid(
         return;
     }
 
-    float stepX = (float)(BLOCK_X - 1u) / (float)(gridW - 1u);
-    float stepY = (float)(BLOCK_Y - 1u) / (float)(gridH - 1u);
-    float invStepX = (float)(gridW - 1u) / (float)(BLOCK_X - 1u);
-    float invStepY = (float)(gridH - 1u) / (float)(BLOCK_Y - 1u);
+    uint scaleX = AstcInfillScale(BLOCK_X, gridW);
+    uint scaleY = AstcInfillScale(BLOCK_Y, gridH);
 
     [loop] for (uint gy = 0u; gy < gridH; ++gy)
     {
-        uint yStart = (gy == 0u) ? 0u : ((uint)floor((float)(gy - 1u) * stepY) + 1u);
-        uint yEnd   = (gy + 1u >= gridH) ? (BLOCK_Y - 1u) : min(BLOCK_Y - 1u, (uint)ceil((float)(gy + 1u) * stepY) - 1u);
+        uint2 ys = AstcGatherSpan(gy, scaleY, BLOCK_Y);
         uint gRow = gy * gridW;
 
         [loop] for (uint gx = 0u; gx < gridW; ++gx)
         {
-            uint xStart = (gx == 0u) ? 0u : ((uint)floor((float)(gx - 1u) * stepX) + 1u);
-            uint xEnd   = (gx + 1u >= gridW) ? (BLOCK_X - 1u) : min(BLOCK_X - 1u, (uint)ceil((float)(gx + 1u) * stepX) - 1u);
+            uint2 xs = AstcGatherSpan(gx, scaleX, BLOCK_X);
 
             float num = 0.0;
             float den = 0.0;
-            [loop] for (uint y = yStart; y <= yEnd; ++y)
+            [loop] for (uint y = ys.x; y <= ys.y; ++y)
             {
-                float wy = max(0.0, 1.0 - abs((float)y * invStepY - (float)gy));
-                [loop] for (uint x = xStart; x <= xEnd; ++x)
+                uint gt = AstcInfillCoord(y, scaleY);
+                [loop] for (uint x = xs.x; x <= xs.y; ++x)
                 {
-                    float wx = max(0.0, 1.0 - abs((float)x * invStepX - (float)gx));
+                    uint gs = AstcInfillCoord(x, scaleX);
+                    float tap = (float)AstcGatherTap(gs, gt, gx, gy);
                     float imp;
                     float4 p = AstcFetchWorkingPixel(baseX, baseY, x, y, effMode, imp);
                     float pv = AstcGetChannel(p, plane1Channel);
                     float t = saturate((pv - c0) * invDelta);
-                    float fw = (wx * wy) * (weightByAlpha ? imp : 1.0);
+                    float fw = tap * (weightByAlpha ? imp : 1.0);
                     num += fw * t;
                     den += fw;
                 }
@@ -831,30 +825,27 @@ void AstcComputeWeightGrid2P(
         return;
     }
 
-    float stepX = (float)(BLOCK_X - 1u) / (float)(gridW - 1u);
-    float stepY = (float)(BLOCK_Y - 1u) / (float)(gridH - 1u);
-    float invStepX = (float)(gridW - 1u) / (float)(BLOCK_X - 1u);
-    float invStepY = (float)(gridH - 1u) / (float)(BLOCK_Y - 1u);
+    uint scaleX = AstcInfillScale(BLOCK_X, gridW);
+    uint scaleY = AstcInfillScale(BLOCK_Y, gridH);
 
     [loop] for (uint gy = 0u; gy < gridH; ++gy)
     {
-        uint yStart = (gy == 0u) ? 0u : ((uint)floor((float)(gy - 1u) * stepY) + 1u);
-        uint yEnd   = (gy + 1u >= gridH) ? (BLOCK_Y - 1u) : min(BLOCK_Y - 1u, (uint)ceil((float)(gy + 1u) * stepY) - 1u);
+        uint2 ys = AstcGatherSpan(gy, scaleY, BLOCK_Y);
         uint gRow = gy * gridW;
 
         [loop] for (uint gx = 0u; gx < gridW; ++gx)
         {
-            uint xStart = (gx == 0u) ? 0u : ((uint)floor((float)(gx - 1u) * stepX) + 1u);
-            uint xEnd   = (gx + 1u >= gridW) ? (BLOCK_X - 1u) : min(BLOCK_X - 1u, (uint)ceil((float)(gx + 1u) * stepX) - 1u);
+            uint2 xs = AstcGatherSpan(gx, scaleX, BLOCK_X);
 
             float num = 0.0;
             float den = 0.0;
-            [loop] for (uint y = yStart; y <= yEnd; ++y)
+            [loop] for (uint y = ys.x; y <= ys.y; ++y)
             {
-                float wy = max(0.0, 1.0 - abs((float)y * invStepY - (float)gy));
-                [loop] for (uint x = xStart; x <= xEnd; ++x)
+                uint gt = AstcInfillCoord(y, scaleY);
+                [loop] for (uint x = xs.x; x <= xs.y; ++x)
                 {
-                    float wx = max(0.0, 1.0 - abs((float)x * invStepX - (float)gx));
+                    uint gs = AstcInfillCoord(x, scaleX);
+                    float tap = (float)AstcGatherTap(gs, gt, gx, gy);
                     float imp;
                     float4 p = AstcFetchWorkingPixel(baseX, baseY, x, y, effMode, imp);
                     uint part = AstcEvalPartition2(p2, x, y);
@@ -881,9 +872,8 @@ void AstcComputeWeightGrid2P(
                             ? saturate(dot(p, scaledDir0) + projBias0)
                             : saturate(dot(p, scaledDir1) + projBias1);
                     }
-                    float fw = wx * wy;
-                    num += fw * t;
-                    den += fw;
+                    num += tap * t;
+                    den += tap;
                 }
             }
             g_AstcGrid0[gRow + gx] = (den > 1e-6) ? saturate(num / den) : 0.0;
@@ -1333,7 +1323,6 @@ uint4 AstcAssembleBlock(uint baseX, uint baseY, uint effMode, AstcCandidate c)
             float invDirLenSq = (dirLenSq > 1e-6) ? (1.0 / dirLenSq) : 0.0;
             float4 scaledDir = dir * invDirLenSq;
             float projBias = -dot(uqE0, scaledDir);
-            float maxKf = (float)(wRange - 1u);
 #if defined(ASTC_HDR_VARIANT)
             bool useAlphaW = false;
 #else
@@ -1359,7 +1348,8 @@ uint4 AstcAssembleBlock(uint baseX, uint baseY, uint effMode, AstcCandidate c)
                         t = saturate(dot(p, scaledDir) + projBias);
                     }
 
-                    uint code = min((uint)floor(t * maxKf + 0.5), wRange - 1u);
+                    uint unusedWeight;
+                    uint code = AstcQuantizePow2Weight(t, wRange - 1u, wBits, unusedWeight);
                     uint revCode = AstcReverseSmallBits(code, wBits);
                     uint wIdx = wy * BLOCK_X + wx;
                     AstcWriteBits128(block, 128u - (wIdx + 1u) * wBits, wBits, revCode);
@@ -1938,11 +1928,10 @@ uint4 AstcEncodeBlock(uint blockXIdx, uint blockYIdx)
         p2Params.offA = 0u; p2Params.offB = 0u;
 #endif
 
-        // Conservative ~50 dB PSNR early-out threshold: if Stage 0 already achieves >= 50 dB, skip Dual-Plane / 2P.
-#if defined(ASTC_HDR_VARIANT)
-        float earlyOutErr = (hasAlpha ? 4.0 : 3.0) * (65535.0 * 65535.0 * 1e-5) * (float)(BLOCK_X * BLOCK_Y);
-#else
-        float earlyOutErr = (hasAlpha ? 2.6 : 2.0) * (float)(BLOCK_X * BLOCK_Y);
+#if defined(ASTC_NO_2P) && !defined(ASTC_HDR_VARIANT)
+        // Use the unweighted LDR working-space SSE, not a decoded-image PSNR guarantee.
+        bool canEarlyOut = !isNormal && (!hasAlpha || _AstcUseAlphaWeight == 0u);
+        float earlyOutErr = (hasAlpha ? 4.0 : 3.0) * (255.0 * 255.0 * 1e-5) * (float)(BLOCK_X * BLOCK_Y);
 #endif
 
         // Unified multi-stage candidate search: stage 0 = 1P, stage 1 = Dual-Plane, stage 2 = 2P (High quality).
@@ -1955,7 +1944,9 @@ uint4 AstcEncodeBlock(uint blockXIdx, uint blockYIdx)
         [loop] for (uint stage = 0u; stage < maxStage; ++stage)
         {
             if (stage == 0u && isNormal) continue;
-            if (stage >= 1u && !isNormal && best.error <= earlyOutErr) break;
+#if defined(ASTC_NO_2P) && !defined(ASTC_HDR_VARIANT)
+            if (stage == 1u && canEarlyOut && best.error <= earlyOutErr) break;
+#endif
 #if ASTC_ENABLE_2P
             if (stage == 2u && (isNormal || _AstcQuality < 2u)) continue;
 #endif

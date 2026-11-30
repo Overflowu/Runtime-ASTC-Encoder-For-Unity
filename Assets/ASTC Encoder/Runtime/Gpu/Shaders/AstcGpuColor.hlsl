@@ -474,6 +474,39 @@ uint AstcSelectPartition2(uint seed, uint x, uint y, bool smallBlock)
 // ASTC Hardware Bilinear Weight Grid Infill (Khronos Spec Section 22.17)
 // ============================================================================
 
+uint AstcInfillScale(uint blockSize, uint gridSize)
+{
+    return ((1024u + (blockSize >> 1u)) / (blockSize - 1u)) * (gridSize - 1u);
+}
+
+uint AstcInfillCoord(uint texel, uint scale)
+{
+    return (texel * scale + 32u) >> 6u;
+}
+
+uint4 AstcInfillWeights(uint s, uint t)
+{
+    uint fs = s & 15u;
+    uint ft = t & 15u;
+    uint w11 = (fs * ft + 8u) >> 4u;
+    return uint4(16u - fs - ft + w11, fs - w11, ft - w11, w11);
+}
+
+// Invert the rounded infill coordinate for the two cells adjacent to this grid node.
+uint2 AstcGatherSpan(uint node, uint scale, uint blockSize)
+{
+    uint lo = ((max(node, 1u) - 1u) << 10u) + 32u;
+    uint hi = ((node + 1u) << 10u) - 33u;
+    return uint2(node == 0u ? 0u : (lo + scale - 1u) / scale,
+                 min(blockSize - 1u, hi / scale));
+}
+
+uint AstcGatherTap(uint s, uint t, uint gx, uint gy)
+{
+    uint tap = (gy - (t >> 4u)) * 2u + (gx - (s >> 4u));
+    return AstcInfillWeights(s, t)[tap];
+}
+
 // Computes bilinear grid coordinates (js, jt) and 4 integer weights (w00, w10, w01, w11)
 // summing to 16 for texel (x, y) in a (blockX, blockY) block using a (gridW, gridH) weight grid.
 void AstcComputeInfillTap(
@@ -483,25 +516,12 @@ void AstcComputeInfillTap(
     out uint js, out uint jt,
     out uint4 tapWeights)
 {
-    uint ds = (1024u + (blockX >> 1u)) / (blockX - 1u);
-    uint dt = (1024u + (blockY >> 1u)) / (blockY - 1u);
-    uint cs = ds * x;
-    uint ct = dt * y;
-
-    uint gs = (cs * (gridW - 1u) + 32u) >> 6u;
-    uint gt = (ct * (gridH - 1u) + 32u) >> 6u;
+    uint gs = AstcInfillCoord(x, AstcInfillScale(blockX, gridW));
+    uint gt = AstcInfillCoord(y, AstcInfillScale(blockY, gridH));
 
     js = gs >> 4u;
     jt = gt >> 4u;
-    uint fs = gs & 15u;
-    uint ft = gt & 15u;
-
-    uint w11 = (fs * ft + 8u) >> 4u;
-    uint w10 = fs - w11;
-    uint w01 = ft - w11;
-    uint w00 = 16u - fs - ft + w11;
-
-    tapWeights = uint4(w00, w10, w01, w11);
+    tapWeights = AstcInfillWeights(gs, gt);
 }
 
 // Evaluates the exact ASTC hardware interpolated weight [0, 64] at texel (x, y)
