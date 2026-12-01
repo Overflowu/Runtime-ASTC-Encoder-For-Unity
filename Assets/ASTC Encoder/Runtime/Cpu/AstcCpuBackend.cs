@@ -68,12 +68,12 @@ namespace Aperture.Astcenc.Runtime
         {
             return quality switch
             {
-                CompressQuality.Fastest => 0.0f,
-                CompressQuality.Fast => 10.0f,
-                CompressQuality.Medium => 60.0f,
-                CompressQuality.Thorough => 98.0f,
-                CompressQuality.VeryThorough => 99.0f,
-                CompressQuality.Exhaustive => 100.0f,
+                AstcEnumValues.QualityFastest => 0.0f,
+                AstcEnumValues.QualityFast => 10.0f,
+                AstcEnumValues.QualityMedium => 60.0f,
+                AstcEnumValues.QualityThorough => 98.0f,
+                AstcEnumValues.QualityVeryThorough => 99.0f,
+                AstcEnumValues.QualityExhaustive => 100.0f,
                 _ => throw new ArgumentException("Unknown type of a CompressQuality:", nameof(quality)),
             };
         }

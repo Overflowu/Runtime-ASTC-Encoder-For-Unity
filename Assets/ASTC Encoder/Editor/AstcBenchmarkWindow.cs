@@ -56,8 +56,8 @@ namespace Aperture.Astcenc.Editor
 
         private Texture2D m_SourceTexture;
         private TextureType m_TextureType = TextureType.Default;
-        private BlockSize m_BlockSize = BlockSize.ASTC_6x6;
-        private CompressQuality m_Quality = CompressQuality.Fast;
+        private BlockSize m_BlockSize = AstcCompressOptions.Default.BlockSize;
+        private CompressQuality m_Quality = AstcCompressOptions.Default.Quality;
         private bool m_UseAlphaWeight;
         private bool m_UsePerceptual;
         private bool m_GenerateMipmaps;

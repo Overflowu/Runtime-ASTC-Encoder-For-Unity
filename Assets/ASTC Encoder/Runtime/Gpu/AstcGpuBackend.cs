@@ -19,22 +19,70 @@ namespace Aperture.Astcenc.Runtime
 
         private static readonly string[] s_LdrShaderNames =
         {
+#if ASTC_STRIP_4X4
+            null,
+#else
             "AstcGpuEncoder_4x4",
+#endif
+#if ASTC_STRIP_5X5
+            null,
+#else
             "AstcGpuEncoder_5x5",
+#endif
+#if ASTC_STRIP_6X6
+            null,
+#else
             "AstcGpuEncoder_6x6",
+#endif
+#if ASTC_STRIP_8X8
+            null,
+#else
             "AstcGpuEncoder_8x8",
+#endif
+#if ASTC_STRIP_10X10
+            null,
+#else
             "AstcGpuEncoder_10x10",
+#endif
+#if ASTC_STRIP_12X12
+            null,
+#else
             "AstcGpuEncoder_12x12",
+#endif
         };
 
         private static readonly string[] s_HdrShaderNames =
         {
+#if ASTC_STRIP_HDR || ASTC_STRIP_4X4
+            null,
+#else
             "AstcGpuEncoder_4x4_Hdr",
+#endif
+#if ASTC_STRIP_HDR || ASTC_STRIP_5X5
+            null,
+#else
             "AstcGpuEncoder_5x5_Hdr",
+#endif
+#if ASTC_STRIP_HDR || ASTC_STRIP_6X6
+            null,
+#else
             "AstcGpuEncoder_6x6_Hdr",
+#endif
+#if ASTC_STRIP_HDR || ASTC_STRIP_8X8
+            null,
+#else
             "AstcGpuEncoder_8x8_Hdr",
+#endif
+#if ASTC_STRIP_HDR || ASTC_STRIP_10X10
+            null,
+#else
             "AstcGpuEncoder_10x10_Hdr",
+#endif
+#if ASTC_STRIP_HDR || ASTC_STRIP_12X12
+            null,
+#else
             "AstcGpuEncoder_12x12_Hdr",
+#endif
         };
 
         private const uint k_ModeLdrRgb = 0u;
@@ -247,12 +295,12 @@ namespace Aperture.Astcenc.Runtime
             {
                 return blockSize switch
                 {
-                    BlockSize.ASTC_4x4 => GraphicsFormat.RGBA_ASTC4X4_UFloat,
-                    BlockSize.ASTC_5x5 => GraphicsFormat.RGBA_ASTC5X5_UFloat,
-                    BlockSize.ASTC_6x6 => GraphicsFormat.RGBA_ASTC6X6_UFloat,
-                    BlockSize.ASTC_8x8 => GraphicsFormat.RGBA_ASTC8X8_UFloat,
-                    BlockSize.ASTC_10x10 => GraphicsFormat.RGBA_ASTC10X10_UFloat,
-                    BlockSize.ASTC_12x12 => GraphicsFormat.RGBA_ASTC12X12_UFloat,
+                    AstcEnumValues.Block4x4 => GraphicsFormat.RGBA_ASTC4X4_UFloat,
+                    AstcEnumValues.Block5x5 => GraphicsFormat.RGBA_ASTC5X5_UFloat,
+                    AstcEnumValues.Block6x6 => GraphicsFormat.RGBA_ASTC6X6_UFloat,
+                    AstcEnumValues.Block8x8 => GraphicsFormat.RGBA_ASTC8X8_UFloat,
+                    AstcEnumValues.Block10x10 => GraphicsFormat.RGBA_ASTC10X10_UFloat,
+                    AstcEnumValues.Block12x12 => GraphicsFormat.RGBA_ASTC12X12_UFloat,
                     _ => throw new ArgumentException($"Unsupported ASTC block size: {blockSize}", nameof(blockSize)),
                 };
             }
@@ -261,24 +309,24 @@ namespace Aperture.Astcenc.Runtime
             {
                 return blockSize switch
                 {
-                    BlockSize.ASTC_4x4 => GraphicsFormat.RGBA_ASTC4X4_SRGB,
-                    BlockSize.ASTC_5x5 => GraphicsFormat.RGBA_ASTC5X5_SRGB,
-                    BlockSize.ASTC_6x6 => GraphicsFormat.RGBA_ASTC6X6_SRGB,
-                    BlockSize.ASTC_8x8 => GraphicsFormat.RGBA_ASTC8X8_SRGB,
-                    BlockSize.ASTC_10x10 => GraphicsFormat.RGBA_ASTC10X10_SRGB,
-                    BlockSize.ASTC_12x12 => GraphicsFormat.RGBA_ASTC12X12_SRGB,
+                    AstcEnumValues.Block4x4 => GraphicsFormat.RGBA_ASTC4X4_SRGB,
+                    AstcEnumValues.Block5x5 => GraphicsFormat.RGBA_ASTC5X5_SRGB,
+                    AstcEnumValues.Block6x6 => GraphicsFormat.RGBA_ASTC6X6_SRGB,
+                    AstcEnumValues.Block8x8 => GraphicsFormat.RGBA_ASTC8X8_SRGB,
+                    AstcEnumValues.Block10x10 => GraphicsFormat.RGBA_ASTC10X10_SRGB,
+                    AstcEnumValues.Block12x12 => GraphicsFormat.RGBA_ASTC12X12_SRGB,
                     _ => throw new ArgumentException($"Unsupported ASTC block size: {blockSize}", nameof(blockSize)),
                 };
             }
 
             return blockSize switch
             {
-                BlockSize.ASTC_4x4 => GraphicsFormat.RGBA_ASTC4X4_UNorm,
-                BlockSize.ASTC_5x5 => GraphicsFormat.RGBA_ASTC5X5_UNorm,
-                BlockSize.ASTC_6x6 => GraphicsFormat.RGBA_ASTC6X6_UNorm,
-                BlockSize.ASTC_8x8 => GraphicsFormat.RGBA_ASTC8X8_UNorm,
-                BlockSize.ASTC_10x10 => GraphicsFormat.RGBA_ASTC10X10_UNorm,
-                BlockSize.ASTC_12x12 => GraphicsFormat.RGBA_ASTC12X12_UNorm,
+                AstcEnumValues.Block4x4 => GraphicsFormat.RGBA_ASTC4X4_UNorm,
+                AstcEnumValues.Block5x5 => GraphicsFormat.RGBA_ASTC5X5_UNorm,
+                AstcEnumValues.Block6x6 => GraphicsFormat.RGBA_ASTC6X6_UNorm,
+                AstcEnumValues.Block8x8 => GraphicsFormat.RGBA_ASTC8X8_UNorm,
+                AstcEnumValues.Block10x10 => GraphicsFormat.RGBA_ASTC10X10_UNorm,
+                AstcEnumValues.Block12x12 => GraphicsFormat.RGBA_ASTC12X12_UNorm,
                 _ => throw new ArgumentException($"Unsupported ASTC block size: {blockSize}", nameof(blockSize)),
             };
         }
@@ -287,13 +335,27 @@ namespace Aperture.Astcenc.Runtime
         {
             return blockSize switch
             {
-                BlockSize.ASTC_4x4 => 0,
-                BlockSize.ASTC_5x5 => 1,
-                BlockSize.ASTC_6x6 => 2,
-                BlockSize.ASTC_8x8 => 3,
-                BlockSize.ASTC_10x10 => 4,
-                BlockSize.ASTC_12x12 => 5,
+                AstcEnumValues.Block4x4 => 0,
+                AstcEnumValues.Block5x5 => 1,
+                AstcEnumValues.Block6x6 => 2,
+                AstcEnumValues.Block8x8 => 3,
+                AstcEnumValues.Block10x10 => 4,
+                AstcEnumValues.Block12x12 => 5,
                 _ => -1,
+            };
+        }
+
+        private static BlockSize SlotToBlockSize(int slot)
+        {
+            return slot switch
+            {
+                0 => AstcEnumValues.Block4x4,
+                1 => AstcEnumValues.Block5x5,
+                2 => AstcEnumValues.Block6x6,
+                3 => AstcEnumValues.Block8x8,
+                4 => AstcEnumValues.Block10x10,
+                5 => AstcEnumValues.Block12x12,
+                _ => BlockSize.ASTC_None,
             };
         }
 
@@ -301,19 +363,19 @@ namespace Aperture.Astcenc.Runtime
         {
             return quality switch
             {
-                CompressQuality.Fastest => 0u,
-                CompressQuality.Fast => 0u,
-                CompressQuality.Medium => 1u,
-                CompressQuality.Thorough => 2u,
-                CompressQuality.VeryThorough => 2u,
-                CompressQuality.Exhaustive => 2u,
+                AstcEnumValues.QualityFastest => 0u,
+                AstcEnumValues.QualityFast => 0u,
+                AstcEnumValues.QualityMedium => 1u,
+                AstcEnumValues.QualityThorough => 2u,
+                AstcEnumValues.QualityVeryThorough => 2u,
+                AstcEnumValues.QualityExhaustive => 2u,
                 _ => 0u,
             };
         }
 
         private static int GetDispatchGroupsY(int blockCountY, BlockSize blockSize)
         {
-            return (blockSize == BlockSize.ASTC_8x8 || blockSize == BlockSize.ASTC_10x10 || blockSize == BlockSize.ASTC_12x12)
+            return (blockSize == AstcEnumValues.Block8x8 || blockSize == AstcEnumValues.Block10x10 || blockSize == AstcEnumValues.Block12x12)
                 ? (blockCountY + 3) >> 2
                 : (blockCountY + 7) >> 3;
         }
@@ -345,6 +407,29 @@ namespace Aperture.Astcenc.Runtime
             if (slot < 0 || slot >= 6)
                 return false;
 
+            BlockSize blockSize = SlotToBlockSize(slot);
+            if (!AstcStripConfig.IsBlockSizeEnabled(blockSize))
+            {
+                string def = AstcStripConfig.GetStripDefineForBlockSize(blockSize);
+                Debug.LogError($"ASTC block size '{blockSize}' is disabled by Scripting Define Symbol '{def}'.");
+                return false;
+            }
+
+            if (isHdr && !AstcStripConfig.IsHdrEnabled)
+            {
+                Debug.LogError($"ASTC HDR encoding is disabled by Scripting Define Symbol '{AstcStripConfig.DefineStripHdr}'.");
+                return false;
+            }
+
+            if (!AstcStripConfig.IsQualityTierEnabled(qualityTier))
+            {
+                string def = qualityTier == 0u ? AstcStripConfig.DefineStripFast
+                           : qualityTier == 1u ? AstcStripConfig.DefineStripMed
+                           : AstcStripConfig.DefineStripFull;
+                Debug.LogError($"ASTC quality tier {qualityTier} is disabled by Scripting Define Symbol '{def}'.");
+                return false;
+            }
+
             ComputeShader[] shaders = isHdr ? s_HdrShaders : s_LdrShaders;
             bool[] attempted = isHdr ? s_HdrLoadAttempted : s_LdrLoadAttempted;
             int[,] kernels = isHdr ? s_HdrKernels : s_LdrKernels;
@@ -356,6 +441,9 @@ namespace Aperture.Astcenc.Runtime
 
                 attempted[slot] = true;
                 string resourcePath = isHdr ? s_HdrShaderNames[slot] : s_LdrShaderNames[slot];
+                if (string.IsNullOrEmpty(resourcePath))
+                    return false;
+
                 ComputeShader loaded = Resources.Load<ComputeShader>(resourcePath);
                 if (loaded == null)
                 {
@@ -364,15 +452,15 @@ namespace Aperture.Astcenc.Runtime
                 }
 
                 shaders[slot] = loaded;
-                kernels[slot, 0] = loaded.FindKernel("EncodeFast");
-                kernels[slot, 1] = loaded.FindKernel("EncodeMed");
-                kernels[slot, 2] = loaded.FindKernel("EncodeFull");
+                kernels[slot, 0] = AstcStripConfig.IsFastQualityEnabled ? loaded.FindKernel("EncodeFast") : -1;
+                kernels[slot, 1] = AstcStripConfig.IsMediumQualityEnabled ? loaded.FindKernel("EncodeMed") : -1;
+                kernels[slot, 2] = AstcStripConfig.IsFullQualityEnabled ? loaded.FindKernel("EncodeFull") : -1;
             }
 
             shader = shaders[slot];
             int tierIdx = qualityTier == 0u ? 0 : (qualityTier == 1u ? 1 : 2);
             kernel = kernels[slot, tierIdx];
-            return true;
+            return kernel >= 0;
         }
 
         private static uint ResolveShaderMode(GraphicsFormat sourceFormat, TextureType textureType, out bool isSRGB, out bool isHdr)
@@ -411,6 +499,14 @@ namespace Aperture.Astcenc.Runtime
             if (!IsSupported)
                 return;
 
+            if (!AstcStripConfig.IsBlockSizeEnabled(blockSize))
+            {
+                string def = AstcStripConfig.GetStripDefineForBlockSize(blockSize);
+                if (def != null)
+                    Debug.LogError($"ASTC block size '{blockSize}' is disabled by Scripting Define Symbol '{def}'.");
+                return;
+            }
+
             int slot = BlockSizeToSlot(blockSize);
             if (slot < 0)
                 return;
@@ -427,9 +523,15 @@ namespace Aperture.Astcenc.Runtime
                 for (int variant = 0; variant < 2; variant++)
                 {
                     bool isHdr = variant == 0;
+                    if (isHdr && !AstcStripConfig.IsHdrEnabled)
+                        continue;
+
                     uint mode = isHdr ? k_ModeHdrRgb : k_ModeLdrRgb;
                     for (uint tier = 0u; tier <= 2u; tier++)
                     {
+                        if (!AstcStripConfig.IsQualityTierEnabled(tier))
+                            continue;
+
                         if (!TryGetEncoderShader(slot, isHdr, tier, out ComputeShader shader, out int kernel))
                             continue;
 
@@ -750,6 +852,9 @@ namespace Aperture.Astcenc.Runtime
                 return null;
 
             uint mode = ResolveShaderMode(source.graphicsFormat, textureType, out bool isSRGB, out bool isHdr);
+            if (!AstcStripConfig.ValidateEncodingArgsWithLog(blockSize, quality, isHdr))
+                return null;
+
             uint qualityTier = MapQualityTier(quality);
             if (!TryGetEncoderShader(slot, isHdr, qualityTier, out ComputeShader shader, out int kernel))
                 return null;
@@ -1140,6 +1245,9 @@ namespace Aperture.Astcenc.Runtime
                 throw new ArgumentOutOfRangeException(nameof(destY), destY, $"destY must be a non-negative multiple of {by} and fit within destination mip height {dstMipH}.");
 
             uint mode = ResolveShaderMode(source.graphicsFormat, textureType, out bool isSRGB, out bool isHdr);
+            if (!AstcStripConfig.ValidateEncodingArgs(blockSize, quality, isHdr, out string stripError))
+                throw new NotSupportedException(stripError);
+
             uint qualityTier = MapQualityTier(quality);
             if (!TryGetEncoderShader(slot, isHdr, qualityTier, out ComputeShader shader, out int kernel))
                 throw new InvalidOperationException($"Failed to load GPU ASTC encoder shader for block size {blockSize} (HDR={isHdr}).");
@@ -1198,7 +1306,10 @@ namespace Aperture.Astcenc.Runtime
                 return null;
             }
 
-            GraphicsFormat astcFormat = ResolveTargetAstcFormat(source.graphicsFormat, textureType, blockSize, out _, out _);
+            GraphicsFormat astcFormat = ResolveTargetAstcFormat(source.graphicsFormat, textureType, blockSize, out _, out bool isHdr);
+            if (!AstcStripConfig.ValidateEncodingArgsWithLog(blockSize, quality, isHdr))
+                return null;
+
             int mipCount = includeMipmaps ? Math.Max(1, source.mipmapCount) : 1;
             if (!CanUseDirectCopy(source.width, source.height, mipCount, blockSize, astcFormat))
             {
@@ -1255,7 +1366,9 @@ namespace Aperture.Astcenc.Runtime
                 return null;
             }
 
-            GraphicsFormat astcFormat = ResolveTargetAstcFormat(source.graphicsFormat, textureType, blockSize, out _, out _);
+            GraphicsFormat astcFormat = ResolveTargetAstcFormat(source.graphicsFormat, textureType, blockSize, out _, out bool isHdr);
+            if (!AstcStripConfig.ValidateEncodingArgsWithLog(blockSize, quality, isHdr))
+                return null;
             int mipCount = includeMipmaps ? Math.Max(1, source.mipmapCount) : 1;
             if (!CanUseDirectCopy(source.width, source.height, mipCount, blockSize, astcFormat))
             {
@@ -1425,7 +1538,10 @@ namespace Aperture.Astcenc.Runtime
                 return null;
             }
 
-            GraphicsFormat astcFormat = ResolveTargetAstcFormat(source.graphicsFormat, textureType, blockSize, out _, out _);
+            GraphicsFormat astcFormat = ResolveTargetAstcFormat(source.graphicsFormat, textureType, blockSize, out _, out bool isHdr);
+            if (!AstcStripConfig.ValidateEncodingArgsWithLog(blockSize, quality, isHdr))
+                return null;
+
             if (!Encoder.CanCreateAstcTexture(astcFormat))
             {
                 Debug.LogError($"ASTC texture format '{astcFormat}' is not supported on this device. Use CompressTexture or EncodeToASTC for raw ASTC data.");
@@ -1514,7 +1630,10 @@ namespace Aperture.Astcenc.Runtime
                 return null;
             }
 
-            GraphicsFormat astcFormat = ResolveTargetAstcFormat(source.graphicsFormat, textureType, blockSize, out _, out _);
+            GraphicsFormat astcFormat = ResolveTargetAstcFormat(source.graphicsFormat, textureType, blockSize, out _, out bool isHdr);
+            if (!AstcStripConfig.ValidateEncodingArgsWithLog(blockSize, quality, isHdr))
+                return null;
+
             if (!Encoder.CanCreateAstcTexture(astcFormat))
             {
                 Debug.LogError($"ASTC texture format '{astcFormat}' is not supported on this device. Use CompressTextureAsync or EncodeToASTCAsync for raw ASTC data.");
@@ -1582,7 +1701,10 @@ namespace Aperture.Astcenc.Runtime
                 return false;
             }
 
-            GraphicsFormat astcFormat = ResolveTargetAstcFormat(inputTexture.graphicsFormat, textureType, blockSize, out _, out _);
+            GraphicsFormat astcFormat = ResolveTargetAstcFormat(inputTexture.graphicsFormat, textureType, blockSize, out _, out bool isHdr);
+            if (!AstcStripConfig.ValidateEncodingArgsWithLog(blockSize, quality, isHdr))
+                return false;
+
             if (!Encoder.CanCreateAstcTexture(astcFormat))
             {
                 Debug.LogError($"ASTC texture format '{astcFormat}' is not supported on this device. Use CompressTexture or EncodeToASTC for raw ASTC data.");

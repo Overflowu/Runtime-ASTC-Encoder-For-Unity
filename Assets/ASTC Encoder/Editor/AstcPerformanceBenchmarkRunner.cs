@@ -170,6 +170,15 @@ namespace Aperture.Astcenc.Editor
             Debug.Log($"[ASTC Benchmark CLI] Completed {report.Results.Count} benchmarks. Output: {exportDir}\n{FormatMarkdownTable(report)}");
         }
 
+        // Raw enum values so Editor benchmark code compiles cleanly even when ASTC_STRIP_* defines mark public members obsolete.
+        private const BlockSize k_Block4x4 = (BlockSize)1;
+        private const BlockSize k_Block6x6 = (BlockSize)3;
+        private const BlockSize k_Block8x8 = (BlockSize)4;
+        private const BlockSize k_Block12x12 = (BlockSize)6;
+        private const CompressQuality k_QualityFast = (CompressQuality)1;
+        private const CompressQuality k_QualityMedium = (CompressQuality)2;
+        private const CompressQuality k_QualityThorough = (CompressQuality)3;
+
         public static AstcBenchmarkReport CreateEmptyReport()
         {
             return new AstcBenchmarkReport
@@ -219,7 +228,7 @@ namespace Aperture.Astcenc.Editor
             if (!Encoder.IsGpuSupported)
                 return results;
 
-            BlockSize[] blockSizes = { BlockSize.ASTC_4x4, BlockSize.ASTC_6x6, BlockSize.ASTC_8x8, BlockSize.ASTC_12x12 };
+            BlockSize[] blockSizes = { k_Block4x4, k_Block6x6, k_Block8x8, k_Block12x12 };
             foreach (BlockSize bs in blockSizes)
             {
                 Encoder.PreloadGpu(bs);
@@ -234,7 +243,7 @@ namespace Aperture.Astcenc.Editor
 
             try
             {
-                CompressQuality[] qualities512 = { CompressQuality.Fast, CompressQuality.Medium, CompressQuality.Thorough };
+                CompressQuality[] qualities512 = { k_QualityFast, k_QualityMedium, k_QualityThorough };
                 foreach (BlockSize bs in blockSizes)
                 {
                     foreach (CompressQuality q in qualities512)
@@ -264,7 +273,7 @@ namespace Aperture.Astcenc.Editor
                 }
 
                 // 2. 1024x1024 RGBA8 (Fast / Medium across 4x4, 6x6, 8x8, 12x12)
-                CompressQuality[] qualities1024 = { CompressQuality.Fast, CompressQuality.Medium };
+                CompressQuality[] qualities1024 = { k_QualityFast, k_QualityMedium };
                 foreach (BlockSize bs in blockSizes)
                 {
                     foreach (CompressQuality q in qualities1024)
@@ -297,8 +306,8 @@ namespace Aperture.Astcenc.Editor
                 {
                     var srgbOpt = AstcCompressOptions.Default;
                     srgbOpt.Backend = EncodeBackend.Gpu;
-                    srgbOpt.BlockSize = BlockSize.ASTC_6x6;
-                    srgbOpt.Quality = CompressQuality.Fast;
+                    srgbOpt.BlockSize = k_Block6x6;
+                    srgbOpt.Quality = k_QualityFast;
                     srgbOpt.IncludeMipmaps = false;
 
                     results.Add(AstcBenchmarkSampler.Measure(
@@ -319,8 +328,8 @@ namespace Aperture.Astcenc.Editor
 
                     var normOpt = AstcCompressOptions.NormalMap;
                     normOpt.Backend = EncodeBackend.Gpu;
-                    normOpt.BlockSize = BlockSize.ASTC_6x6;
-                    normOpt.Quality = CompressQuality.Medium;
+                    normOpt.BlockSize = k_Block6x6;
+                    normOpt.Quality = k_QualityMedium;
                     normOpt.IncludeMipmaps = false;
 
                     results.Add(AstcBenchmarkSampler.Measure(
@@ -341,8 +350,8 @@ namespace Aperture.Astcenc.Editor
 
                     var hdrOpt = AstcCompressOptions.Default;
                     hdrOpt.Backend = EncodeBackend.Gpu;
-                    hdrOpt.BlockSize = BlockSize.ASTC_6x6;
-                    hdrOpt.Quality = CompressQuality.Fast;
+                    hdrOpt.BlockSize = k_Block6x6;
+                    hdrOpt.Quality = k_QualityFast;
                     hdrOpt.IncludeMipmaps = false;
 
                     results.Add(AstcBenchmarkSampler.Measure(
@@ -363,8 +372,8 @@ namespace Aperture.Astcenc.Editor
 
                     var mipOpt = AstcCompressOptions.Default;
                     mipOpt.Backend = EncodeBackend.Gpu;
-                    mipOpt.BlockSize = BlockSize.ASTC_6x6;
-                    mipOpt.Quality = CompressQuality.Fast;
+                    mipOpt.BlockSize = k_Block6x6;
+                    mipOpt.Quality = k_QualityFast;
                     mipOpt.IncludeMipmaps = true;
                     mipOpt.GenerateMipmaps = true;
 
@@ -389,8 +398,8 @@ namespace Aperture.Astcenc.Editor
                     // Direct CopyTexture vs Readback fallback for CompressToTexture (aligned 4x4 mip0 vs non-aligned 6x6 mip0)
                     var direct4x4Opt = AstcCompressOptions.Default;
                     direct4x4Opt.Backend = EncodeBackend.Gpu;
-                    direct4x4Opt.BlockSize = BlockSize.ASTC_4x4;
-                    direct4x4Opt.Quality = CompressQuality.Fast;
+                    direct4x4Opt.BlockSize = k_Block4x4;
+                    direct4x4Opt.Quality = k_QualityFast;
                     direct4x4Opt.IncludeMipmaps = false;
 
                     results.Add(AstcBenchmarkSampler.Measure(
@@ -410,12 +419,12 @@ namespace Aperture.Astcenc.Editor
                             if (outTex != null) UnityEngine.Object.DestroyImmediate(outTex);
                             return ok;
                         },
-                        notes: Encoder.SupportsGpuDirectCopy(BlockSize.ASTC_4x4) ? "DirectCopy eligible" : "Readback fallback (no HW ASTC)"));
+                        notes: Encoder.SupportsGpuDirectCopy(k_Block4x4) ? "DirectCopy eligible" : "Readback fallback (no HW ASTC)"));
 
                     var fallback6x6Opt = AstcCompressOptions.Default;
                     fallback6x6Opt.Backend = EncodeBackend.Gpu;
-                    fallback6x6Opt.BlockSize = BlockSize.ASTC_6x6;
-                    fallback6x6Opt.Quality = CompressQuality.Fast;
+                    fallback6x6Opt.BlockSize = k_Block6x6;
+                    fallback6x6Opt.Quality = k_QualityFast;
                     fallback6x6Opt.IncludeMipmaps = false;
 
                     results.Add(AstcBenchmarkSampler.Measure(
@@ -459,8 +468,8 @@ namespace Aperture.Astcenc.Editor
             Texture2D tex512 = CreateProceduralColorTexture(512, 512, srgb: false, withAlpha: true, withMipmaps: false);
             try
             {
-                BlockSize[] blockSizes = { BlockSize.ASTC_4x4, BlockSize.ASTC_6x6, BlockSize.ASTC_8x8, BlockSize.ASTC_12x12 };
-                CompressQuality[] qualities = { CompressQuality.Fast, CompressQuality.Medium };
+                BlockSize[] blockSizes = { k_Block4x4, k_Block6x6, k_Block8x8, k_Block12x12 };
+                CompressQuality[] qualities = { k_QualityFast, k_QualityMedium };
                 int autoThreads = Math.Max(1, Math.Min(Environment.ProcessorCount, 4));
 
                 // 1. Cold (per-call AstcContext.Create) vs Warm (reused AstcContext)
@@ -528,8 +537,8 @@ namespace Aperture.Astcenc.Editor
                     using AstcContext ctx = AstcContext.Create(
                         tex512.graphicsFormat,
                         TextureType.Default,
-                        BlockSize.ASTC_6x6,
-                        CompressQuality.Fast,
+                        k_Block6x6,
+                        k_QualityFast,
                         threadCount: tc,
                         useUnityJobSystem: false);
 
@@ -557,8 +566,8 @@ namespace Aperture.Astcenc.Editor
                 using AstcContext jobCtx = AstcContext.Create(
                     tex512.graphicsFormat,
                     TextureType.Default,
-                    BlockSize.ASTC_6x6,
-                    CompressQuality.Fast,
+                    k_Block6x6,
+                    k_QualityFast,
                     threadCount: autoThreads,
                     useUnityJobSystem: true);
 
@@ -610,8 +619,8 @@ namespace Aperture.Astcenc.Editor
 
             var opt = AstcCompressOptions.Default;
             opt.Backend = EncodeBackend.Cpu;
-            opt.BlockSize = BlockSize.ASTC_6x6;
-            opt.Quality = CompressQuality.Fast;
+            opt.BlockSize = k_Block6x6;
+            opt.Quality = k_QualityFast;
             opt.ThreadCount = 0;
 
             results.Add(AstcBenchmarkSampler.Measure(
@@ -662,7 +671,7 @@ namespace Aperture.Astcenc.Editor
             Texture2D tex512 = CreateProceduralColorTexture(w, h, srgb: false, withAlpha: true, withMipmaps: false);
             try
             {
-                BlockSize[] blockSizes = { BlockSize.ASTC_4x4, BlockSize.ASTC_6x6, BlockSize.ASTC_8x8, BlockSize.ASTC_12x12 };
+                BlockSize[] blockSizes = { k_Block4x4, k_Block6x6, k_Block8x8, k_Block12x12 };
                 int multiThreads = Math.Max(1, Math.Min(Environment.ProcessorCount, 4));
 
                 foreach (BlockSize bs in blockSizes)
@@ -670,7 +679,7 @@ namespace Aperture.Astcenc.Editor
                     var opt = AstcCompressOptions.Default;
                     opt.Backend = EncodeBackend.Cpu;
                     opt.BlockSize = bs;
-                    opt.Quality = CompressQuality.Fast;
+                    opt.Quality = k_QualityFast;
                     opt.IncludeMipmaps = false;
 
                     using AstcRaw encoded = tex512.CompressTexture(opt);
@@ -737,8 +746,8 @@ namespace Aperture.Astcenc.Editor
             {
                 var opt = AstcCompressOptions.Default;
                 opt.Backend = Encoder.IsGpuSupported ? EncodeBackend.Gpu : EncodeBackend.Cpu;
-                opt.BlockSize = BlockSize.ASTC_6x6;
-                opt.Quality = CompressQuality.Fast;
+                opt.BlockSize = k_Block6x6;
+                opt.Quality = k_QualityFast;
                 opt.IncludeMipmaps = true;
 
                 using AstcRaw raw = tex512Mip.CompressTexture(opt);
@@ -838,8 +847,8 @@ namespace Aperture.Astcenc.Editor
 
                     var cpuOpt = AstcCompressOptions.Default;
                     cpuOpt.Backend = EncodeBackend.Cpu;
-                    cpuOpt.BlockSize = BlockSize.ASTC_6x6;
-                    cpuOpt.Quality = CompressQuality.Fast;
+                    cpuOpt.BlockSize = k_Block6x6;
+                    cpuOpt.Quality = k_QualityFast;
                     cpuOpt.IncludeMipmaps = false;
 
                     results.Add(AstcBenchmarkSampler.Measure(
@@ -878,7 +887,7 @@ namespace Aperture.Astcenc.Editor
 
                 if (Encoder.IsGpuSupported)
                 {
-                    Encoder.PreloadGpu(BlockSize.ASTC_4x4);
+                    Encoder.PreloadGpu(k_Block4x4);
                     using var gpuQueue = new AstcCompressionQueue
                     {
                         MaxGpuTexelsPerFrame = totalPixels
@@ -886,8 +895,8 @@ namespace Aperture.Astcenc.Editor
 
                     var gpuOpt = AstcCompressOptions.Default;
                     gpuOpt.Backend = EncodeBackend.Gpu;
-                    gpuOpt.BlockSize = BlockSize.ASTC_4x4;
-                    gpuOpt.Quality = CompressQuality.Fast;
+                    gpuOpt.BlockSize = k_Block4x4;
+                    gpuOpt.Quality = k_QualityFast;
                     gpuOpt.IncludeMipmaps = false;
 
                     results.Add(AstcBenchmarkSampler.Measure(

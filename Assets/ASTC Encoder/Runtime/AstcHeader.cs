@@ -110,12 +110,12 @@ namespace Aperture.Astcenc.Runtime
 
             switch (dimX)
             {
-                case 4: blockSize = BlockSize.ASTC_4x4; return true;
-                case 5: blockSize = BlockSize.ASTC_5x5; return true;
-                case 6: blockSize = BlockSize.ASTC_6x6; return true;
-                case 8: blockSize = BlockSize.ASTC_8x8; return true;
-                case 10: blockSize = BlockSize.ASTC_10x10; return true;
-                case 12: blockSize = BlockSize.ASTC_12x12; return true;
+                case 4: blockSize = AstcEnumValues.Block4x4; return true;
+                case 5: blockSize = AstcEnumValues.Block5x5; return true;
+                case 6: blockSize = AstcEnumValues.Block6x6; return true;
+                case 8: blockSize = AstcEnumValues.Block8x8; return true;
+                case 10: blockSize = AstcEnumValues.Block10x10; return true;
+                case 12: blockSize = AstcEnumValues.Block12x12; return true;
                 default: return false;
             }
         }
