@@ -20,12 +20,29 @@ public class Sample : MonoBehaviour
         if (inputTexture == null)
             return;
 
+        bool includeMips = inputTexture.mipmapCount > 1;
         outputTexture = inputTexture.CompressToTexture(
             TextureType.Default,
             blockSize,
             quality,
-            includeMipmaps: inputTexture.mipmapCount > 1,
+            includeMipmaps: includeMips,
             backend: backend);
+        if (outputTexture == null)
+        {
+            // Host GPU does not support hardware ASTC sampling (e.g., Windows desktop Editor):
+            // encode to KTX and load with automatic CPU software-decompression fallback for preview.
+            var options = AstcCompressOptions.Default;
+            options.TextureType = TextureType.Default;
+            options.BlockSize = blockSize;
+            options.Quality = quality;
+            options.IncludeMipmaps = includeMips;
+            options.Backend = backend;
+            byte[] ktxBytes = inputTexture.EncodeToKTX(options);
+            if (ktxBytes != null)
+            {
+                outputTexture = Encoder.LoadFromKTX(ktxBytes, makeNoLongerReadable: false, textureName: inputTexture.name);
+            }
+        }
         m_OwnsOutputTexture = outputTexture != null;
 
         byte[] fileData = inputTexture.EncodeToASTC(TextureType.Default, blockSize, quality, backend: backend);
