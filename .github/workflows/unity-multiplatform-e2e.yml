@@ -342,13 +342,13 @@ jobs:
             adb shell am start -n com.DefaultCompany.ASTCEncoder/com.unity3d.player.UnityPlayerActivity
             for i in $(seq 1 45); do
               LOGS="$(adb logcat -d -s Unity:V)"
-              if grep -q "ASTC_E2E_PASSED" <<< "${LOGS}"; then
-                echo "${LOGS}"
+              if printf '%s\n' "${LOGS}" | grep -q "ASTC_E2E_PASSED"; then
+                printf '%s\n' "${LOGS}"
                 echo "Android ARM64 E2E passed!"
                 exit 0
               fi
-              if grep -q "ASTC_E2E_FAILED" <<< "${LOGS}"; then
-                echo "${LOGS}"
+              if printf '%s\n' "${LOGS}" | grep -q "ASTC_E2E_FAILED"; then
+                printf '%s\n' "${LOGS}"
                 echo "ERROR: Android ARM64 E2E failed!" >&2
                 exit 1
               fi
