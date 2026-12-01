@@ -195,7 +195,7 @@ namespace Aperture.Astcenc.Tests
 
         private static uint[] RunGpuMathProbe(string kernelName, int count, int groupsX, int groupsY)
         {
-            if (!SystemInfo.supportsComputeShaders)
+            if (SystemInfo.graphicsDeviceType == UnityEngine.Rendering.GraphicsDeviceType.Null || !SystemInfo.supportsComputeShaders)
                 Assert.Ignore("GPU compute is required for the shader math probe.");
 
             string path = AssetDatabase.GUIDToAssetPath("b7bcd59a372f42048c80eeb04c00f82b");
