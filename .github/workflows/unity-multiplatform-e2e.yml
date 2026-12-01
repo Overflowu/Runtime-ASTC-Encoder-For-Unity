@@ -300,7 +300,7 @@ jobs:
   e2e-android:
     name: E2E Player (Android ARM64)
     needs: build-players
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - name: Download Android APK
         uses: actions/download-artifact@v4
@@ -320,14 +320,21 @@ jobs:
           unzip -l "${APK}" | grep "lib/arm64-v8a/libastcenc-neon-shared.so"
           unzip -l "${APK}" | grep "lib/arm64-v8a/libil2cpp.so"
 
+      - name: Enable KVM for Android Emulator
+        if: ${{ inputs.run_android_emulator != false }}
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
       - name: Run APK on Android ARM64 Emulator
         if: ${{ inputs.run_android_emulator != false }}
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 33
-          arch: arm64-v8a
-          target: default
-          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          arch: x86_64
+          target: google_apis
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot-save
           script: |
             adb logcat -c
             adb install -r "${APK_PATH}"
