@@ -331,11 +331,12 @@ jobs:
         if: ${{ inputs.run_android_emulator != false }}
         uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: 33
+          api-level: 35
           arch: x86_64
           target: google_apis
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot-save
           script: |
+            adb shell getprop ro.product.cpu.abilist
             adb logcat -c
             adb install -r "${APK_PATH}"
             adb shell am start -n com.DefaultCompany.ASTCEncoder/com.unity3d.player.UnityPlayerActivity
