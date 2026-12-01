@@ -943,8 +943,8 @@ float AstcEvalCandidateError(
         {
             float imp;
             float4 p = AstcFetchWorkingPixel(baseX, baseY, x, y, effMode, imp);
-            uint w0;
-            ASTC_EVAL_INFILL(g_AstcGrid, x, y, BLOCK_X, BLOCK_Y, gridW, gridH, w0);
+            uint w0, w1;
+            ASTC_EVAL_INFILL_PAIR(g_AstcGrid, isDual, x, y, BLOCK_X, BLOCK_Y, gridW, gridH, w0, w1);
 
             float4 recon;
 #if ASTC_ENABLE_2P
@@ -963,8 +963,6 @@ float AstcEvalCandidateError(
                 recon = lerp(uq0_p0, uq1_p0, (float)effW0 * (1.0 / 64.0));
                 if (isDual)
                 {
-                    uint w1;
-                    ASTC_EVAL_INFILL_SHIFT(g_AstcGrid, 8u, x, y, BLOCK_X, BLOCK_Y, gridW, gridH, w1);
                     uint effW1 = applySwap0 ? (64u - w1) : w1;
                     float p1Val = lerp(AstcGetChannel(uq0_p0, ccs), AstcGetChannel(uq1_p0, ccs), (float)effW1 * (1.0 / 64.0));
                     recon = AstcSetChannel(recon, ccs, p1Val);
@@ -1137,18 +1135,15 @@ bool AstcSolveRefitEndpoints(
             float imp;
             float4 p = AstcFetchWorkingPixel(baseX, baseY, x, y, effMode, imp);
             float4 chImp = AstcGetChannelImp(effMode, imp);
-            uint w0_64;
-            ASTC_EVAL_INFILL(g_AstcGrid, x, y, BLOCK_X, BLOCK_Y, gridW, gridH, w0_64);
+            uint w0_64, w1_64;
+            ASTC_EVAL_INFILL_PAIR(g_AstcGrid, isDualPlane, x, y, BLOCK_X, BLOCK_Y, gridW, gridH, w0_64, w1_64);
             float w0 = (float)w0_64 * (1.0 / 64.0);
             float omw0 = 1.0 - w0;
 
             float4 recon = lerp(curUqE0, curUqE1, w0);
-            float w1 = w0;
+            float w1 = (float)w1_64 * (1.0 / 64.0);
             if (isDualPlane)
             {
-                uint w1_64;
-                ASTC_EVAL_INFILL_SHIFT(g_AstcGrid, 8u, x, y, BLOCK_X, BLOCK_Y, gridW, gridH, w1_64);
-                w1 = (float)w1_64 * (1.0 / 64.0);
                 recon = AstcSetChannel(recon, ccs, lerp(AstcGetChannel(curUqE0, ccs), AstcGetChannel(curUqE1, ccs), w1));
             }
 
