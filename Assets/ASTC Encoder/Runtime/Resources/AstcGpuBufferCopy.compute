@@ -1,0 +1,18 @@
+#pragma kernel CopyTexToBuf
+
+Texture2D<uint4> _AstcSrcBlockTex;
+RWStructuredBuffer<uint4> _AstcDestBuffer;
+
+uint _AstcBlockCountX;
+uint _AstcBlockCountY;
+uint _AstcBufferBlockOffset;
+
+[numthreads(8, 8, 1)]
+void CopyTexToBuf(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _AstcBlockCountX || id.y >= _AstcBlockCountY)
+        return;
+
+    uint outIdx = _AstcBufferBlockOffset + id.y * _AstcBlockCountX + id.x;
+    _AstcDestBuffer[outIdx] = _AstcSrcBlockTex.Load(int3(id.xy, 0));
+}

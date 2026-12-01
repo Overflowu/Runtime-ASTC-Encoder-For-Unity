@@ -1,0 +1,9 @@
+#pragma kernel EncodeFull
+#pragma kernel EncodeMed  ASTC_NO_2P
+#pragma kernel EncodeFast ASTC_FAST_ONLY
+
+#define BLOCK_X 12
+#define BLOCK_Y 12
+#define ASTC_THREADS_Y 4
+
+#include "../Gpu/Shaders/AstcGpuEntry.hlsl"
