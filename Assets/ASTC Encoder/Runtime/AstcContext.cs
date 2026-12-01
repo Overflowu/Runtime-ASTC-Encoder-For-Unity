@@ -121,6 +121,12 @@ namespace Aperture.Astcenc.Runtime
                 return null;
             }
 
+            astcenc_profile profile = AstcCpuBackend.GetColorProfile(graphicsFormat, textureType);
+            if (!AstcStripConfig.ValidateEncodingArgsWithLog(blockSize, quality, profile == astcenc_profile.ASTCENC_PRF_HDR))
+            {
+                return null;
+            }
+
             if (!Encoder.GetBlockSize(blockSize, out uint blockX, out uint blockY, out uint blockZ))
             {
                 Debug.LogError("Unsupported ASTC block size: " + blockSize);
@@ -144,7 +150,6 @@ namespace Aperture.Astcenc.Runtime
                 : threadCount;
 
             float qualityValue = AstcCpuBackend.GetQualityValue(quality);
-            astcenc_profile profile = AstcCpuBackend.GetColorProfile(graphicsFormat, textureType);
             CodecFlags flags = AstcCpuBackend.GetFlags(textureType, graphicsFormat, useAlphaWeight, usePerceptual);
 
             astcenc_config config = new astcenc_config();
@@ -220,7 +225,7 @@ namespace Aperture.Astcenc.Runtime
                 return null;
             }
 
-            return new AstcContext(context, profile, blockSize, blockX, blockY, CompressQuality.Fastest, flags, resolvedThreads);
+            return new AstcContext(context, profile, blockSize, blockX, blockY, AstcEnumValues.QualityFastest, flags, resolvedThreads);
         }
 
         public void ThrowIfDisposed()

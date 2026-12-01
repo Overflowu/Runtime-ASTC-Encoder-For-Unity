@@ -2,6 +2,26 @@
 
 All notable changes to `com.aperture.astcenc` (Runtime ASTC Encoder for Unity) are documented in this file.
 
+## [2.3.2] - 2026-12-01
+
+### Added
+- **Unified CPU + GPU Feature & Shader Variant Stripping (`ASTC_STRIP_*`)**:
+  - Added Scripting Define Symbols across all three dimensions — Block Size (`ASTC_STRIP_4X4`..`ASTC_STRIP_12X12`), HDR (`ASTC_STRIP_HDR`), and Quality Tier (`ASTC_STRIP_FAST`, `ASTC_STRIP_MED`, `ASTC_STRIP_FULL`) — defaulting to all enabled when undefined.
+  - **C# Compile-Time Enforcement**: Stripped `BlockSize` and `CompressQuality` enum members are marked `[Obsolete(..., error: true)]` with stable explicit integer values so invalid calls fail at compile time (`CS0619`).
+  - **Unified Runtime Validation (`AstcStripConfig`)**: Both CPU (`AstcContext.Create`) and GPU (`AstcGpuBackend`) enforce identical stripping rules, with public runtime query helpers (`IsBlockSizeEnabled`, `IsQualityEnabled`, `IsHdrEnabled`).
+  - **Build-Time Compute Shader Stripper (`AstcComputeShaderStripper`)**: Implements `IPreprocessComputeShaders` to strip unused `AstcGpuEncoder_*` shaders and `EncodeFast` / `EncodeMed` / `EncodeFull` kernels during builds.
+  - **Editor Settings Window (`Window → ASTC Encoder → Shader & Feature Stripping`)**: Interactive UI with live variant count (`X / 36`), quick presets, and one-click Scripting Define Symbol management.
+
+### Changed & Optimized
+- **5x–6.5x Faster GPU Compute Shader Compilation with Zero Warnings**:
+  - Split the monolithic GPU compute encoder into 12 per-block LDR/HDR shaders (`AstcGpuEncoder_{4x4..12x12}{,_Hdr}.compute`) with unified texture output + `AstcGpuBufferCopy.compute`, removing `#pragma editor_sync_compilation`.
+  - Eliminated duplicate HLSL inlining, packed indexable temporary arrays, absorbed BISE scratch into `g_AstcGrid.w`, paired HDR pixel cache into `uint4` slots, unified HDR color quantization, and paired dual-plane infill tap evaluation.
+  - Reduced full multi-platform build shader compile times dramatically (Win64 `24m59s → 5m01s`, iOS `37m18s → 5m42s`, macOS `32m28s → 7m02s`, Linux64 `56m56s → 8m29s`, Android `55m50s → 8m57s`) with **0 shader warnings** (including 0 `X4714`) across all 5 platforms and zero runtime performance regression.
+
+### Fixed
+- Checked `SystemInfo.IsFormatSupported` in `Encoder.CanCreateAstcTexture` in the Unity Editor as well, preventing invalid ASTC texture creation on Editor GPUs lacking hardware ASTC support.
+- Initialized `unquantOut` in `AstcQuantizeWeight` to eliminate D3D11 FXC uninitialized-output warning.
+
 ## [2.3.1] - 2026-11-29
 
 ### Changed & Optimized

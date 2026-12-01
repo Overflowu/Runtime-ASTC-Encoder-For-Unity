@@ -6,7 +6,7 @@
 [![Unity Multi-Platform E2E](https://github.com/Overflowu/Runtime-ASTC-Encoder-For-Unity/actions/workflows/unity-multiplatform-e2e.yml/badge.svg)](https://github.com/Overflowu/Runtime-ASTC-Encoder-For-Unity/actions/workflows/unity-multiplatform-e2e.yml)
 [![Build Native Plugins](https://github.com/Overflowu/Runtime-ASTC-Encoder-For-Unity/actions/workflows/build-native-plugins.yml/badge.svg)](https://github.com/Overflowu/Runtime-ASTC-Encoder-For-Unity/actions/workflows/build-native-plugins.yml)
 ![Unity 2021.3+](https://img.shields.io/badge/Unity-2021.3%2B-black?logo=unity)
-![UPM v2.3.1](https://img.shields.io/badge/UPM-v2.3.1-blue)
+![UPM v2.3.2](https://img.shields.io/badge/UPM-v2.3.2-blue)
 ![astc-encoder v5.7.1](https://img.shields.io/badge/astc--encoder-v5.7.1-informational)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](Assets/ASTC%20Encoder/LICENSE.md)
 
@@ -45,10 +45,10 @@
 在 Unity 中打开 **Window → Package Manager → `+` → Add package from git URL...**：
 
 ```text
-https://github.com/Overflowu/Runtime-ASTC-Encoder-For-Unity.git?path=/Assets/ASTC%20Encoder#v2.3.1
+https://github.com/Overflowu/Runtime-ASTC-Encoder-For-Unity.git?path=/Assets/ASTC%20Encoder#v2.3.2
 ```
 
-*（去掉 `#v2.3.1` 可直接跟踪 `master` 分支最新提交。）*
+*（去掉 `#v2.3.2` 可直接跟踪 `master` 分支最新提交。）*
 
 ### 方式二：本地克隆 / 直接拷贝
 

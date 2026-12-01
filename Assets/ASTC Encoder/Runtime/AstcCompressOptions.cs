@@ -67,8 +67,8 @@ namespace Aperture.Astcenc.Runtime
         public static AstcCompressOptions Default => new AstcCompressOptions
         {
             TextureType = TextureType.Default,
-            BlockSize = BlockSize.ASTC_6x6,
-            Quality = CompressQuality.Fast,
+            BlockSize = AstcEnumValues.DefaultBlockSize,
+            Quality = AstcEnumValues.DefaultFastQuality,
             Backend = EncodeBackend.Auto,
             ThreadCount = 0,
             UseAlphaWeight = false,
@@ -84,8 +84,8 @@ namespace Aperture.Astcenc.Runtime
         public static AstcCompressOptions NormalMap => new AstcCompressOptions
         {
             TextureType = TextureType.Normal,
-            BlockSize = BlockSize.ASTC_6x6,
-            Quality = CompressQuality.Fast,
+            BlockSize = AstcEnumValues.DefaultBlockSize,
+            Quality = AstcEnumValues.DefaultFastQuality,
             Backend = EncodeBackend.Auto,
             ThreadCount = 0,
             UseAlphaWeight = false,
@@ -101,8 +101,8 @@ namespace Aperture.Astcenc.Runtime
         public static AstcCompressOptions Transparent => new AstcCompressOptions
         {
             TextureType = TextureType.Default,
-            BlockSize = BlockSize.ASTC_6x6,
-            Quality = CompressQuality.Fast,
+            BlockSize = AstcEnumValues.DefaultBlockSize,
+            Quality = AstcEnumValues.DefaultFastQuality,
             Backend = EncodeBackend.Auto,
             ThreadCount = 0,
             UseAlphaWeight = true,

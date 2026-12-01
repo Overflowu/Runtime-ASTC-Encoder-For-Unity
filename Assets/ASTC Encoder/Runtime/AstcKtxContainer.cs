@@ -371,26 +371,26 @@ namespace Aperture.Astcenc.Runtime
             isHdr = false;
             switch (format)
             {
-                case GraphicsFormat.RGBA_ASTC4X4_UNorm:   glInternal = k_GlAstc4x4Rgba;   blockSize = BlockSize.ASTC_4x4;   return true;
-                case GraphicsFormat.RGBA_ASTC5X5_UNorm:   glInternal = k_GlAstc5x5Rgba;   blockSize = BlockSize.ASTC_5x5;   return true;
-                case GraphicsFormat.RGBA_ASTC6X6_UNorm:   glInternal = k_GlAstc6x6Rgba;   blockSize = BlockSize.ASTC_6x6;   return true;
-                case GraphicsFormat.RGBA_ASTC8X8_UNorm:   glInternal = k_GlAstc8x8Rgba;   blockSize = BlockSize.ASTC_8x8;   return true;
-                case GraphicsFormat.RGBA_ASTC10X10_UNorm: glInternal = k_GlAstc10x10Rgba; blockSize = BlockSize.ASTC_10x10; return true;
-                case GraphicsFormat.RGBA_ASTC12X12_UNorm: glInternal = k_GlAstc12x12Rgba; blockSize = BlockSize.ASTC_12x12; return true;
+                case GraphicsFormat.RGBA_ASTC4X4_UNorm:   glInternal = k_GlAstc4x4Rgba;   blockSize = AstcEnumValues.Block4x4;   return true;
+                case GraphicsFormat.RGBA_ASTC5X5_UNorm:   glInternal = k_GlAstc5x5Rgba;   blockSize = AstcEnumValues.Block5x5;   return true;
+                case GraphicsFormat.RGBA_ASTC6X6_UNorm:   glInternal = k_GlAstc6x6Rgba;   blockSize = AstcEnumValues.Block6x6;   return true;
+                case GraphicsFormat.RGBA_ASTC8X8_UNorm:   glInternal = k_GlAstc8x8Rgba;   blockSize = AstcEnumValues.Block8x8;   return true;
+                case GraphicsFormat.RGBA_ASTC10X10_UNorm: glInternal = k_GlAstc10x10Rgba; blockSize = AstcEnumValues.Block10x10; return true;
+                case GraphicsFormat.RGBA_ASTC12X12_UNorm: glInternal = k_GlAstc12x12Rgba; blockSize = AstcEnumValues.Block12x12; return true;
 
-                case GraphicsFormat.RGBA_ASTC4X4_SRGB:    glInternal = k_GlAstc4x4Srgb;   blockSize = BlockSize.ASTC_4x4;   return true;
-                case GraphicsFormat.RGBA_ASTC5X5_SRGB:    glInternal = k_GlAstc5x5Srgb;   blockSize = BlockSize.ASTC_5x5;   return true;
-                case GraphicsFormat.RGBA_ASTC6X6_SRGB:    glInternal = k_GlAstc6x6Srgb;   blockSize = BlockSize.ASTC_6x6;   return true;
-                case GraphicsFormat.RGBA_ASTC8X8_SRGB:    glInternal = k_GlAstc8x8Srgb;   blockSize = BlockSize.ASTC_8x8;   return true;
-                case GraphicsFormat.RGBA_ASTC10X10_SRGB:  glInternal = k_GlAstc10x10Srgb; blockSize = BlockSize.ASTC_10x10; return true;
-                case GraphicsFormat.RGBA_ASTC12X12_SRGB:  glInternal = k_GlAstc12x12Srgb; blockSize = BlockSize.ASTC_12x12; return true;
+                case GraphicsFormat.RGBA_ASTC4X4_SRGB:    glInternal = k_GlAstc4x4Srgb;   blockSize = AstcEnumValues.Block4x4;   return true;
+                case GraphicsFormat.RGBA_ASTC5X5_SRGB:    glInternal = k_GlAstc5x5Srgb;   blockSize = AstcEnumValues.Block5x5;   return true;
+                case GraphicsFormat.RGBA_ASTC6X6_SRGB:    glInternal = k_GlAstc6x6Srgb;   blockSize = AstcEnumValues.Block6x6;   return true;
+                case GraphicsFormat.RGBA_ASTC8X8_SRGB:    glInternal = k_GlAstc8x8Srgb;   blockSize = AstcEnumValues.Block8x8;   return true;
+                case GraphicsFormat.RGBA_ASTC10X10_SRGB:  glInternal = k_GlAstc10x10Srgb; blockSize = AstcEnumValues.Block10x10; return true;
+                case GraphicsFormat.RGBA_ASTC12X12_SRGB:  glInternal = k_GlAstc12x12Srgb; blockSize = AstcEnumValues.Block12x12; return true;
 
-                case GraphicsFormat.RGBA_ASTC4X4_UFloat:   glInternal = k_GlAstc4x4Rgba;   blockSize = BlockSize.ASTC_4x4;   isHdr = true; return true;
-                case GraphicsFormat.RGBA_ASTC5X5_UFloat:   glInternal = k_GlAstc5x5Rgba;   blockSize = BlockSize.ASTC_5x5;   isHdr = true; return true;
-                case GraphicsFormat.RGBA_ASTC6X6_UFloat:   glInternal = k_GlAstc6x6Rgba;   blockSize = BlockSize.ASTC_6x6;   isHdr = true; return true;
-                case GraphicsFormat.RGBA_ASTC8X8_UFloat:   glInternal = k_GlAstc8x8Rgba;   blockSize = BlockSize.ASTC_8x8;   isHdr = true; return true;
-                case GraphicsFormat.RGBA_ASTC10X10_UFloat: glInternal = k_GlAstc10x10Rgba; blockSize = BlockSize.ASTC_10x10; isHdr = true; return true;
-                case GraphicsFormat.RGBA_ASTC12X12_UFloat: glInternal = k_GlAstc12x12Rgba; blockSize = BlockSize.ASTC_12x12; isHdr = true; return true;
+                case GraphicsFormat.RGBA_ASTC4X4_UFloat:   glInternal = k_GlAstc4x4Rgba;   blockSize = AstcEnumValues.Block4x4;   isHdr = true; return true;
+                case GraphicsFormat.RGBA_ASTC5X5_UFloat:   glInternal = k_GlAstc5x5Rgba;   blockSize = AstcEnumValues.Block5x5;   isHdr = true; return true;
+                case GraphicsFormat.RGBA_ASTC6X6_UFloat:   glInternal = k_GlAstc6x6Rgba;   blockSize = AstcEnumValues.Block6x6;   isHdr = true; return true;
+                case GraphicsFormat.RGBA_ASTC8X8_UFloat:   glInternal = k_GlAstc8x8Rgba;   blockSize = AstcEnumValues.Block8x8;   isHdr = true; return true;
+                case GraphicsFormat.RGBA_ASTC10X10_UFloat: glInternal = k_GlAstc10x10Rgba; blockSize = AstcEnumValues.Block10x10; isHdr = true; return true;
+                case GraphicsFormat.RGBA_ASTC12X12_UFloat: glInternal = k_GlAstc12x12Rgba; blockSize = AstcEnumValues.Block12x12; isHdr = true; return true;
 
                 default:
                     glInternal = 0;
@@ -403,19 +403,19 @@ namespace Aperture.Astcenc.Runtime
         {
             switch (glInternal)
             {
-                case k_GlAstc4x4Rgba:   blockSize = BlockSize.ASTC_4x4;   format = isHdr ? GraphicsFormat.RGBA_ASTC4X4_UFloat   : GraphicsFormat.RGBA_ASTC4X4_UNorm;   return true;
-                case k_GlAstc5x5Rgba:   blockSize = BlockSize.ASTC_5x5;   format = isHdr ? GraphicsFormat.RGBA_ASTC5X5_UFloat   : GraphicsFormat.RGBA_ASTC5X5_UNorm;   return true;
-                case k_GlAstc6x6Rgba:   blockSize = BlockSize.ASTC_6x6;   format = isHdr ? GraphicsFormat.RGBA_ASTC6X6_UFloat   : GraphicsFormat.RGBA_ASTC6X6_UNorm;   return true;
-                case k_GlAstc8x8Rgba:   blockSize = BlockSize.ASTC_8x8;   format = isHdr ? GraphicsFormat.RGBA_ASTC8X8_UFloat   : GraphicsFormat.RGBA_ASTC8X8_UNorm;   return true;
-                case k_GlAstc10x10Rgba: blockSize = BlockSize.ASTC_10x10; format = isHdr ? GraphicsFormat.RGBA_ASTC10X10_UFloat : GraphicsFormat.RGBA_ASTC10X10_UNorm; return true;
-                case k_GlAstc12x12Rgba: blockSize = BlockSize.ASTC_12x12; format = isHdr ? GraphicsFormat.RGBA_ASTC12X12_UFloat : GraphicsFormat.RGBA_ASTC12X12_UNorm; return true;
+                case k_GlAstc4x4Rgba:   blockSize = AstcEnumValues.Block4x4;   format = isHdr ? GraphicsFormat.RGBA_ASTC4X4_UFloat   : GraphicsFormat.RGBA_ASTC4X4_UNorm;   return true;
+                case k_GlAstc5x5Rgba:   blockSize = AstcEnumValues.Block5x5;   format = isHdr ? GraphicsFormat.RGBA_ASTC5X5_UFloat   : GraphicsFormat.RGBA_ASTC5X5_UNorm;   return true;
+                case k_GlAstc6x6Rgba:   blockSize = AstcEnumValues.Block6x6;   format = isHdr ? GraphicsFormat.RGBA_ASTC6X6_UFloat   : GraphicsFormat.RGBA_ASTC6X6_UNorm;   return true;
+                case k_GlAstc8x8Rgba:   blockSize = AstcEnumValues.Block8x8;   format = isHdr ? GraphicsFormat.RGBA_ASTC8X8_UFloat   : GraphicsFormat.RGBA_ASTC8X8_UNorm;   return true;
+                case k_GlAstc10x10Rgba: blockSize = AstcEnumValues.Block10x10; format = isHdr ? GraphicsFormat.RGBA_ASTC10X10_UFloat : GraphicsFormat.RGBA_ASTC10X10_UNorm; return true;
+                case k_GlAstc12x12Rgba: blockSize = AstcEnumValues.Block12x12; format = isHdr ? GraphicsFormat.RGBA_ASTC12X12_UFloat : GraphicsFormat.RGBA_ASTC12X12_UNorm; return true;
 
-                case k_GlAstc4x4Srgb:   blockSize = BlockSize.ASTC_4x4;   format = GraphicsFormat.RGBA_ASTC4X4_SRGB;   return true;
-                case k_GlAstc5x5Srgb:   blockSize = BlockSize.ASTC_5x5;   format = GraphicsFormat.RGBA_ASTC5X5_SRGB;   return true;
-                case k_GlAstc6x6Srgb:   blockSize = BlockSize.ASTC_6x6;   format = GraphicsFormat.RGBA_ASTC6X6_SRGB;   return true;
-                case k_GlAstc8x8Srgb:   blockSize = BlockSize.ASTC_8x8;   format = GraphicsFormat.RGBA_ASTC8X8_SRGB;   return true;
-                case k_GlAstc10x10Srgb: blockSize = BlockSize.ASTC_10x10; format = GraphicsFormat.RGBA_ASTC10X10_SRGB; return true;
-                case k_GlAstc12x12Srgb: blockSize = BlockSize.ASTC_12x12; format = GraphicsFormat.RGBA_ASTC12X12_SRGB; return true;
+                case k_GlAstc4x4Srgb:   blockSize = AstcEnumValues.Block4x4;   format = GraphicsFormat.RGBA_ASTC4X4_SRGB;   return true;
+                case k_GlAstc5x5Srgb:   blockSize = AstcEnumValues.Block5x5;   format = GraphicsFormat.RGBA_ASTC5X5_SRGB;   return true;
+                case k_GlAstc6x6Srgb:   blockSize = AstcEnumValues.Block6x6;   format = GraphicsFormat.RGBA_ASTC6X6_SRGB;   return true;
+                case k_GlAstc8x8Srgb:   blockSize = AstcEnumValues.Block8x8;   format = GraphicsFormat.RGBA_ASTC8X8_SRGB;   return true;
+                case k_GlAstc10x10Srgb: blockSize = AstcEnumValues.Block10x10; format = GraphicsFormat.RGBA_ASTC10X10_SRGB; return true;
+                case k_GlAstc12x12Srgb: blockSize = AstcEnumValues.Block12x12; format = GraphicsFormat.RGBA_ASTC12X12_SRGB; return true;
 
                 default:
                     blockSize = BlockSize.ASTC_None;

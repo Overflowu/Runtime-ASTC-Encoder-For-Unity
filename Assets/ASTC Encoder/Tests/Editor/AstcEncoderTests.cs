@@ -450,5 +450,90 @@ namespace Aperture.Astcenc.Tests
             }
             return count > 0 ? degSum / count : 0.0;
         }
+
+        [Test]
+        public void StripConfig_DefaultBuild_AllValidBlockSizesHdrAndQualitiesEnabled()
+        {
+            Assert.IsFalse(AstcStripConfig.IsBlockSizeEnabled(BlockSize.ASTC_None));
+            foreach (BlockSize bs in s_AllBlockSizes)
+            {
+                Assert.IsTrue(AstcStripConfig.IsBlockSizeEnabled(bs), $"Expected {bs} enabled by default.");
+            }
+
+            Assert.IsTrue(AstcStripConfig.IsHdrEnabled);
+            Assert.IsTrue(AstcStripConfig.IsFastQualityEnabled);
+            Assert.IsTrue(AstcStripConfig.IsMediumQualityEnabled);
+            Assert.IsTrue(AstcStripConfig.IsFullQualityEnabled);
+
+            foreach (CompressQuality q in Enum.GetValues(typeof(CompressQuality)))
+            {
+                Assert.IsTrue(AstcStripConfig.IsQualityEnabled(q), $"Expected {q} enabled by default.");
+            }
+        }
+
+        [Test]
+        public void ComputeShaderStripper_StripsMatchingBlockSizesHdrAndQualities()
+        {
+            string[] blocks = { "4x4", "5x5", "6x6", "8x8", "10x10", "12x12" };
+            string[] kernels = { "EncodeFast", "EncodeMed", "EncodeFull" };
+
+            int CountKept(System.Collections.Generic.HashSet<string> defines)
+            {
+                int kept = 0;
+                foreach (string b in blocks)
+                {
+                    foreach (bool hdr in new[] { false, true })
+                    {
+                        string shaderName = hdr ? $"AstcGpuEncoder_{b}_Hdr" : $"AstcGpuEncoder_{b}";
+                        foreach (string k in kernels)
+                        {
+                            if (!Aperture.Astcenc.Editor.AstcComputeShaderStripper.ShouldStrip(shaderName, k, defines))
+                                kept++;
+                        }
+                    }
+                }
+                return kept;
+            }
+
+            // Utility shaders must never be stripped even if all strip defines are set
+            var allDefines = new System.Collections.Generic.HashSet<string>
+            {
+                AstcStripConfig.DefineStrip4x4, AstcStripConfig.DefineStrip5x5, AstcStripConfig.DefineStrip6x6,
+                AstcStripConfig.DefineStrip8x8, AstcStripConfig.DefineStrip10x10, AstcStripConfig.DefineStrip12x12,
+                AstcStripConfig.DefineStripHdr, AstcStripConfig.DefineStripFast, AstcStripConfig.DefineStripMed, AstcStripConfig.DefineStripFull
+            };
+            Assert.IsFalse(Aperture.Astcenc.Editor.AstcComputeShaderStripper.ShouldStrip("AstcGpuBufferCopy", "CopyTexToBuf", allDefines));
+            Assert.IsFalse(Aperture.Astcenc.Editor.AstcComputeShaderStripper.ShouldStrip("AstcGpuMipGenerator", "DownsampleColor", allDefines));
+            Assert.AreEqual(0, CountKept(allDefines));
+
+            // No defines: all 36 variants kept
+            Assert.AreEqual(36, CountKept(new System.Collections.Generic.HashSet<string>()));
+
+            // HDR only stripped: 18 LDR variants kept
+            Assert.AreEqual(18, CountKept(new System.Collections.Generic.HashSet<string> { AstcStripConfig.DefineStripHdr }));
+
+            // Quality Full stripped: 24 variants kept
+            Assert.AreEqual(24, CountKept(new System.Collections.Generic.HashSet<string> { AstcStripConfig.DefineStripFull }));
+
+            // Mobile Common (keep 4x4, 6x6, 8x8 LDR Fast+Med): 6 variants kept
+            var mobileCommon = new System.Collections.Generic.HashSet<string>
+            {
+                AstcStripConfig.DefineStrip5x5, AstcStripConfig.DefineStrip10x10, AstcStripConfig.DefineStrip12x12,
+                AstcStripConfig.DefineStripHdr, AstcStripConfig.DefineStripFull
+            };
+            Assert.AreEqual(6, CountKept(mobileCommon));
+
+            // 6x6 LDR Fast Only: 1 variant kept
+            var only6x6Fast = new System.Collections.Generic.HashSet<string>
+            {
+                AstcStripConfig.DefineStrip4x4, AstcStripConfig.DefineStrip5x5, AstcStripConfig.DefineStrip8x8,
+                AstcStripConfig.DefineStrip10x10, AstcStripConfig.DefineStrip12x12,
+                AstcStripConfig.DefineStripHdr, AstcStripConfig.DefineStripMed, AstcStripConfig.DefineStripFull
+            };
+            Assert.AreEqual(1, CountKept(only6x6Fast));
+            Assert.IsFalse(Aperture.Astcenc.Editor.AstcComputeShaderStripper.ShouldStrip("AstcGpuEncoder_6x6", "EncodeFast", only6x6Fast));
+            Assert.IsTrue(Aperture.Astcenc.Editor.AstcComputeShaderStripper.ShouldStrip("AstcGpuEncoder_6x6", "EncodeMed", only6x6Fast));
+            Assert.IsTrue(Aperture.Astcenc.Editor.AstcComputeShaderStripper.ShouldStrip("AstcGpuEncoder_6x6_Hdr", "EncodeFast", only6x6Fast));
+        }
     }
 }

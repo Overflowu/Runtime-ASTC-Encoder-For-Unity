@@ -14,27 +14,27 @@ namespace Aperture.Astcenc.Runtime
         {
             switch (size)
             {
-                case BlockSize.ASTC_4x4:
+                case AstcEnumValues.Block4x4:
                     x = y = 4;
                     z = 1;
                     return true;
-                case BlockSize.ASTC_5x5:
+                case AstcEnumValues.Block5x5:
                     x = y = 5;
                     z = 1;
                     return true;
-                case BlockSize.ASTC_6x6:
+                case AstcEnumValues.Block6x6:
                     x = y = 6;
                     z = 1;
                     return true;
-                case BlockSize.ASTC_8x8:
+                case AstcEnumValues.Block8x8:
                     x = y = 8;
                     z = 1;
                     return true;
-                case BlockSize.ASTC_10x10:
+                case AstcEnumValues.Block10x10:
                     x = y = 10;
                     z = 1;
                     return true;
-                case BlockSize.ASTC_12x12:
+                case AstcEnumValues.Block12x12:
                     x = y = 12;
                     z = 1;
                     return true;
@@ -61,17 +61,17 @@ namespace Aperture.Astcenc.Runtime
                     {
                         switch (blockSize)
                         {
-                            case BlockSize.ASTC_4x4:
+                            case AstcEnumValues.Block4x4:
                                 return GraphicsFormat.RGBA_ASTC4X4_SRGB;
-                            case BlockSize.ASTC_5x5:
+                            case AstcEnumValues.Block5x5:
                                 return GraphicsFormat.RGBA_ASTC5X5_SRGB;
-                            case BlockSize.ASTC_6x6:
+                            case AstcEnumValues.Block6x6:
                                 return GraphicsFormat.RGBA_ASTC6X6_SRGB;
-                            case BlockSize.ASTC_8x8:
+                            case AstcEnumValues.Block8x8:
                                 return GraphicsFormat.RGBA_ASTC8X8_SRGB;
-                            case BlockSize.ASTC_10x10:
+                            case AstcEnumValues.Block10x10:
                                 return GraphicsFormat.RGBA_ASTC10X10_SRGB;
-                            case BlockSize.ASTC_12x12:
+                            case AstcEnumValues.Block12x12:
                                 return GraphicsFormat.RGBA_ASTC12X12_SRGB;
                         }
                     }
@@ -89,17 +89,17 @@ namespace Aperture.Astcenc.Runtime
                 case GraphicsFormat.R16G16B16A16_UNorm:
                     switch (blockSize)
                     {
-                        case BlockSize.ASTC_4x4:
+                        case AstcEnumValues.Block4x4:
                             return GraphicsFormat.RGBA_ASTC4X4_UNorm;
-                        case BlockSize.ASTC_5x5:
+                        case AstcEnumValues.Block5x5:
                             return GraphicsFormat.RGBA_ASTC5X5_UNorm;
-                        case BlockSize.ASTC_6x6:
+                        case AstcEnumValues.Block6x6:
                             return GraphicsFormat.RGBA_ASTC6X6_UNorm;
-                        case BlockSize.ASTC_8x8:
+                        case AstcEnumValues.Block8x8:
                             return GraphicsFormat.RGBA_ASTC8X8_UNorm;
-                        case BlockSize.ASTC_10x10:
+                        case AstcEnumValues.Block10x10:
                             return GraphicsFormat.RGBA_ASTC10X10_UNorm;
-                        case BlockSize.ASTC_12x12:
+                        case AstcEnumValues.Block12x12:
                             return GraphicsFormat.RGBA_ASTC12X12_UNorm;
                     }
                     break;
@@ -118,17 +118,17 @@ namespace Aperture.Astcenc.Runtime
                     }
                     switch (blockSize)
                     {
-                        case BlockSize.ASTC_4x4:
+                        case AstcEnumValues.Block4x4:
                             return GraphicsFormat.RGBA_ASTC4X4_UFloat;
-                        case BlockSize.ASTC_5x5:
+                        case AstcEnumValues.Block5x5:
                             return GraphicsFormat.RGBA_ASTC5X5_UFloat;
-                        case BlockSize.ASTC_6x6:
+                        case AstcEnumValues.Block6x6:
                             return GraphicsFormat.RGBA_ASTC6X6_UFloat;
-                        case BlockSize.ASTC_8x8:
+                        case AstcEnumValues.Block8x8:
                             return GraphicsFormat.RGBA_ASTC8X8_UFloat;
-                        case BlockSize.ASTC_10x10:
+                        case AstcEnumValues.Block10x10:
                             return GraphicsFormat.RGBA_ASTC10X10_UFloat;
-                        case BlockSize.ASTC_12x12:
+                        case AstcEnumValues.Block12x12:
                             return GraphicsFormat.RGBA_ASTC12X12_UFloat;
                     }
                     break;
@@ -177,7 +177,7 @@ namespace Aperture.Astcenc.Runtime
             return AstcGpuBackend.SupportsDirectCopy(blockSize, srgb, isHdr);
         }
 
-        public static void PreloadGpu(BlockSize blockSize = BlockSize.ASTC_6x6)
+        public static void PreloadGpu(BlockSize blockSize = AstcEnumValues.DefaultBlockSize)
         {
             AstcGpuBackend.Preload(blockSize);
         }
@@ -271,7 +271,7 @@ namespace Aperture.Astcenc.Runtime
         /// <summary>
         /// Compresses a RenderTexture on the GPU and returns raw ASTC bytes. Call Dispose() on the returned AstcRaw after use.
         /// </summary>
-        public static AstcRaw CompressTexture(this RenderTexture inputTexture, TextureType textureType = TextureType.Default, BlockSize blockSize = BlockSize.ASTC_6x6, CompressQuality quality = CompressQuality.Fast, bool includeMipmaps = true, bool useAlphaWeight = false)
+        public static AstcRaw CompressTexture(this RenderTexture inputTexture, TextureType textureType = TextureType.Default, BlockSize blockSize = AstcEnumValues.DefaultBlockSize, CompressQuality quality = AstcEnumValues.DefaultFastQuality, bool includeMipmaps = true, bool useAlphaWeight = false)
         {
             return AstcGpuBackend.CompressTextureSync(inputTexture, textureType, blockSize, quality, includeMipmaps, useAlphaWeight);
         }
@@ -280,7 +280,7 @@ namespace Aperture.Astcenc.Runtime
         /// Compresses a Texture2D asynchronously on GPU AsyncGPUReadback or CPU background thread(s) depending on backend.
         /// You should call Dispose() on the returned AstcRaw after use.
         /// </summary>
-        public static async Task<AstcRaw> CompressTextureAsync(this Texture2D inputTexture, TextureType textureType = TextureType.Default, BlockSize blockSize = BlockSize.ASTC_6x6, CompressQuality quality = CompressQuality.Fast, int threadCount = 0, bool useAlphaWeight = false, CancellationToken cancellationToken = default, EncodeBackend backend = EncodeBackend.Auto)
+        public static async Task<AstcRaw> CompressTextureAsync(this Texture2D inputTexture, TextureType textureType = TextureType.Default, BlockSize blockSize = AstcEnumValues.DefaultBlockSize, CompressQuality quality = AstcEnumValues.DefaultFastQuality, int threadCount = 0, bool useAlphaWeight = false, CancellationToken cancellationToken = default, EncodeBackend backend = EncodeBackend.Auto)
         {
             if (cancellationToken.IsCancellationRequested)
             {
@@ -334,7 +334,7 @@ namespace Aperture.Astcenc.Runtime
         /// Compresses a RenderTexture asynchronously on the GPU using AsyncGPUReadback without stalling the main thread.
         /// Call Dispose() on the returned AstcRaw after use.
         /// </summary>
-        public static Task<AstcRaw> CompressTextureAsync(this RenderTexture inputTexture, TextureType textureType = TextureType.Default, BlockSize blockSize = BlockSize.ASTC_6x6, CompressQuality quality = CompressQuality.Fast, bool includeMipmaps = true, bool useAlphaWeight = false, CancellationToken cancellationToken = default)
+        public static Task<AstcRaw> CompressTextureAsync(this RenderTexture inputTexture, TextureType textureType = TextureType.Default, BlockSize blockSize = AstcEnumValues.DefaultBlockSize, CompressQuality quality = AstcEnumValues.DefaultFastQuality, bool includeMipmaps = true, bool useAlphaWeight = false, CancellationToken cancellationToken = default)
         {
             return AstcGpuBackend.CompressTextureAsync(inputTexture, textureType, blockSize, quality, includeMipmaps, useAlphaWeight, cancellationToken);
         }
@@ -362,7 +362,7 @@ namespace Aperture.Astcenc.Runtime
         /// <summary>
         /// Compress texture in-place at runtime to ASTC format.
         /// </summary>
-        public static bool Compress(this Texture2D inputTexture, TextureType textureType = TextureType.Default, BlockSize blockSize = BlockSize.ASTC_6x6, CompressQuality quality = CompressQuality.Fast, bool makeNoLongerReadable = true, int threadCount = 1, bool useAlphaWeight = false, EncodeBackend backend = EncodeBackend.Auto)
+        public static bool Compress(this Texture2D inputTexture, TextureType textureType = TextureType.Default, BlockSize blockSize = AstcEnumValues.DefaultBlockSize, CompressQuality quality = AstcEnumValues.DefaultFastQuality, bool makeNoLongerReadable = true, int threadCount = 1, bool useAlphaWeight = false, EncodeBackend backend = EncodeBackend.Auto)
         {
             if (ShouldUseGpu(inputTexture, backend))
             {
@@ -402,8 +402,8 @@ namespace Aperture.Astcenc.Runtime
         public static Texture2D CompressToTexture(
             this Texture source,
             TextureType textureType = TextureType.Default,
-            BlockSize blockSize = BlockSize.ASTC_6x6,
-            CompressQuality quality = CompressQuality.Fast,
+            BlockSize blockSize = AstcEnumValues.DefaultBlockSize,
+            CompressQuality quality = AstcEnumValues.DefaultFastQuality,
             bool includeMipmaps = true,
             bool useAlphaWeight = false,
             EncodeBackend backend = EncodeBackend.Auto)
@@ -465,8 +465,8 @@ namespace Aperture.Astcenc.Runtime
         public static async Task<Texture2D> CompressToTextureAsync(
             this Texture source,
             TextureType textureType = TextureType.Default,
-            BlockSize blockSize = BlockSize.ASTC_6x6,
-            CompressQuality quality = CompressQuality.Fast,
+            BlockSize blockSize = AstcEnumValues.DefaultBlockSize,
+            CompressQuality quality = AstcEnumValues.DefaultFastQuality,
             bool includeMipmaps = true,
             bool useAlphaWeight = false,
             int threadCount = 0,
@@ -548,8 +548,8 @@ namespace Aperture.Astcenc.Runtime
             Texture source,
             Texture destination,
             TextureType textureType = TextureType.Default,
-            BlockSize blockSize = BlockSize.ASTC_6x6,
-            CompressQuality quality = CompressQuality.Fast,
+            BlockSize blockSize = AstcEnumValues.DefaultBlockSize,
+            CompressQuality quality = AstcEnumValues.DefaultFastQuality,
             int sourceMip = 0,
             int destMip = 0,
             int destX = 0,
@@ -755,7 +755,7 @@ namespace Aperture.Astcenc.Runtime
         /// <summary>
         /// Encode any 2D Texture (Texture2D or RenderTexture) to ASTC file bytes with a 16-byte .astc header (mip 0 only).
         /// </summary>
-        public static byte[] EncodeToASTC(this Texture inputTexture, TextureType textureType = TextureType.Default, BlockSize blockSize = BlockSize.ASTC_6x6, CompressQuality quality = CompressQuality.Medium, int threadCount = 1, bool useAlphaWeight = false, EncodeBackend backend = EncodeBackend.Auto)
+        public static byte[] EncodeToASTC(this Texture inputTexture, TextureType textureType = TextureType.Default, BlockSize blockSize = AstcEnumValues.DefaultBlockSize, CompressQuality quality = AstcEnumValues.DefaultMediumQuality, int threadCount = 1, bool useAlphaWeight = false, EncodeBackend backend = EncodeBackend.Auto)
         {
             if (inputTexture == null)
             {
@@ -832,8 +832,8 @@ namespace Aperture.Astcenc.Runtime
         public static async Task<byte[]> EncodeToASTCAsync(
             this Texture inputTexture,
             TextureType textureType = TextureType.Default,
-            BlockSize blockSize = BlockSize.ASTC_6x6,
-            CompressQuality quality = CompressQuality.Medium,
+            BlockSize blockSize = AstcEnumValues.DefaultBlockSize,
+            CompressQuality quality = AstcEnumValues.DefaultMediumQuality,
             int threadCount = 0,
             bool useAlphaWeight = false,
             CancellationToken cancellationToken = default,
