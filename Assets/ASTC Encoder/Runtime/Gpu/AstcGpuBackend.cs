@@ -628,6 +628,9 @@ namespace Aperture.Astcenc.Runtime
 
         private static void ReturnBlockBuffer(ComputeBuffer buffer, uint generation)
         {
+            if (buffer == null)
+                return;
+
             if (generation != s_BufferPoolGeneration || !buffer.IsValid() || buffer.count > k_MaxPooledBufferBlocks)
             {
                 buffer.Release();

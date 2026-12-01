@@ -503,8 +503,12 @@ uint2 AstcGatherSpan(uint node, uint scale, uint blockSize)
 
 uint AstcGatherTap(uint s, uint t, uint gx, uint gy)
 {
-    uint tap = (gy - (t >> 4u)) * 2u + (gx - (s >> 4u));
-    return AstcInfillWeights(s, t)[tap];
+    uint4 w = AstcInfillWeights(s, t);
+    bool right = (gx != (s >> 4u));
+    bool bottom = (gy != (t >> 4u));
+    uint row0 = right ? w.y : w.x;
+    uint row1 = right ? w.w : w.z;
+    return bottom ? row1 : row0;
 }
 
 // Computes bilinear grid coordinates (js, jt) and 4 integer weights (w00, w10, w01, w11)
