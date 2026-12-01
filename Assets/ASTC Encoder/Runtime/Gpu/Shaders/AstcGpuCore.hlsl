@@ -45,16 +45,7 @@ struct AstcCandidate
 #endif
 };
 
-#if BLOCK_X <= 4
-#define ASTC_MAX_GRID   16
-#define ASTC_MAX_GRID_U 16u
-#elif BLOCK_X <= 5
-#define ASTC_MAX_GRID   25
-#define ASTC_MAX_GRID_U 25u
-#else
-#define ASTC_MAX_GRID   36
-#define ASTC_MAX_GRID_U 36u
-#endif
+#define ASTC_MAX_BLOCK (BLOCK_X * BLOCK_Y)
 
 #if ASTC_ENABLE_2P
 #define ASTC_MAX_EP_CODES 16
@@ -62,26 +53,23 @@ struct AstcCandidate
 #define ASTC_MAX_EP_CODES 8
 #endif
 
-// Shared per-thread scratch arrays: eliminates per-call-site local indexableTemp arrays
-// and array-by-value copies across functions (prevents FXC/HLSLcc/DXC compile timeouts).
-static float g_AstcGrid0[ASTC_MAX_GRID];
-static float g_AstcGrid1[ASTC_MAX_GRID];
-#if !defined(ASTC_FAST_ONLY)
-static uint  g_AstcGridUq0[ASTC_MAX_GRID];
-static uint  g_AstcGridUq1[ASTC_MAX_GRID];
-static uint  g_AstcCandEpCodes[ASTC_MAX_EP_CODES];
-#endif
+// Shared per-thread endpoint code scratch array (g_AstcGrid is declared in AstcGpuBise.hlsl).
+#if defined(ASTC_FAST_ONLY)
 static uint  g_AstcEpCodes[ASTC_MAX_EP_CODES];
-static uint  g_AstcEpVals[8];
-static uint  g_AstcEpCArr[8];
-static uint  g_AstcEpUqArr[8];
+#define ASTC_EP_CUR(i) g_AstcEpCodes[(i)]
+#else
+static uint2 g_AstcEpCodes[ASTC_MAX_EP_CODES];
+#define ASTC_EP_CUR(i)  g_AstcEpCodes[(i)].x
+#define ASTC_EP_BEST(i) g_AstcEpCodes[(i)].y
+#endif
 
 // On-chip per-thread working-pixel cache:
-// - LDR variants pack RGBA8 into a single uint (64..576 bytes per thread, 50% smaller than uint2).
-// - HDR variants pack 4x16-bit LNS into uint2 (128..1152 bytes per thread).
+// - LDR variants pack RGBA8 into a single uint (64 bytes for 4x4, 576 bytes for 12x12).
+// - HDR variants pack 4x16-bit LNS into uint2 (128 bytes for 4x4, 1152 bytes for 12x12).
 #define ASTC_ENABLE_PIXEL_CACHE 1
 #if defined(ASTC_HDR_VARIANT)
-static uint2 g_AstcPackedBlock[BLOCK_X * BLOCK_Y];
+// Pack 2 HDR LNS16 pixels per uint4 slot (.xy = even index, .zw = odd index) to halve indexable temp slots.
+static uint4 g_AstcPackedBlock[(ASTC_MAX_BLOCK + 1) / 2];
 
 uint2 AstcPackRgba16(float4 v)
 {
@@ -89,7 +77,7 @@ uint2 AstcPackRgba16(float4 v)
     return uint2(u.x | (u.y << 16u), u.z | (u.w << 16u));
 }
 #else
-static uint g_AstcPackedBlock[BLOCK_X * BLOCK_Y];
+static uint g_AstcPackedBlock[ASTC_MAX_BLOCK];
 
 uint AstcPackRgba8(uint4 u)
 {
@@ -102,7 +90,9 @@ float4 AstcFetchWorkingPixel(uint baseX, uint baseY, uint x, uint y, uint effMod
 {
     impWeight = 1.0;
 #if defined(ASTC_HDR_VARIANT)
-    uint2 packed = g_AstcPackedBlock[y * BLOCK_X + x];
+    uint idx = y * BLOCK_X + x;
+    uint4 pair = g_AstcPackedBlock[idx >> 1u];
+    uint2 packed = ((idx & 1u) == 0u) ? pair.xy : pair.zw;
     return float4(
         (float)(packed.x & 0xFFFFu),
         (float)(packed.x >> 16u),
@@ -148,13 +138,13 @@ float4 AstcClampWorkingColor(float4 c, uint effMode)
 uint AstcGetCemForEffMode(uint effMode)
 {
 #if defined(ASTC_HDR_VARIANT)
-    if (effMode == ASTC_EFF_HDR_RGB)           return ASTC_CEM_HDR_RGB_DIRECT;
-    if (effMode == ASTC_EFF_HDR_RGB_LDR_ALPHA) return ASTC_CEM_HDR_RGB_LDR_ALPHA;
-    return ASTC_CEM_HDR_RGBA_DIRECT;
+    return (effMode == ASTC_EFF_HDR_RGB) ? ASTC_CEM_HDR_RGB_DIRECT
+         : (effMode == ASTC_EFF_HDR_RGB_LDR_ALPHA) ? ASTC_CEM_HDR_RGB_LDR_ALPHA
+         : ASTC_CEM_HDR_RGBA_DIRECT;
 #else
-    if (effMode == ASTC_EFF_LDR_NORMAL)        return ASTC_CEM_LDR_LUM_ALPHA_DIRECT;
-    if (effMode == ASTC_EFF_LDR_RGB)           return ASTC_CEM_LDR_RGB_DIRECT;
-    return ASTC_CEM_LDR_RGBA_DIRECT;
+    return (effMode == ASTC_EFF_LDR_NORMAL) ? ASTC_CEM_LDR_LUM_ALPHA_DIRECT
+         : (effMode == ASTC_EFF_LDR_RGB) ? ASTC_CEM_LDR_RGB_DIRECT
+         : ASTC_CEM_LDR_RGBA_DIRECT;
 #endif
 }
 
@@ -163,18 +153,18 @@ uint AstcGetEpCountForEffMode(uint effMode)
 #if defined(ASTC_HDR_VARIANT)
     return (effMode == ASTC_EFF_HDR_RGB) ? 6u : 8u;
 #else
-    if (effMode == ASTC_EFF_LDR_NORMAL) return 4u;
-    if (effMode == ASTC_EFF_LDR_RGB)    return 6u;
-    return 8u;
+    return (effMode == ASTC_EFF_LDR_NORMAL) ? 4u
+         : (effMode == ASTC_EFF_LDR_RGB) ? 6u
+         : 8u;
 #endif
 }
 
 float AstcGetChannel(float4 v, uint ch)
 {
-    if (ch == 0u) return v.r;
-    if (ch == 1u) return v.g;
-    if (ch == 2u) return v.b;
-    return v.a;
+    return (ch == 0u) ? v.r
+         : (ch == 1u) ? v.g
+         : (ch == 2u) ? v.b
+         : v.a;
 }
 
 float4 AstcSetChannel(float4 v, uint ch, float val)
@@ -262,63 +252,46 @@ void AstcQuantizeEndpoints(
     swapped = false;
 
 #if !defined(ASTC_HDR_VARIANT)
-    if (effMode == ASTC_EFF_LDR_NORMAL)
-    {
-        g_AstcEpVals[0] = (uint)clamp(floor(e0.x + 0.5), 0.0, 255.0);
-        g_AstcEpVals[1] = (uint)clamp(floor(e1.x + 0.5), 0.0, 255.0);
-        g_AstcEpVals[2] = (uint)clamp(floor(e0.w + 0.5), 0.0, 255.0);
-        g_AstcEpVals[3] = (uint)clamp(floor(e1.w + 0.5), 0.0, 255.0);
+    uint4 q0 = (uint4)clamp(floor(e0 + 0.5), 0.0, 255.0);
+    uint4 q1 = (uint4)clamp(floor(e1 + 0.5), 0.0, 255.0);
+    uint cnt = (effMode == ASTC_EFF_LDR_NORMAL) ? 4u : ((effMode == ASTC_EFF_LDR_RGBA) ? 8u : 6u);
+    uint4 u0 = uint4(0u, 0u, 0u, 255u);
+    uint4 u1 = uint4(0u, 0u, 0u, 255u);
 
-        [loop] for (uint i = 0u; i < 4u; ++i)
-        {
-            uint uqTmp;
-            g_AstcEpCodes[codeOffset + i] = AstcQuantizeColor(g_AstcEpVals[i], epQuant, uqTmp);
-            g_AstcEpUqArr[i] = uqTmp;
-        }
-
-        uqE0 = float4((float)g_AstcEpUqArr[0], 0.0, 0.0, (float)g_AstcEpUqArr[2]);
-        uqE1 = float4((float)g_AstcEpUqArr[1], 0.0, 0.0, (float)g_AstcEpUqArr[3]);
-        return;
-    }
-
-    g_AstcEpVals[0] = (uint)clamp(floor(e0.r + 0.5), 0.0, 255.0);
-    g_AstcEpVals[1] = (uint)clamp(floor(e1.r + 0.5), 0.0, 255.0);
-    g_AstcEpVals[2] = (uint)clamp(floor(e0.g + 0.5), 0.0, 255.0);
-    g_AstcEpVals[3] = (uint)clamp(floor(e1.g + 0.5), 0.0, 255.0);
-    g_AstcEpVals[4] = (uint)clamp(floor(e0.b + 0.5), 0.0, 255.0);
-    g_AstcEpVals[5] = (uint)clamp(floor(e1.b + 0.5), 0.0, 255.0);
-    g_AstcEpVals[6] = (uint)clamp(floor(e0.a + 0.5), 0.0, 255.0);
-    g_AstcEpVals[7] = (uint)clamp(floor(e1.a + 0.5), 0.0, 255.0);
-
-    [loop] for (uint z = 0u; z < 8u; ++z) { g_AstcEpCArr[z] = 0u; g_AstcEpUqArr[z] = 255u; }
-
-    uint cnt = (effMode == ASTC_EFF_LDR_RGBA) ? 8u : 6u;
     [loop] for (uint i = 0u; i < cnt; ++i)
     {
+        uint ch = (effMode == ASTC_EFF_LDR_NORMAL) ? ((i < 2u) ? 0u : 3u) : (i >> 1u);
+        uint val = ((i & 1u) == 0u)
+            ? ((ch == 0u) ? q0.x : ((ch == 1u) ? q0.y : ((ch == 2u) ? q0.z : q0.w)))
+            : ((ch == 0u) ? q1.x : ((ch == 1u) ? q1.y : ((ch == 2u) ? q1.z : q1.w)));
         uint uqTmp;
-        g_AstcEpCArr[i] = AstcQuantizeColor(g_AstcEpVals[i], epQuant, uqTmp);
-        g_AstcEpUqArr[i] = uqTmp;
+        ASTC_EP_CUR(codeOffset + i) = AstcQuantizeColor(val, epQuant, uqTmp);
+        if ((i & 1u) == 0u)
+        {
+            if (ch == 0u) u0.x = uqTmp; else if (ch == 1u) u0.y = uqTmp; else if (ch == 2u) u0.z = uqTmp; else u0.w = uqTmp;
+        }
+        else
+        {
+            if (ch == 0u) u1.x = uqTmp; else if (ch == 1u) u1.y = uqTmp; else if (ch == 2u) u1.z = uqTmp; else u1.w = uqTmp;
+        }
     }
 
     // Khronos ASTC spec: CEM 8/12 triggers blue-contraction & endpoint swap whenever (r1+g1+b1) < (r0+g0+b0).
     // Guarantee s1 >= s0 so hardware always decodes direct endpoints without unexpected contraction/inversion.
-    if ((g_AstcEpUqArr[0] + g_AstcEpUqArr[2] + g_AstcEpUqArr[4]) > (g_AstcEpUqArr[1] + g_AstcEpUqArr[3] + g_AstcEpUqArr[5]))
+    if (effMode != ASTC_EFF_LDR_NORMAL && (u0.x + u0.y + u0.z) > (u1.x + u1.y + u1.z))
     {
         swapped = true;
-        [loop] for (uint s = 0u; s < 8u; s += 2u)
+        uint4 tu = u0; u0 = u1; u1 = tu;
+        [loop] for (uint s = 0u; s < cnt; s += 2u)
         {
-            uint tc = g_AstcEpCArr[s]; g_AstcEpCArr[s] = g_AstcEpCArr[s + 1u]; g_AstcEpCArr[s + 1u] = tc;
-            uint tu = g_AstcEpUqArr[s]; g_AstcEpUqArr[s] = g_AstcEpUqArr[s + 1u]; g_AstcEpUqArr[s + 1u] = tu;
+            uint tc = ASTC_EP_CUR(codeOffset + s);
+            ASTC_EP_CUR(codeOffset + s) = ASTC_EP_CUR(codeOffset + s + 1u);
+            ASTC_EP_CUR(codeOffset + s + 1u) = tc;
         }
     }
 
-    [loop] for (uint k = 0u; k < cnt; ++k)
-    {
-        g_AstcEpCodes[codeOffset + k] = g_AstcEpCArr[k];
-    }
-
-    uqE0 = float4((float)g_AstcEpUqArr[0], (float)g_AstcEpUqArr[2], (float)g_AstcEpUqArr[4], (float)g_AstcEpUqArr[6]);
-    uqE1 = float4((float)g_AstcEpUqArr[1], (float)g_AstcEpUqArr[3], (float)g_AstcEpUqArr[5], (float)g_AstcEpUqArr[7]);
+    uqE0 = (float4)u0;
+    uqE1 = (float4)u1;
 #else
     // HDR RGB / HDR RGB + LDR Alpha / HDR RGBA
     // Orient endpoints so e1 holds the major RGB component, enabling CEM 11 high-precision delta modes.
@@ -334,7 +307,7 @@ void AstcQuantizeEndpoints(
     AstcQuantizeHdrRgbEndpoints(e0.rgb, e1.rgb, epQuant, uqRgb0, uqRgb1);
     [loop] for (uint hi = 0u; hi < 6u; ++hi)
     {
-        g_AstcEpCodes[codeOffset + hi] = g_AstcHdrCodes[hi];
+        ASTC_EP_CUR(codeOffset + hi) = g_AstcHdrWork[hi].x;
     }
 
     uqE0 = float4(uqRgb0, 65535.0);
@@ -353,7 +326,7 @@ void AstcQuantizeEndpoints(
         [loop] for (uint ai = 0u; ai < 2u; ++ai)
         {
             uint uqTmp;
-            g_AstcEpCodes[codeOffset + 6u + ai] = AstcQuantizeColorRange((ai == 0u) ? aIn0 : aIn1, epQuant, isHdrA, uqTmp);
+            ASTC_EP_CUR(codeOffset + 6u + ai) = AstcQuantizeColorRange((ai == 0u) ? aIn0 : aIn1, epQuant, isHdrA, uqTmp);
             if (ai == 0u) uqA0 = uqTmp; else uqA1 = uqTmp;
         }
         uqE0.a = isHdrA ? (float)((uqA0 & 0x7Fu) << 9u) : (float)(uqA0 * 257u);
@@ -378,6 +351,8 @@ void AstcFitSubsetEndpoints(
     out float4 outE0,
     out float4 outE1)
 {
+    outE0 = 0.0;
+    outE1 = 0.0;
     float4 mask = AstcChannelMaskEx(effMode, excludedChannel);
 #if ASTC_ENABLE_2P
     bool smallBlock = (BLOCK_X * BLOCK_Y) < 32u;
@@ -503,77 +478,82 @@ void AstcFitSubsetEndpoints(
 
 #if !defined(ASTC_FAST_ONLY)
     // Optional least-squares endpoint refinement with separate RGB (imp) and Alpha (1.0) normal equations
+#if defined(ASTC_NO_2P)
+    if (refineIters > 0u)
+#else
     [loop] for (uint iter = 0u; iter < refineIters; ++iter)
+#endif
     {
         float4 dir = (e1 - e0) * mask;
         float dirLenSq = dot(dir, dir);
-        if (dirLenSq <= 1e-6) break;
-
-        bool useAlphaW = (effMode == ASTC_EFF_LDR_RGBA && _AstcUseAlphaWeight != 0u);
-        float4 scaledDir = dir / dirLenSq;
-        float projBias = -dot(e0, scaledDir);
-
-        float a00_rgb = 0.0, a01_rgb = 0.0, a11_rgb = 0.0;
-        float a00_a   = 0.0, a01_a   = 0.0, a11_a   = 0.0;
-        float4 b0 = 0.0, b1 = 0.0;
-
-        [loop] for (uint yr = 0u; yr < BLOCK_Y; ++yr)
+        if (dirLenSq > 1e-6)
         {
-            [loop] for (uint xr = 0u; xr < BLOCK_X; ++xr)
+            bool useAlphaW = (effMode == ASTC_EFF_LDR_RGBA && _AstcUseAlphaWeight != 0u);
+            float4 scaledDir = dir / max(dirLenSq, 1e-6);
+            float projBias = -dot(e0, scaledDir);
+
+            float a00_rgb = 0.0, a01_rgb = 0.0, a11_rgb = 0.0;
+            float a00_a   = 0.0, a01_a   = 0.0, a11_a   = 0.0;
+            float4 b0 = 0.0, b1 = 0.0;
+
+            [loop] for (uint yr = 0u; yr < BLOCK_Y; ++yr)
             {
+                [loop] for (uint xr = 0u; xr < BLOCK_X; ++xr)
+                {
 #if ASTC_ENABLE_2P
-                if (partFilter < 2u && AstcSelectPartition2(partSeed, xr, yr, smallBlock) != partFilter)
-                    continue;
+                    if (partFilter < 2u && AstcSelectPartition2(partSeed, xr, yr, smallBlock) != partFilter)
+                        continue;
 #endif
 
-                float imp;
-                float4 p = AstcFetchWorkingPixel(baseX, baseY, xr, yr, effMode, imp);
-                float4 chImp = AstcGetChannelImp(effMode, imp);
-                float w;
-                if (useAlphaW)
-                {
-                    float4 wDir = dir * chImp;
-                    float denom = dot(wDir, dir);
-                    w = (denom > 1e-6) ? saturate(dot((p - e0) * mask, wDir) / denom) : 0.0;
+                    float imp;
+                    float4 p = AstcFetchWorkingPixel(baseX, baseY, xr, yr, effMode, imp);
+                    float4 chImp = AstcGetChannelImp(effMode, imp);
+                    float w;
+                    if (useAlphaW)
+                    {
+                        float4 wDir = dir * chImp;
+                        float denom = dot(wDir, dir);
+                        w = (denom > 1e-6) ? saturate(dot((p - e0) * mask, wDir) / max(denom, 1e-6)) : 0.0;
+                    }
+                    else
+                    {
+                        w = saturate(dot(p, scaledDir) + projBias);
+                    }
+                    float omw = 1.0 - w;
+
+                    float wRgb = chImp.x;
+                    a00_rgb += wRgb * omw * omw;
+                    a01_rgb += wRgb * w * omw;
+                    a11_rgb += wRgb * w * w;
+
+                    a00_a += omw * omw;
+                    a01_a += w * omw;
+                    a11_a += w * w;
+
+                    b0 += p * (chImp * omw);
+                    b1 += p * (chImp * w);
                 }
-                else
-                {
-                    w = saturate(dot(p, scaledDir) + projBias);
-                }
-                float omw = 1.0 - w;
-
-                float wRgb = chImp.x;
-                a00_rgb += wRgb * omw * omw;
-                a01_rgb += wRgb * w * omw;
-                a11_rgb += wRgb * w * w;
-
-                a00_a += omw * omw;
-                a01_a += w * omw;
-                a11_a += w * w;
-
-                b0 += p * (chImp * omw);
-                b1 += p * (chImp * w);
             }
-        }
 
-        float detRgb = a00_rgb * a11_rgb - a01_rgb * a01_rgb;
-        if (detRgb > 1e-4)
-        {
-            float invDetRgb = 1.0 / detRgb;
-            float3 newE0Rgb = (a11_rgb * b0.rgb - a01_rgb * b1.rgb) * invDetRgb;
-            float3 newE1Rgb = (a00_rgb * b1.rgb - a01_rgb * b0.rgb) * invDetRgb;
-            e0.rgb = lerp(e0.rgb, AstcClampWorkingColor(float4(newE0Rgb, 0.0), effMode).rgb, mask.rgb);
-            e1.rgb = lerp(e1.rgb, AstcClampWorkingColor(float4(newE1Rgb, 0.0), effMode).rgb, mask.rgb);
-        }
+            float detRgb = a00_rgb * a11_rgb - a01_rgb * a01_rgb;
+            if (detRgb > 1e-4)
+            {
+                float invDetRgb = 1.0 / detRgb;
+                float3 newE0Rgb = (a11_rgb * b0.rgb - a01_rgb * b1.rgb) * invDetRgb;
+                float3 newE1Rgb = (a00_rgb * b1.rgb - a01_rgb * b0.rgb) * invDetRgb;
+                e0.rgb = lerp(e0.rgb, AstcClampWorkingColor(float4(newE0Rgb, 0.0), effMode).rgb, mask.rgb);
+                e1.rgb = lerp(e1.rgb, AstcClampWorkingColor(float4(newE1Rgb, 0.0), effMode).rgb, mask.rgb);
+            }
 
-        float detA = a00_a * a11_a - a01_a * a01_a;
-        if (mask.a > 0.0 && detA > 1e-4)
-        {
-            float invDetA = 1.0 / detA;
-            float newE0A = (a11_a * b0.a - a01_a * b1.a) * invDetA;
-            float newE1A = (a00_a * b1.a - a01_a * b0.a) * invDetA;
-            e0.a = AstcClampWorkingColor(float4(0.0, 0.0, 0.0, newE0A), effMode).a;
-            e1.a = AstcClampWorkingColor(float4(0.0, 0.0, 0.0, newE1A), effMode).a;
+            float detA = a00_a * a11_a - a01_a * a01_a;
+            if (mask.a > 0.0 && detA > 1e-4)
+            {
+                float invDetA = 1.0 / detA;
+                float newE0A = (a11_a * b0.a - a01_a * b1.a) * invDetA;
+                float newE1A = (a00_a * b1.a - a01_a * b0.a) * invDetA;
+                e0.a = AstcClampWorkingColor(float4(0.0, 0.0, 0.0, newE0A), effMode).a;
+                e1.a = AstcClampWorkingColor(float4(0.0, 0.0, 0.0, newE1A), effMode).a;
+            }
         }
     }
 #endif
@@ -634,7 +614,7 @@ void AstcComputeWeightGrid1P(
                 {
                     t = saturate(dot(p, scaledDir) + projBias);
                 }
-                g_AstcGrid0[rowOff + x] = t;
+                g_AstcGrid[rowOff + x].x = asuint(t);
             }
         }
         return;
@@ -681,7 +661,7 @@ void AstcComputeWeightGrid1P(
                     den += fw;
                 }
             }
-            g_AstcGrid0[gRow + gx] = (den > 1e-6) ? saturate(num / den) : 0.0;
+            g_AstcGrid[gRow + gx].x = asuint((den > 1e-6) ? saturate(num / den) : 0.0);
         }
     }
 }
@@ -713,7 +693,7 @@ void AstcComputePlane1WeightGrid(
                 float imp;
                 float4 p = AstcFetchWorkingPixel(baseX, baseY, x, y, effMode, imp);
                 float pv = AstcGetChannel(p, plane1Channel);
-                g_AstcGrid1[rowOff + x] = saturate((pv - c0) * invDelta);
+                g_AstcGrid[rowOff + x].y = asuint(saturate((pv - c0) * invDelta));
             }
         }
         return;
@@ -749,7 +729,7 @@ void AstcComputePlane1WeightGrid(
                     den += fw;
                 }
             }
-            g_AstcGrid1[gRow + gx] = (den > 1e-6) ? saturate(num / den) : 0.0;
+            g_AstcGrid[gRow + gx].y = asuint((den > 1e-6) ? saturate(num / den) : 0.0);
         }
     }
 }
@@ -771,8 +751,8 @@ void AstcComputeWeightGrid2P(
     float4 dir1 = (e1_p1 - e0_p1) * mask;
     float lenSq0 = dot(dir0, dir0);
     float lenSq1 = dot(dir1, dir1);
-    float4 scaledDir0 = dir0 * ((lenSq0 > 1e-6) ? (1.0 / lenSq0) : 0.0);
-    float4 scaledDir1 = dir1 * ((lenSq1 > 1e-6) ? (1.0 / lenSq1) : 0.0);
+    float4 scaledDir0 = dir0 * ((lenSq0 > 1e-6) ? (1.0 / max(lenSq0, 1e-6)) : 0.0);
+    float4 scaledDir1 = dir1 * ((lenSq1 > 1e-6) ? (1.0 / max(lenSq1, 1e-6)) : 0.0);
     float projBias0 = -dot(e0_p0, scaledDir0);
     float projBias1 = -dot(e0_p1, scaledDir1);
 
@@ -804,13 +784,13 @@ void AstcComputeWeightGrid2P(
                     {
                         float4 wDir0 = dir0 * chImp;
                         float denom0 = dot(wDir0, dir0);
-                        t = (denom0 > 1e-6) ? saturate(dot((p - e0_p0) * mask, wDir0) / denom0) : 0.0;
+                        t = (denom0 > 1e-6) ? saturate(dot((p - e0_p0) * mask, wDir0) / max(denom0, 1e-6)) : 0.0;
                     }
                     else
                     {
                         float4 wDir1 = dir1 * chImp;
                         float denom1 = dot(wDir1, dir1);
-                        t = (denom1 > 1e-6) ? saturate(dot((p - e0_p1) * mask, wDir1) / denom1) : 0.0;
+                        t = (denom1 > 1e-6) ? saturate(dot((p - e0_p1) * mask, wDir1) / max(denom1, 1e-6)) : 0.0;
                     }
                 }
                 else
@@ -819,7 +799,7 @@ void AstcComputeWeightGrid2P(
                         ? saturate(dot(p, scaledDir0) + projBias0)
                         : saturate(dot(p, scaledDir1) + projBias1);
                 }
-                g_AstcGrid0[rowOff + x] = t;
+                g_AstcGrid[rowOff + x].x = asuint(t);
             }
         }
         return;
@@ -857,13 +837,13 @@ void AstcComputeWeightGrid2P(
                         {
                             float4 wDir0 = dir0 * chImp;
                             float denom0 = dot(wDir0, dir0);
-                            t = (denom0 > 1e-6) ? saturate(dot((p - e0_p0) * mask, wDir0) / denom0) : 0.0;
+                            t = (denom0 > 1e-6) ? saturate(dot((p - e0_p0) * mask, wDir0) / max(denom0, 1e-6)) : 0.0;
                         }
                         else
                         {
                             float4 wDir1 = dir1 * chImp;
                             float denom1 = dot(wDir1, dir1);
-                            t = (denom1 > 1e-6) ? saturate(dot((p - e0_p1) * mask, wDir1) / denom1) : 0.0;
+                            t = (denom1 > 1e-6) ? saturate(dot((p - e0_p1) * mask, wDir1) / max(denom1, 1e-6)) : 0.0;
                         }
                     }
                     else
@@ -876,18 +856,20 @@ void AstcComputeWeightGrid2P(
                     den += tap;
                 }
             }
-            g_AstcGrid0[gRow + gx] = (den > 1e-6) ? saturate(num / den) : 0.0;
+            g_AstcGrid[gRow + gx].x = asuint((den > 1e-6) ? saturate(num / den) : 0.0);
         }
     }
 }
 #endif // ASTC_ENABLE_2P
 
 // Unified exact hardware-reconstructed candidate error evaluator for 1P (stage=0), Dual-Plane (stage=1), and 2P (stage=2).
+// When skipWeightQuant is true, reuses the already-quantized g_AstcGridUq weights (for endpoint refit evaluation).
 float AstcEvalCandidateError(
     uint baseX, uint baseY,
     uint effMode,
     uint stage,
     uint ccs,
+    bool skipWeightQuant,
 #if ASTC_ENABLE_2P
     AstcPart2Params p2,
 #endif
@@ -898,7 +880,12 @@ float AstcEvalCandidateError(
     uint gridW, uint gridH,
     uint wQuant, uint epQuant,
     float bestError,
-    out float4 outChanErr)
+    out float4 outChanErr,
+    out float4 outUq0_p0, out float4 outUq1_p0
+#if ASTC_ENABLE_2P
+    , out float4 outUq0_p1, out float4 outUq1_p1
+#endif
+)
 {
     bool isDual = (stage == 1u);
     float4 uq0_p0 = 0.0, uq1_p0 = 0.0;
@@ -919,27 +906,36 @@ float AstcEvalCandidateError(
         if (pi == 0u) { uq0_p0 = uq0; uq1_p0 = uq1; swap0 = sw; }
         else          { uq0_p1 = uq0; uq1_p1 = uq1; swap1 = sw; }
     }
+    outUq0_p1 = uq0_p1;
+    outUq1_p1 = uq1_p1;
 #else
     AstcQuantizeEndpoints(e0_p0, e1_p0, effMode, epQuant, 0u, uq0_p0, uq1_p0, swap0);
 #endif
+    outUq0_p0 = uq0_p0;
+    outUq1_p0 = uq1_p0;
 
-    uint gridCount = gridW * gridH;
-    [loop] for (uint k = 0u; k < gridCount; ++k)
+    if (!skipWeightQuant)
     {
-        uint uq0;
-        AstcQuantizeWeight(g_AstcGrid0[k], wQuant, uq0);
-        g_AstcGridUq0[k] = uq0;
-        if (isDual)
+        uint gridCount = gridW * gridH;
+        uint planes = isDual ? 2u : 1u;
+        [loop] for (uint k = 0u; k < gridCount; ++k)
         {
-            uint uq1;
-            AstcQuantizeWeight(g_AstcGrid1[k], wQuant, uq1);
-            g_AstcGridUq1[k] = uq1;
+            uint packedUq = 0u;
+            [loop] for (uint pl = 0u; pl < planes; ++pl)
+            {
+                float wf = asfloat((pl == 0u) ? g_AstcGrid[k].x : g_AstcGrid[k].y);
+                uint uqP;
+                AstcQuantizeWeight(wf, wQuant, uqP);
+                packedUq |= (uqP << (pl * 8u));
+            }
+            g_AstcGrid[k].z = packedUq;
         }
     }
 
     float4 mask = AstcChannelMaskEx(effMode, 4u);
     float totalErr = 0.0;
     outChanErr = 0.0;
+    bool applySwap0 = !skipWeightQuant && swap0;
 
     [loop] for (uint y = 0u; y < BLOCK_Y; ++y)
     {
@@ -947,15 +943,15 @@ float AstcEvalCandidateError(
         {
             float imp;
             float4 p = AstcFetchWorkingPixel(baseX, baseY, x, y, effMode, imp);
-            uint w0;
-            ASTC_EVAL_INFILL(g_AstcGridUq0, x, y, BLOCK_X, BLOCK_Y, gridW, gridH, w0);
+            uint w0, w1;
+            ASTC_EVAL_INFILL_PAIR(g_AstcGrid, isDual, x, y, BLOCK_X, BLOCK_Y, gridW, gridH, w0, w1);
 
             float4 recon;
 #if ASTC_ENABLE_2P
             if (isTwoP)
             {
                 uint part = AstcEvalPartition2(p2, x, y);
-                uint effW0 = ((part == 0u) ? swap0 : swap1) ? (64u - w0) : w0;
+                uint effW0 = ((part == 0u) ? applySwap0 : swap1) ? (64u - w0) : w0;
                 recon = (part == 0u)
                     ? lerp(uq0_p0, uq1_p0, (float)effW0 * (1.0 / 64.0))
                     : lerp(uq0_p1, uq1_p1, (float)effW0 * (1.0 / 64.0));
@@ -963,13 +959,11 @@ float AstcEvalCandidateError(
             else
 #endif
             {
-                uint effW0 = swap0 ? (64u - w0) : w0;
+                uint effW0 = applySwap0 ? (64u - w0) : w0;
                 recon = lerp(uq0_p0, uq1_p0, (float)effW0 * (1.0 / 64.0));
                 if (isDual)
                 {
-                    uint w1;
-                    ASTC_EVAL_INFILL(g_AstcGridUq1, x, y, BLOCK_X, BLOCK_Y, gridW, gridH, w1);
-                    uint effW1 = swap0 ? (64u - w1) : w1;
+                    uint effW1 = applySwap0 ? (64u - w1) : w1;
                     float p1Val = lerp(AstcGetChannel(uq0_p0, ccs), AstcGetChannel(uq1_p0, ccs), (float)effW1 * (1.0 / 64.0));
                     recon = AstcSetChannel(recon, ccs, p1Val);
                 }
@@ -988,7 +982,7 @@ float AstcEvalCandidateError(
                 float4 diff = (p - recon) * mask;
                 float4 chImp = AstcGetChannelImp(effMode, imp);
                 float4 sq = diff * diff * chImp;
-                if (stage == 0u) outChanErr += sq;
+                if (!skipWeightQuant && stage == 0u) outChanErr += sq;
                 totalErr += sq.r + sq.g + sq.b + sq.a;
             }
         }
@@ -1113,18 +1107,20 @@ void AstcFitBothPartitions2P(
 }
 #endif // ASTC_ENABLE_2P
 
-// Unified post-quantization ideal endpoint refit for 1P single-plane and Dual-Plane blocks.
-void AstcRefitEndpoints(
+// Solves the post-quantization least-squares endpoint refit for 1P single-plane and Dual-Plane blocks.
+// Returns true if endpoints changed; caller evaluates refit error through the shared AstcEvalCandidateError site.
+bool AstcSolveRefitEndpoints(
     uint baseX, uint baseY,
     uint effMode,
     bool isDualPlane,
     uint ccs,
     uint gridW, uint gridH,
-    uint epQuant,
-    float4 curUqE0, float4 curUqE1)
+    float4 curUqE0, float4 curUqE1,
+    out float origErr,
+    out float4 refitE0, out float4 refitE1)
 {
     float4 mask = AstcChannelMaskEx(effMode, 4u);
-    float origErr = 0.0;
+    origErr = 0.0;
 
     float a00_p0 = 0.0, a01_p0 = 0.0, a11_p0 = 0.0;
     float a00_p0a = 0.0, a01_p0a = 0.0, a11_p0a = 0.0;
@@ -1139,18 +1135,15 @@ void AstcRefitEndpoints(
             float imp;
             float4 p = AstcFetchWorkingPixel(baseX, baseY, x, y, effMode, imp);
             float4 chImp = AstcGetChannelImp(effMode, imp);
-            uint w0_64;
-            ASTC_EVAL_INFILL(g_AstcGridUq0, x, y, BLOCK_X, BLOCK_Y, gridW, gridH, w0_64);
+            uint w0_64, w1_64;
+            ASTC_EVAL_INFILL_PAIR(g_AstcGrid, isDualPlane, x, y, BLOCK_X, BLOCK_Y, gridW, gridH, w0_64, w1_64);
             float w0 = (float)w0_64 * (1.0 / 64.0);
             float omw0 = 1.0 - w0;
 
             float4 recon = lerp(curUqE0, curUqE1, w0);
-            float w1 = w0;
+            float w1 = (float)w1_64 * (1.0 / 64.0);
             if (isDualPlane)
             {
-                uint w1_64;
-                ASTC_EVAL_INFILL(g_AstcGridUq1, x, y, BLOCK_X, BLOCK_Y, gridW, gridH, w1_64);
-                w1 = (float)w1_64 * (1.0 / 64.0);
                 recon = AstcSetChannel(recon, ccs, lerp(AstcGetChannel(curUqE0, ccs), AstcGetChannel(curUqE1, ccs), w1));
             }
 
@@ -1194,8 +1187,8 @@ void AstcRefitEndpoints(
         }
     }
 
-    float4 refitE0 = curUqE0;
-    float4 refitE1 = curUqE1;
+    refitE0 = curUqE0;
+    refitE1 = curUqE1;
     bool changed = false;
 
     float detP0 = a00_p0 * a11_p0 - a01_p0 * a01_p0;
@@ -1228,56 +1221,13 @@ void AstcRefitEndpoints(
         changed = true;
     }
 
-    if (!changed) return;
-
-    [loop] for (uint sv = 0u; sv < 8u; ++sv) g_AstcCandEpCodes[sv] = g_AstcEpCodes[sv];
-    float4 uq0, uq1;
-    bool dummySwapped;
-    AstcQuantizeEndpoints(refitE0, refitE1, effMode, epQuant, 0u, uq0, uq1, dummySwapped);
-
-    float refitErr = 0.0;
-    [loop] for (uint y2 = 0u; y2 < BLOCK_Y; ++y2)
-    {
-        [loop] for (uint x2 = 0u; x2 < BLOCK_X; ++x2)
-        {
-            float imp;
-            float4 p = AstcFetchWorkingPixel(baseX, baseY, x2, y2, effMode, imp);
-            float4 chImp = AstcGetChannelImp(effMode, imp);
-            uint w0_64;
-            ASTC_EVAL_INFILL(g_AstcGridUq0, x2, y2, BLOCK_X, BLOCK_Y, gridW, gridH, w0_64);
-            float4 recon = lerp(uq0, uq1, (float)w0_64 * (1.0 / 64.0));
-            if (isDualPlane)
-            {
-                uint w1_64;
-                ASTC_EVAL_INFILL(g_AstcGridUq1, x2, y2, BLOCK_X, BLOCK_Y, gridW, gridH, w1_64);
-                recon = AstcSetChannel(recon, ccs, lerp(AstcGetChannel(uq0, ccs), AstcGetChannel(uq1, ccs), (float)w1_64 * (1.0 / 64.0)));
-            }
-
-            if (isDualPlane && effMode == ASTC_EFF_LDR_NORMAL)
-            {
-                float2 nOrig = float2(p.w, p.x) * (2.0 / 255.0) - 1.0;
-                float zOrig = sqrt(saturate(1.0 - dot(nOrig, nOrig)));
-                float2 nRec = float2(recon.a, recon.r) * (2.0 / 255.0) - 1.0;
-                float zRec = sqrt(saturate(1.0 - dot(nRec, nRec)));
-                refitErr += max(0.0, 1.0 - (dot(nOrig, nRec) + zOrig * zRec));
-            }
-            else
-            {
-                float4 diff = (p - recon) * mask;
-                refitErr += dot(diff * diff, chImp);
-            }
-        }
-    }
-
-    if (refitErr >= origErr)
-    {
-        [loop] for (uint ei = 0u; ei < 8u; ++ei) g_AstcEpCodes[ei] = g_AstcCandEpCodes[ei];
-    }
+    return changed;
 }
 
 #endif // !ASTC_FAST_ONLY
 
-// Assembles the final winning AstcCandidate into a 128-bit physical ASTC block.
+#if defined(ASTC_FAST_ONLY)
+// Assembles the final winning AstcCandidate into a 128-bit physical ASTC block (Fast path).
 uint4 AstcAssembleBlock(uint baseX, uint baseY, uint effMode, AstcCandidate c)
 {
     uint epPerPart = AstcGetEpCountForEffMode(effMode);
@@ -1287,28 +1237,12 @@ uint4 AstcAssembleBlock(uint baseX, uint baseY, uint effMode, AstcCandidate c)
     uint totalWeights = gridCount;
 
     float4 uqE0 = 0.0, uqE1 = 0.0;
-#if ASTC_ENABLE_2P
-    float4 uq0_p1 = 0.0, uq1_p1 = 0.0;
-    uint partCnt = (c.isTwoPart != 0u) ? 2u : 1u;
-    [loop] for (uint pi = 0u; pi < partCnt; ++pi)
-    {
-        float4 te0 = (pi == 0u) ? c.e0 : c.e0_p1;
-        float4 te1 = (pi == 0u) ? c.e1 : c.e1_p1;
-        float4 tu0, tu1;
-        bool dummySwapped;
-        AstcQuantizeEndpoints(te0, te1, effMode, c.epQuant, pi * epPerPart, tu0, tu1, dummySwapped);
-        if (pi == 0u) { uqE0 = tu0; uqE1 = tu1; }
-        else          { uq0_p1 = tu0; uq1_p1 = tu1; }
-    }
-#else
     bool dummySwapped;
     AstcQuantizeEndpoints(c.e0, c.e1, effMode, c.epQuant, 0u, uqE0, uqE1, dummySwapped);
-#endif
 
     uint4 block = uint4(0u, 0u, 0u, 0u);
     bool weightsPackedDirect = false;
 
-#if defined(ASTC_FAST_ONLY)
     // Fast direct MSB-descending weight packing for 1-plane exact-grid power-of-2 weight modes:
     // eliminates g_AstcGrid0, g_AstcBiseVals, AstcEncodeBise (weights), and AstcReverse128.
     if (c.isDualPlane == 0u && c.gridW == BLOCK_X && c.gridH == BLOCK_Y)
@@ -1358,118 +1292,152 @@ uint4 AstcAssembleBlock(uint baseX, uint baseY, uint effMode, AstcCandidate c)
             weightsPackedDirect = true;
         }
     }
-#endif
 
     if (!weightsPackedDirect)
     {
-#if ASTC_ENABLE_2P
-        if (c.isTwoPart != 0u)
+        bool isDual = (c.isDualPlane != 0u);
+        uint exclCh = isDual ? c.dualPlaneChannel : 4u;
+        AstcComputeWeightGrid1P(baseX, baseY, effMode, exclCh, uqE0, uqE1, c.gridW, c.gridH);
+        if (isDual)
         {
-            AstcComputeWeightGrid2P(baseX, baseY, effMode, c.partSeed, uqE0, uqE1, uq0_p1, uq1_p1, c.gridW, c.gridH);
-            [loop] for (uint k = 0u; k < gridCount; ++k)
+            AstcComputePlane1WeightGrid(baseX, baseY, effMode, c.dualPlaneChannel, AstcGetChannel(uqE0, c.dualPlaneChannel), AstcGetChannel(uqE1, c.dualPlaneChannel), c.gridW, c.gridH);
+        }
+
+        [loop] for (uint k = 0u; k < gridCount; ++k)
+        {
+#if defined(ASTC_HDR_VARIANT)
+            uint dummyUq;
+            AstcSetBiseVal(k, AstcQuantizeWeight(asfloat(g_AstcGrid[k].x), c.wQuant, dummyUq));
+#else
+            uint planes = isDual ? 2u : 1u;
+            [loop] for (uint pl = 0u; pl < planes; ++pl)
             {
+                float wf = asfloat((pl == 0u) ? g_AstcGrid[k].x : g_AstcGrid[k].y);
                 uint dummyUq;
-                g_AstcBiseVals[k] = AstcQuantizeWeight(g_AstcGrid0[k], c.wQuant, dummyUq);
-            }
-        }
-        else
-#endif
-        {
-            bool isDual = (c.isDualPlane != 0u);
-            uint exclCh = isDual ? c.dualPlaneChannel : 4u;
-            AstcComputeWeightGrid1P(baseX, baseY, effMode, exclCh, uqE0, uqE1, c.gridW, c.gridH);
-            if (isDual)
-            {
-                AstcComputePlane1WeightGrid(baseX, baseY, effMode, c.dualPlaneChannel, AstcGetChannel(uqE0, c.dualPlaneChannel), AstcGetChannel(uqE1, c.dualPlaneChannel), c.gridW, c.gridH);
-            }
-
-            [loop] for (uint k = 0u; k < gridCount; ++k)
-            {
-                uint uq0;
-                uint code0 = AstcQuantizeWeight(g_AstcGrid0[k], c.wQuant, uq0);
-#if !defined(ASTC_FAST_ONLY)
-                g_AstcGridUq0[k] = uq0;
-#endif
-                if (isDual)
-                {
-                    uint uq1;
-                    g_AstcBiseVals[2u * k]      = code0;
-                    g_AstcBiseVals[2u * k + 1u] = AstcQuantizeWeight(g_AstcGrid1[k], c.wQuant, uq1);
-#if !defined(ASTC_FAST_ONLY)
-                    g_AstcGridUq1[k] = uq1;
-#endif
-                }
-                else
-                {
-                    g_AstcBiseVals[k] = code0;
-                }
-            }
-            if (isDual) totalWeights = gridCount * 2u;
-
-#if !defined(ASTC_FAST_ONLY)
-            if (_AstcQuality >= 1u)
-            {
-                AstcRefitEndpoints(baseX, baseY, effMode, isDual, c.dualPlaneChannel, c.gridW, c.gridH, c.epQuant, uqE0, uqE1);
+                AstcSetBiseVal(isDual ? (2u * k + pl) : k, AstcQuantizeWeight(wf, c.wQuant, dummyUq));
             }
 #endif
         }
+        if (isDual) totalWeights = gridCount * 2u;
 
-        // Fast direct MSB-descending weight packing when weight quant is pure power-of-2 (1..4 bits);
-        // otherwise pack via BISE at bit 0 and reverse all 128 bits.
         uint wRange2, wBits2, wTrits2, wQuints2;
         AstcGetQuantParams(c.wQuant, wRange2, wBits2, wTrits2, wQuints2);
         if (wTrits2 == 0u && wQuints2 == 0u && wBits2 >= 1u && wBits2 <= 4u)
         {
             [loop] for (uint wi = 0u; wi < totalWeights; ++wi)
             {
-                uint revW = AstcReverseSmallBits(g_AstcBiseVals[wi], wBits2);
+                uint revW = AstcReverseSmallBits(AstcGetBiseVal(wi), wBits2);
                 AstcWriteBits128(block, 128u - (wi + 1u) * wBits2, wBits2, revW);
             }
-        }
-        else
-        {
-            uint4 wBuf = uint4(0u, 0u, 0u, 0u);
-            AstcEncodeBise(wBuf, 0u, c.wQuant, totalWeights);
-            block = AstcReverse128(wBuf);
+            weightsPackedDirect = true;
         }
     }
 
-    // Header: BlockMode (11 bits) + PartitionCount-1 (2 bits)
-    AstcWriteBits128(block, 0u, 11u, c.blockMode);
-    uint epStartBit = 17u;
-    uint epTotalCount = epPerPart;
-#if ASTC_ENABLE_2P
-    if (c.isTwoPart != 0u)
+    [loop] for (uint bisePass = 0u; bisePass < 2u; ++bisePass)
     {
-        AstcWriteBits128(block, 11u, 2u, 1u);
-        AstcWriteBits128(block, 13u, 10u, c.partSeed);
-        // Matched CEM for both partitions: low 2 bits = 00, upper 4 bits = cem
-        AstcWriteBits128(block, 23u, 6u, cem << 2u);
-        epStartBit = 29u;
-        epTotalCount = epPerPart * 2u;
-    }
-    else
-#endif
-    {
-        AstcWriteBits128(block, 11u, 2u, 0u);
-        AstcWriteBits128(block, 13u, 4u, cem);
-        if (c.isDualPlane != 0u)
+        if (bisePass == 0u && weightsPackedDirect) continue;
+
+        uint4 dstBuf = uint4(0u, 0u, 0u, 0u);
+        uint startBit = 0u;
+        uint biseQ = c.wQuant;
+        uint biseCnt = totalWeights;
+
+        if (bisePass == 1u)
         {
-            uint weightBits = AstcGetBiseBitCount(totalWeights, c.wQuant);
-            AstcWriteBits128(block, 128u - weightBits - 2u, 2u, c.dualPlaneChannel);
+            AstcWriteBits128(block, 0u, 11u, c.blockMode);
+            AstcWriteBits128(block, 11u, 2u, 0u);
+            AstcWriteBits128(block, 13u, 4u, cem);
+            if (c.isDualPlane != 0u)
+            {
+                uint weightBits = AstcGetBiseBitCount(totalWeights, c.wQuant);
+                AstcWriteBits128(block, 128u - weightBits - 2u, 2u, c.dualPlaneChannel);
+            }
+            [loop] for (uint ei = 0u; ei < epPerPart; ++ei) AstcSetBiseVal(ei, ASTC_EP_CUR(ei));
+            dstBuf = block;
+            startBit = 17u;
+            biseQ = c.epQuant;
+            biseCnt = epPerPart;
+        }
+
+        AstcEncodeBise(dstBuf, startBit, biseQ, biseCnt);
+        block = (bisePass == 0u) ? AstcReverse128(dstBuf) : dstBuf;
+    }
+
+    return block;
+}
+#else
+// Packs pre-computed weights (packed in g_AstcGrid.w) and endpoints (ASTC_EP_BEST) into a 128-bit ASTC block.
+uint4 AstcPackFinalBlock(uint effMode, AstcCandidate c, uint totalWeights)
+{
+    uint epPerPart = AstcGetEpCountForEffMode(effMode);
+    uint cem = AstcGetCemForEffMode(effMode);
+    uint4 block = uint4(0u, 0u, 0u, 0u);
+
+    uint wRange2, wBits2, wTrits2, wQuints2;
+    AstcGetQuantParams(c.wQuant, wRange2, wBits2, wTrits2, wQuints2);
+    bool directPo2Weights = (wTrits2 == 0u && wQuints2 == 0u && wBits2 >= 1u && wBits2 <= 4u);
+    if (directPo2Weights)
+    {
+        [loop] for (uint wi = 0u; wi < totalWeights; ++wi)
+        {
+            uint revW = AstcReverseSmallBits(AstcGetBiseVal(wi), wBits2);
+            AstcWriteBits128(block, 128u - (wi + 1u) * wBits2, wBits2, revW);
         }
     }
-    [loop] for (uint ei = 0u; ei < epTotalCount; ++ei) g_AstcBiseVals[ei] = g_AstcEpCodes[ei];
-    AstcEncodeBise(block, epStartBit, c.epQuant, epTotalCount);
+
+    // Single AstcEncodeBise call site: pass 0 packs non-Po2 weights (reversed), pass 1 writes header and packs endpoints.
+    [loop] for (uint bisePass = 0u; bisePass < 2u; ++bisePass)
+    {
+        if (bisePass == 0u && directPo2Weights) continue;
+
+        uint4 dstBuf = uint4(0u, 0u, 0u, 0u);
+        uint startBit = 0u;
+        uint biseQ = c.wQuant;
+        uint biseCnt = totalWeights;
+
+        if (bisePass == 1u)
+        {
+            // Header: BlockMode (11 bits) + PartitionCount-1 (2 bits)
+            AstcWriteBits128(block, 0u, 11u, c.blockMode);
+            startBit = 17u;
+            biseCnt = epPerPart;
+            biseQ = c.epQuant;
+#if ASTC_ENABLE_2P
+            if (c.isTwoPart != 0u)
+            {
+                AstcWriteBits128(block, 11u, 2u, 1u);
+                AstcWriteBits128(block, 13u, 10u, c.partSeed);
+                // Matched CEM for both partitions: low 2 bits = 00, upper 4 bits = cem
+                AstcWriteBits128(block, 23u, 6u, cem << 2u);
+                startBit = 29u;
+                biseCnt = epPerPart * 2u;
+            }
+            else
+#endif
+            {
+                AstcWriteBits128(block, 11u, 2u, 0u);
+                AstcWriteBits128(block, 13u, 4u, cem);
+                if (c.isDualPlane != 0u)
+                {
+                    uint weightBits = AstcGetBiseBitCount(totalWeights, c.wQuant);
+                    AstcWriteBits128(block, 128u - weightBits - 2u, 2u, c.dualPlaneChannel);
+                }
+            }
+            [loop] for (uint ei = 0u; ei < biseCnt; ++ei) AstcSetBiseVal(ei, ASTC_EP_BEST(ei));
+            dstBuf = block;
+        }
+
+        AstcEncodeBise(dstBuf, startBit, biseQ, biseCnt);
+        block = (bisePass == 0u) ? AstcReverse128(dstBuf) : dstBuf;
+    }
 
     return block;
 }
 
-#if !defined(ASTC_FAST_ONLY)
-
 void AstcTryCandidate(
     uint baseX, uint baseY, uint effMode,
     uint stage, uint ccs,
+    bool isRefitPass, float refitThreshold,
 #if ASTC_ENABLE_2P
     uint partSeed, AstcPart2Params p2,
 #endif
@@ -1483,59 +1451,64 @@ void AstcTryCandidate(
     inout float4 bestChanErr)
 {
     float4 chanErr;
+    float4 uq0_p0, uq1_p0;
+    float errLimit = isRefitPass ? refitThreshold : best.error;
 #if ASTC_ENABLE_2P
-    float err = AstcEvalCandidateError(baseX, baseY, effMode, stage, ccs, p2, e0_p0, e1_p0, e0_p1, e1_p1, gw, gh, wQ, epQ, best.error, chanErr);
+    float4 uq0_p1, uq1_p1;
+    float err = AstcEvalCandidateError(baseX, baseY, effMode, stage, ccs, isRefitPass, p2, e0_p0, e1_p0, e0_p1, e1_p1, gw, gh, wQ, epQ, errLimit, chanErr, uq0_p0, uq1_p0, uq0_p1, uq1_p1);
 #else
-    float err = AstcEvalCandidateError(baseX, baseY, effMode, stage, ccs, e0_p0, e1_p0, gw, gh, wQ, epQ, best.error, chanErr);
+    float err = AstcEvalCandidateError(baseX, baseY, effMode, stage, ccs, isRefitPass, e0_p0, e1_p0, gw, gh, wQ, epQ, errLimit, chanErr, uq0_p0, uq1_p0);
 #endif
-    if (err < best.error)
+    if (err < errLimit)
     {
-        best.blockMode = bm;
-        best.gridW = gw;
-        best.gridH = gh;
-        best.wQuant = wQ;
-        best.epQuant = epQ;
-        best.isDualPlane = (stage == 1u) ? 1u : 0u;
-        best.dualPlaneChannel = (stage == 1u) ? ccs : 3u;
-        best.error = err;
-        best.e0 = e0_p0;
-        best.e1 = e1_p0;
+        uint epPerPart = AstcGetEpCountForEffMode(effMode);
 #if ASTC_ENABLE_2P
-        best.isTwoPart = (stage == 2u) ? 1u : 0u;
-        best.partSeed = (stage == 2u) ? partSeed : 0u;
-        if (stage == 2u)
-        {
-            best.e0_p1 = e0_p1;
-            best.e1_p1 = e1_p1;
-        }
+        uint epTotal = (!isRefitPass && stage == 2u) ? (epPerPart * 2u) : epPerPart;
+#else
+        uint epTotal = epPerPart;
 #endif
-        if (stage == 0u)
+        [loop] for (uint ei = 0u; ei < epTotal; ++ei) ASTC_EP_BEST(ei) = ASTC_EP_CUR(ei);
+
+        if (!isRefitPass)
         {
-            bestChanErr = chanErr;
+            best.blockMode = bm;
+            best.gridW = gw;
+            best.gridH = gh;
+            best.wQuant = wQ;
+            best.epQuant = epQ;
+            best.isDualPlane = (stage == 1u) ? 1u : 0u;
+            best.dualPlaneChannel = (stage == 1u) ? ccs : 3u;
+            best.error = err;
+            best.e0 = uq0_p0;
+            best.e1 = uq1_p0;
+#if ASTC_ENABLE_2P
+            best.isTwoPart = (stage == 2u) ? 1u : 0u;
+            best.partSeed = (stage == 2u) ? partSeed : 0u;
+            if (stage == 2u)
+            {
+                best.e0_p1 = uq0_p1;
+                best.e1_p1 = uq1_p1;
+            }
+#endif
+            if (stage == 0u)
+            {
+                bestChanErr = chanErr;
+            }
         }
     }
 }
 
 #if ASTC_ENABLE_2P
 // Curated 16 geometrically diverse ASTC 2-partition seeds (vertical, horizontal, diagonals, corners).
+static const uint kAstcCuratedSeeds[16] =
+{
+    16u, 28u, 31u, 78u, 17u, 39u, 116u, 72u,
+    107u, 43u, 110u, 252u, 61u, 76u, 210u, 137u
+};
+
 uint AstcGetCuratedSeed(uint idx)
 {
-    if (idx == 0u)  return 16u;
-    if (idx == 1u)  return 28u;
-    if (idx == 2u)  return 31u;
-    if (idx == 3u)  return 78u;
-    if (idx == 4u)  return 17u;
-    if (idx == 5u)  return 39u;
-    if (idx == 6u)  return 116u;
-    if (idx == 7u)  return 72u;
-    if (idx == 8u)  return 107u;
-    if (idx == 9u)  return 43u;
-    if (idx == 10u) return 110u;
-    if (idx == 11u) return 252u;
-    if (idx == 12u) return 61u;
-    if (idx == 13u) return 76u;
-    if (idx == 14u) return 210u;
-    return 137u;
+    return kAstcCuratedSeeds[idx & 15u];
 }
 
 // Fast heuristic to select the best 2-partition seed by minimizing per-channel weighted intra-partition variance.
@@ -1635,6 +1608,8 @@ uint4 AstcEncodeBlock(uint blockXIdx, uint blockYIdx)
     float4 preMinC = 0.0;
     float4 preMaxC = 0.0;
     bool hasPreStats = true;
+    bool isVoid = false;
+    uint4 resultBlock = uint4(0u, 0u, 0u, 0u);
 
 #if !defined(ASTC_HDR_VARIANT)
     // ------------------------------------------------------------------------
@@ -1695,7 +1670,8 @@ uint4 AstcEncodeBlock(uint blockXIdx, uint blockYIdx)
         effMode = ASTC_EFF_LDR_NORMAL;
         if (min8.x == max8.x && min8.w == max8.w)
         {
-            return AstcEncodeVoidExtentLDR(uint4(first8.x, first8.x, first8.x, first8.w) * 257u);
+            resultBlock = AstcEncodeVoidExtentLDR(uint4(first8.x, first8.x, first8.x, first8.w) * 257u);
+            isVoid = true;
         }
     }
     else if (isRgbOnlyMode || min8.a == 255u)
@@ -1704,7 +1680,8 @@ uint4 AstcEncodeBlock(uint blockXIdx, uint blockYIdx)
         effMode = ASTC_EFF_LDR_RGB;
         if (min8.r == max8.r && min8.g == max8.g && min8.b == max8.b)
         {
-            return AstcEncodeVoidExtentLDR(uint4(first8.rgb, 255u) * 257u);
+            resultBlock = AstcEncodeVoidExtentLDR(uint4(first8.rgb, 255u) * 257u);
+            isVoid = true;
         }
     }
     else
@@ -1712,13 +1689,17 @@ uint4 AstcEncodeBlock(uint blockXIdx, uint blockYIdx)
         effMode = ASTC_EFF_LDR_RGBA;
         if (min8.r == max8.r && min8.g == max8.g && min8.b == max8.b && min8.a == max8.a)
         {
-            return AstcEncodeVoidExtentLDR(first8 * 257u);
+            resultBlock = AstcEncodeVoidExtentLDR(first8 * 257u);
+            isVoid = true;
         }
     }
 
-    preMeanP = sumP / max(sumW, 1e-6);
-    preMinC = (float4)min8;
-    preMaxC = (float4)max8;
+    if (!isVoid)
+    {
+        preMeanP = sumP / max(sumW, 1e-6);
+        preMinC = (float4)min8;
+        preMaxC = (float4)max8;
+    }
 #else
     // ------------------------------------------------------------------------
     // Step 1 + 2 (HDR): Single-pass texture load -> LNS16 cache + Void-Extent + block stats
@@ -1752,7 +1733,10 @@ uint4 AstcEncodeBlock(uint blockXIdx, uint blockYIdx)
 
             float4 lns = AstcFloatToLns4(r);
             if (isHdrRgbOnly) lns.a = 65535.0;
-            g_AstcPackedBlock[rowOff + x] = AstcPackRgba16(lns);
+            uint pIdx = rowOff + x;
+            uint2 pk16 = AstcPackRgba16(lns);
+            if ((pIdx & 1u) == 0u) g_AstcPackedBlock[pIdx >> 1u].xy = pk16;
+            else                   g_AstcPackedBlock[pIdx >> 1u].zw = pk16;
             sumLns += lns;
             minLns = min(minLns, lns);
             maxLns = max(maxLns, lns);
@@ -1782,10 +1766,11 @@ uint4 AstcEncodeBlock(uint blockXIdx, uint blockYIdx)
             AstcFloatToHalfU16(rawFirst.g),
             AstcFloatToHalfU16(rawFirst.b),
             (effMode == ASTC_EFF_HDR_RGB) ? 0x3C00u : AstcFloatToHalfU16(rawFirst.a));
-        return AstcEncodeVoidExtentHDR(f16);
+        resultBlock = AstcEncodeVoidExtentHDR(f16);
+        isVoid = true;
     }
 
-    if (effMode == ASTC_EFF_HDR_RGB_LDR_ALPHA)
+    if (!isVoid && effMode == ASTC_EFF_HDR_RGB_LDR_ALPHA)
     {
         // Scale LDR alpha [0,1] into [0,65535] to match CEM 14 working space.
         [loop] for (uint cy = 0u; cy < BLOCK_Y; ++cy)
@@ -1797,13 +1782,15 @@ uint4 AstcEncodeBlock(uint blockXIdx, uint blockYIdx)
                 uint px = min(baseX + cx, _AstcSrcWidth - 1u);
                 float ra = saturate(_AstcSourceTex.Load(int3(px, py, _AstcMipLevel)).a);
                 uint a16 = (uint)clamp(floor(ra * 65535.0 + 0.5), 0.0, 65535.0);
-                uint2 pk = g_AstcPackedBlock[rowOff + cx];
-                g_AstcPackedBlock[rowOff + cx] = uint2(pk.x, (pk.y & 0xFFFFu) | (a16 << 16u));
+                uint cIdx = rowOff + cx;
+                uint cSlot = cIdx >> 1u;
+                if ((cIdx & 1u) == 0u) g_AstcPackedBlock[cSlot].y = (g_AstcPackedBlock[cSlot].y & 0xFFFFu) | (a16 << 16u);
+                else                   g_AstcPackedBlock[cSlot].w = (g_AstcPackedBlock[cSlot].w & 0xFFFFu) | (a16 << 16u);
             }
         }
         hasPreStats = false;
     }
-    else
+    else if (!isVoid)
     {
         preMeanP = sumLns * (1.0 / (float)(BLOCK_X * BLOCK_Y));
         preMinC = minLns;
@@ -1814,6 +1801,8 @@ uint4 AstcEncodeBlock(uint blockXIdx, uint blockYIdx)
     // ------------------------------------------------------------------------
     // Step 3: Endpoint Fitting & Mode Selection
     // ------------------------------------------------------------------------
+    if (!isVoid)
+    {
     AstcCandidate best;
     best.blockMode = 0x251u;
     best.gridW = 4u;
@@ -1841,16 +1830,8 @@ uint4 AstcEncodeBlock(uint blockXIdx, uint blockYIdx)
 #endif
 
 #if defined(ASTC_FAST_ONLY)
-    uint refineIters = 0u;
-#elif defined(ASTC_NO_2P)
-    uint refineIters = (!isNormal) ? 1u : 0u;
-#else
-    uint refineIters = (!isNormal && _AstcQuality >= 1u) ? ((_AstcQuality >= 2u) ? 2u : 1u) : 0u;
-#endif
     float4 e0, e1;
-    AstcFitSubsetEndpoints(baseX, baseY, effMode, isNormal ? 3u : 4u, 0u, 2u, refineIters, hasPreStats, preMeanP, preMinC, preMaxC, e0, e1);
-
-#if defined(ASTC_FAST_ONLY)
+    AstcFitSubsetEndpoints(baseX, baseY, effMode, isNormal ? 3u : 4u, 0u, 2u, 0u, hasPreStats, preMeanP, preMinC, preMaxC, e0, e1);
     best.e0 = e0;
     best.e1 = e1;
     if (isNormal)
@@ -1882,45 +1863,15 @@ uint4 AstcEncodeBlock(uint blockXIdx, uint blockYIdx)
         best.blockMode = 0x0E2u; best.gridW = 5u; best.gridH = 5u; best.wQuant = ASTC_QUANT_4;  best.epQuant = ASTC_QUANT_192;
 #endif
     }
+    resultBlock = AstcAssembleBlock(baseX, baseY, effMode, best);
 #else
-#if !defined(ASTC_NO_2P)
-    if (_AstcQuality == 0u)
+    uint finalTotalWeights = 16u;
     {
-        best.e0 = e0;
-        best.e1 = e1;
-        if (isNormal)
-        {
-            best.blockMode = 0x452u; best.gridW = 4u; best.gridH = 4u; best.wQuant = ASTC_QUANT_5; best.epQuant = ASTC_QUANT_256;
-            best.isDualPlane = 1u; best.dualPlaneChannel = 3u;
-        }
-        else if (!hasAlpha)
-        {
-#if BLOCK_X == 4
-            best.blockMode = 0x242u; best.gridW = 4u; best.gridH = 4u; best.wQuant = ASTC_QUANT_16; best.epQuant = ASTC_QUANT_192;
-#elif BLOCK_X == 5
-            best.blockMode = 0x0F3u; best.gridW = 5u; best.gridH = 5u; best.wQuant = ASTC_QUANT_8;  best.epQuant = ASTC_QUANT_64;
-#elif BLOCK_X == 6
-            best.blockMode = 0x108u; best.gridW = 6u; best.gridH = 6u; best.wQuant = ASTC_QUANT_4;  best.epQuant = ASTC_QUANT_80;
+#if defined(ASTC_NO_2P)
+        uint refineIters = (!isNormal) ? 1u : 0u;
 #else
-            best.blockMode = 0x0E3u; best.gridW = 5u; best.gridH = 5u; best.wQuant = ASTC_QUANT_6;  best.epQuant = ASTC_QUANT_192;
+        uint refineIters = (!isNormal && _AstcQuality >= 1u) ? ((_AstcQuality >= 2u) ? 2u : 1u) : 0u;
 #endif
-        }
-        else
-        {
-#if BLOCK_X == 4
-            best.blockMode = 0x053u; best.gridW = 4u; best.gridH = 4u; best.wQuant = ASTC_QUANT_8;  best.epQuant = ASTC_QUANT_192;
-#elif BLOCK_X == 5
-            best.blockMode = 0x0E2u; best.gridW = 5u; best.gridH = 5u; best.wQuant = ASTC_QUANT_4;  best.epQuant = ASTC_QUANT_192;
-#elif BLOCK_X == 6
-            best.blockMode = 0x108u; best.gridW = 6u; best.gridH = 6u; best.wQuant = ASTC_QUANT_4;  best.epQuant = ASTC_QUANT_24;
-#else
-            best.blockMode = 0x0E2u; best.gridW = 5u; best.gridH = 5u; best.wQuant = ASTC_QUANT_4;  best.epQuant = ASTC_QUANT_192;
-#endif
-        }
-    }
-    else
-#endif
-    {
         float4 bestChanErr = 0.0;
 #if ASTC_ENABLE_2P
         AstcPart2Params p2Params;
@@ -1934,87 +1885,118 @@ uint4 AstcEncodeBlock(uint blockXIdx, uint blockYIdx)
         float earlyOutErr = (hasAlpha ? 4.0 : 3.0) * (255.0 * 255.0 * 1e-5) * (float)(BLOCK_X * BLOCK_Y);
 #endif
 
-        // Unified multi-stage candidate search: stage 0 = 1P, stage 1 = Dual-Plane, stage 2 = 2P (High quality).
-        // Consolidates AstcTryCandidate / AstcEvalCandidateError / AstcComputeWeightGrid1P to a single inlined site.
+        // Unified multi-stage candidate search + finalization pass:
+        // stage 0 = 1P, stage 1 = Dual-Plane, [stage 2 = 2P], stage == maxStage = final weight quant & endpoint refit.
+        // Consolidates AstcFitSubsetEndpoints, AstcQuantizeEndpoints, AstcEvalCandidateError, and weight-grid functions
+        // to single inlined sites to minimize FXC/DXC/HLSLcc compile time and VGPR pressure.
 #if ASTC_ENABLE_2P
         const uint maxStage = 3u;
 #else
         const uint maxStage = 2u;
 #endif
-        [loop] for (uint stage = 0u; stage < maxStage; ++stage)
+        [loop] for (uint stage = 0u; stage <= maxStage; ++stage)
         {
-            if (stage == 0u && isNormal) continue;
+            bool isFinalPass = (stage == maxStage);
+            if (!isFinalPass)
+            {
+                if (stage == 0u && isNormal) continue;
 #if defined(ASTC_NO_2P) && !defined(ASTC_HDR_VARIANT)
-            if (stage == 1u && canEarlyOut && best.error <= earlyOutErr) break;
+                if (stage == 1u && canEarlyOut && best.error <= earlyOutErr) continue;
 #endif
 #if ASTC_ENABLE_2P
-            if (stage == 2u && (isNormal || _AstcQuality < 2u)) continue;
+                if (stage == 2u && (isNormal || _AstcQuality < 2u)) continue;
 #endif
+            }
 
+            uint effStage = stage;
             uint stageCcs = 4u;
-            float4 sE0_p0 = e0, sE1_p0 = e1;
+            float4 sE0_p0 = 0.0, sE1_p0 = 0.0;
 #if ASTC_ENABLE_2P
             uint stageSeed = 0u;
             float4 sE0_p1 = 0.0, sE1_p1 = 0.0;
 #endif
-            uint candCount = 0u;
+            uint candCount = 1u;
 
-            if (stage == 0u)
+            if (isFinalPass)
             {
+#if ASTC_ENABLE_2P
+                if (best.isTwoPart != 0u)
+                {
+                    effStage = 2u;
+                    stageSeed = best.partSeed;
+                    sE0_p0 = best.e0; sE1_p0 = best.e1;
+                    sE0_p1 = best.e0_p1; sE1_p1 = best.e1_p1;
+                }
+                else
+#endif
+                {
+                    effStage = (best.isDualPlane != 0u) ? 1u : 0u;
+                    stageCcs = (best.isDualPlane != 0u) ? best.dualPlaneChannel : 4u;
+                    sE0_p0 = best.e0; sE1_p0 = best.e1;
+                }
+            }
+            else if (stage < 2u)
+            {
+                uint fitRefine = refineIters;
+                if (stage == 0u)
+                {
+                    stageCcs = 4u;
 #if defined(ASTC_NO_2P)
 #if BLOCK_X >= 6
-                candCount = 4u;
+                    candCount = 4u;
 #elif BLOCK_X >= 5
-                candCount = 3u;
+                    candCount = 3u;
 #else
-                candCount = 2u;
+                    candCount = 2u;
 #endif
 #else
-                if (!hasAlpha)
-                {
+                    if (!hasAlpha)
+                    {
 #if BLOCK_X >= 8
-                    candCount = 12u;
+                        candCount = 12u;
 #elif BLOCK_X >= 6
-                    candCount = 10u;
+                        candCount = 10u;
 #elif BLOCK_X >= 5
-                    candCount = 6u;
+                        candCount = 6u;
 #else
-                    candCount = 3u;
+                        candCount = 3u;
+#endif
+                    }
+                    else
+                    {
+#if BLOCK_X >= 6
+                        candCount = 8u;
+#elif BLOCK_X >= 5
+                        candCount = 5u;
+#else
+                        candCount = 3u;
+#endif
+                    }
 #endif
                 }
                 else
                 {
-#if BLOCK_X >= 6
-                    candCount = 8u;
-#elif BLOCK_X >= 5
-                    candCount = 5u;
-#else
-                    candCount = 3u;
-#endif
-                }
-#endif
-            }
-            else if (stage == 1u)
-            {
-                stageCcs = 3u;
-                if (!isNormal)
-                {
-                    stageCcs = 0u;
-                    float maxChErr = bestChanErr.r;
-                    if (bestChanErr.g > maxChErr) { maxChErr = bestChanErr.g; stageCcs = 1u; }
-                    if (bestChanErr.b > maxChErr) { maxChErr = bestChanErr.b; stageCcs = 2u; }
-                    if (hasAlpha && bestChanErr.a > maxChErr) { stageCcs = 3u; }
-                    AstcFitSubsetEndpoints(baseX, baseY, effMode, stageCcs, 0u, 2u, 1u, hasPreStats, preMeanP, preMinC, preMaxC, sE0_p0, sE1_p0);
-                }
+                    stageCcs = 3u;
+                    fitRefine = isNormal ? 0u : 1u;
+                    if (!isNormal)
+                    {
+                        stageCcs = 0u;
+                        float maxChErr = bestChanErr.r;
+                        if (bestChanErr.g > maxChErr) { maxChErr = bestChanErr.g; stageCcs = 1u; }
+                        if (bestChanErr.b > maxChErr) { maxChErr = bestChanErr.b; stageCcs = 2u; }
+                        if (hasAlpha && bestChanErr.a > maxChErr) { stageCcs = 3u; }
+                    }
 #if BLOCK_X >= 5
 #if defined(ASTC_NO_2P)
-                candCount = isNormal ? 4u : 2u;
+                    candCount = isNormal ? 4u : 2u;
 #else
-                candCount = isNormal ? 4u : 3u;
+                    candCount = isNormal ? 4u : 3u;
 #endif
 #else
-                candCount = 2u;
+                    candCount = 2u;
 #endif
+                }
+                AstcFitSubsetEndpoints(baseX, baseY, effMode, stageCcs, 0u, 2u, fitRefine, hasPreStats, preMeanP, preMinC, preMaxC, sE0_p0, sE1_p0);
             }
 #if ASTC_ENABLE_2P
             else
@@ -2034,8 +2016,12 @@ uint4 AstcEncodeBlock(uint blockXIdx, uint blockYIdx)
             uint cachedGW = 0u, cachedGH = 0u;
             [loop] for (uint ci = 0u; ci < candCount; ++ci)
             {
-                uint bm, gw, gh, wQ, epQ;
-                if (stage == 0u)
+                uint bm = 0u, gw = 4u, gh = 4u, wQ = 0u, epQ = 0u;
+                if (isFinalPass)
+                {
+                    bm = best.blockMode; gw = best.gridW; gh = best.gridH; wQ = best.wQuant; epQ = best.epQuant;
+                }
+                else if (stage == 0u)
                 {
 #if defined(ASTC_NO_2P)
                     if (!hasAlpha)
@@ -2085,27 +2071,47 @@ uint4 AstcEncodeBlock(uint blockXIdx, uint blockYIdx)
                     {
                         if (ci == 0u)      { bm = 0x251u; gw = 4u; gh = 4u; wQ = ASTC_QUANT_12; epQ = ASTC_QUANT_256; }
                         else if (ci == 1u) { bm = 0x242u; gw = 4u; gh = 4u; wQ = ASTC_QUANT_16; epQ = ASTC_QUANT_192; }
+#if BLOCK_X >= 5
                         else if (ci == 2u) { bm = 0x252u; gw = 4u; gh = 4u; wQ = ASTC_QUANT_20; epQ = ASTC_QUANT_96;  }
                         else if (ci == 3u) { bm = 0x0F2u; gw = 5u; gh = 5u; wQ = ASTC_QUANT_5;  epQ = ASTC_QUANT_256; }
                         else if (ci == 4u) { bm = 0x0E3u; gw = 5u; gh = 5u; wQ = ASTC_QUANT_6;  epQ = ASTC_QUANT_192; }
+#if BLOCK_X >= 6
                         else if (ci == 5u) { bm = 0x0F3u; gw = 5u; gh = 5u; wQ = ASTC_QUANT_8;  epQ = ASTC_QUANT_64;  }
                         else if (ci == 6u) { bm = 0x114u; gw = 6u; gh = 6u; wQ = ASTC_QUANT_3;  epQ = ASTC_QUANT_256; }
                         else if (ci == 7u) { bm = 0x108u; gw = 6u; gh = 6u; wQ = ASTC_QUANT_4;  epQ = ASTC_QUANT_80;  }
                         else if (ci == 8u) { bm = 0x143u; gw = 6u; gh = 4u; wQ = ASTC_QUANT_6;  epQ = ASTC_QUANT_256; }
+#if BLOCK_X >= 8
                         else if (ci == 9u) { bm = 0x04Fu; gw = 4u; gh = 6u; wQ = ASTC_QUANT_6;  epQ = ASTC_QUANT_256; }
                         else if (ci == 10u){ bm = 0x046u; gw = 8u; gh = 4u; wQ = ASTC_QUANT_4;  epQ = ASTC_QUANT_192; }
                         else               { bm = 0x04Au; gw = 4u; gh = 8u; wQ = ASTC_QUANT_4;  epQ = ASTC_QUANT_192; }
+#else
+                        else               { bm = 0x04Fu; gw = 4u; gh = 6u; wQ = ASTC_QUANT_6;  epQ = ASTC_QUANT_256; }
+#endif
+#else
+                        else               { bm = 0x0F3u; gw = 5u; gh = 5u; wQ = ASTC_QUANT_8;  epQ = ASTC_QUANT_64;  }
+#endif
+#else
+                        else               { bm = 0x252u; gw = 4u; gh = 4u; wQ = ASTC_QUANT_20; epQ = ASTC_QUANT_96;  }
+#endif
                     }
                     else
                     {
                         if (ci == 0u)      { bm = 0x043u; gw = 4u; gh = 4u; wQ = ASTC_QUANT_6;  epQ = ASTC_QUANT_256; }
                         else if (ci == 1u) { bm = 0x053u; gw = 4u; gh = 4u; wQ = ASTC_QUANT_8;  epQ = ASTC_QUANT_192; }
+#if BLOCK_X >= 5
                         else if (ci == 2u) { bm = 0x251u; gw = 4u; gh = 4u; wQ = ASTC_QUANT_12; epQ = ASTC_QUANT_96;  }
                         else if (ci == 3u) { bm = 0x0E2u; gw = 5u; gh = 5u; wQ = ASTC_QUANT_4;  epQ = ASTC_QUANT_192; }
+#if BLOCK_X >= 6
                         else if (ci == 4u) { bm = 0x0F2u; gw = 5u; gh = 5u; wQ = ASTC_QUANT_5;  epQ = ASTC_QUANT_80;  }
                         else if (ci == 5u) { bm = 0x114u; gw = 6u; gh = 6u; wQ = ASTC_QUANT_3;  epQ = ASTC_QUANT_96;  }
                         else if (ci == 6u) { bm = 0x142u; gw = 6u; gh = 4u; wQ = ASTC_QUANT_4;  epQ = ASTC_QUANT_192; }
                         else               { bm = 0x04Eu; gw = 4u; gh = 6u; wQ = ASTC_QUANT_4;  epQ = ASTC_QUANT_192; }
+#else
+                        else               { bm = 0x0F2u; gw = 5u; gh = 5u; wQ = ASTC_QUANT_5;  epQ = ASTC_QUANT_80;  }
+#endif
+#else
+                        else               { bm = 0x251u; gw = 4u; gh = 4u; wQ = ASTC_QUANT_12; epQ = ASTC_QUANT_96;  }
+#endif
                     }
 #endif
                 }
@@ -2158,7 +2164,7 @@ uint4 AstcEncodeBlock(uint blockXIdx, uint blockYIdx)
                 if (gw != cachedGW || gh != cachedGH)
                 {
 #if ASTC_ENABLE_2P
-                    if (stage == 2u)
+                    if (effStage == 2u)
                     {
                         AstcComputeWeightGrid2P(baseX, baseY, effMode, stageSeed, sE0_p0, sE1_p0, sE0_p1, sE1_p1, gw, gh);
                     }
@@ -2166,7 +2172,7 @@ uint4 AstcEncodeBlock(uint blockXIdx, uint blockYIdx)
 #endif
                     {
                         AstcComputeWeightGrid1P(baseX, baseY, effMode, stageCcs, sE0_p0, sE1_p0, gw, gh);
-                        if (stage == 1u)
+                        if (effStage == 1u)
                         {
                             AstcComputePlane1WeightGrid(baseX, baseY, effMode, stageCcs, AstcGetChannel(sE0_p0, stageCcs), AstcGetChannel(sE1_p0, stageCcs), gw, gh);
                         }
@@ -2175,17 +2181,50 @@ uint4 AstcEncodeBlock(uint blockXIdx, uint blockYIdx)
                     cachedGH = gh;
                 }
 
+                bool runEval = !isFinalPass;
+                float refitOrigErr = 0.0;
+                float4 evalE0 = sE0_p0, evalE1 = sE1_p0;
+
+                if (isFinalPass)
+                {
+                    uint gridCount = gw * gh;
+                    bool isDualFinal = (effStage == 1u);
+                    uint planes = isDualFinal ? 2u : 1u;
+                    [loop] for (uint k = 0u; k < gridCount; ++k)
+                    {
+                        uint packedUq = 0u;
+                        [loop] for (uint pl = 0u; pl < planes; ++pl)
+                        {
+                            float wf = asfloat((pl == 0u) ? g_AstcGrid[k].x : g_AstcGrid[k].y);
+                            uint uqP;
+                            AstcSetBiseVal(isDualFinal ? (2u * k + pl) : k, AstcQuantizeWeight(wf, wQ, uqP));
+                            packedUq |= (uqP << (pl * 8u));
+                        }
+                        g_AstcGrid[k].z = packedUq;
+                    }
+                    finalTotalWeights = isDualFinal ? (gridCount * 2u) : gridCount;
+
+                    if (effStage < 2u && _AstcQuality >= 1u)
+                    {
+                        runEval = AstcSolveRefitEndpoints(baseX, baseY, effMode, isDualFinal, stageCcs, gw, gh, best.e0, best.e1, refitOrigErr, evalE0, evalE1);
+                    }
+                }
+
+                if (runEval)
+                {
 #if ASTC_ENABLE_2P
-                AstcTryCandidate(baseX, baseY, effMode, stage, stageCcs, stageSeed, p2Params, sE0_p0, sE1_p0, sE0_p1, sE1_p1, bm, gw, gh, wQ, epQ, best, bestChanErr);
+                    AstcTryCandidate(baseX, baseY, effMode, effStage, stageCcs, isFinalPass, refitOrigErr, stageSeed, p2Params, evalE0, evalE1, sE0_p1, sE1_p1, bm, gw, gh, wQ, epQ, best, bestChanErr);
 #else
-                AstcTryCandidate(baseX, baseY, effMode, stage, stageCcs, sE0_p0, sE1_p0, bm, gw, gh, wQ, epQ, best, bestChanErr);
+                    AstcTryCandidate(baseX, baseY, effMode, effStage, stageCcs, isFinalPass, refitOrigErr, evalE0, evalE1, bm, gw, gh, wQ, epQ, best, bestChanErr);
 #endif
+                }
             }
         }
     }
+    resultBlock = AstcPackFinalBlock(effMode, best, finalTotalWeights);
 #endif // !ASTC_FAST_ONLY
-
-    return AstcAssembleBlock(baseX, baseY, effMode, best);
+    }
+    return resultBlock;
 }
 
 #endif // ASTC_GPU_CORE_HLSL

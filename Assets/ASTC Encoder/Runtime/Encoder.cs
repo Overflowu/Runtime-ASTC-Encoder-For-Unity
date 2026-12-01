@@ -147,9 +147,6 @@ namespace Aperture.Astcenc.Runtime
 
         internal static bool CanCreateAstcTexture(GraphicsFormat format)
         {
-            if (Application.isEditor)
-                return true;
-
 #if UNITY_2023_2_OR_NEWER
             return SystemInfo.IsFormatSupported(format, GraphicsFormatUsage.Sample);
 #else

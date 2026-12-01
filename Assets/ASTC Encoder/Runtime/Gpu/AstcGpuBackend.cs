@@ -13,9 +13,29 @@ namespace Aperture.Astcenc.Runtime
 {
     internal static class AstcGpuBackend
     {
-        private const string k_ShaderResourcePath = "AstcGpuEncoder";
+        private const string k_CopyShaderResourcePath = "AstcGpuBufferCopy";
         private const string k_MipShaderResourcePath = "AstcGpuMipGenerator";
         private const int k_BytesPerBlock = 16;
+
+        private static readonly string[] s_LdrShaderNames =
+        {
+            "AstcGpuEncoder_4x4",
+            "AstcGpuEncoder_5x5",
+            "AstcGpuEncoder_6x6",
+            "AstcGpuEncoder_8x8",
+            "AstcGpuEncoder_10x10",
+            "AstcGpuEncoder_12x12",
+        };
+
+        private static readonly string[] s_HdrShaderNames =
+        {
+            "AstcGpuEncoder_4x4_Hdr",
+            "AstcGpuEncoder_5x5_Hdr",
+            "AstcGpuEncoder_6x6_Hdr",
+            "AstcGpuEncoder_8x8_Hdr",
+            "AstcGpuEncoder_10x10_Hdr",
+            "AstcGpuEncoder_12x12_Hdr",
+        };
 
         private const uint k_ModeLdrRgb = 0u;
         private const uint k_ModeLdrRgba = 1u;
@@ -25,6 +45,7 @@ namespace Aperture.Astcenc.Runtime
 
         private static readonly int s_PropSourceTex = Shader.PropertyToID("_AstcSourceTex");
         private static readonly int s_PropDestTex = Shader.PropertyToID("_AstcDestTex");
+        private static readonly int s_PropSrcBlockTex = Shader.PropertyToID("_AstcSrcBlockTex");
         private static readonly int s_PropDestBuffer = Shader.PropertyToID("_AstcDestBuffer");
         private static readonly int s_PropSrcWidth = Shader.PropertyToID("_AstcSrcWidth");
         private static readonly int s_PropSrcHeight = Shader.PropertyToID("_AstcSrcHeight");
@@ -48,15 +69,17 @@ namespace Aperture.Astcenc.Runtime
         private static readonly int s_PropMipIsAlphaWeighted = Shader.PropertyToID("_MipIsAlphaWeighted");
         private static readonly int s_PropMipIsHdr = Shader.PropertyToID("_MipIsHdr");
 
-        private static ComputeShader s_Shader;
-        private static bool s_ShaderLoadAttempted;
-        private static LocalKeyword s_KwHdrVariant;
-        private static int[] s_TexKernels;
-        private static int[] s_BufKernels;
-        private static int[] s_TexMedKernels;
-        private static int[] s_BufMedKernels;
-        private static int[] s_TexFastKernels;
-        private static int[] s_BufFastKernels;
+        private static readonly ComputeShader[] s_LdrShaders = new ComputeShader[6];
+        private static readonly bool[] s_LdrLoadAttempted = new bool[6];
+        private static readonly int[,] s_LdrKernels = new int[6, 3];
+
+        private static readonly ComputeShader[] s_HdrShaders = new ComputeShader[6];
+        private static readonly bool[] s_HdrLoadAttempted = new bool[6];
+        private static readonly int[,] s_HdrKernels = new int[6, 3];
+
+        private static ComputeShader s_CopyShader;
+        private static bool s_CopyShaderLoadAttempted;
+        private static int s_CopyKernel;
 
         private static ComputeShader s_MipShader;
         private static bool s_MipShaderLoadAttempted;
@@ -96,7 +119,7 @@ namespace Aperture.Astcenc.Runtime
                 if (!IsLoadStoreSupported(GraphicsFormat.R32G32B32A32_UInt))
                     return false;
 
-                return EnsureShaderLoaded();
+                return EnsureCopyShaderLoaded();
             }
         }
 
@@ -295,18 +318,61 @@ namespace Aperture.Astcenc.Runtime
                 : (blockCountY + 7) >> 3;
         }
 
-        private static int GetTexKernel(int slot, uint qualityTier)
+        private static bool EnsureCopyShaderLoaded()
         {
-            if (qualityTier == 0u) return s_TexFastKernels[slot];
-            if (qualityTier == 1u) return s_TexMedKernels[slot];
-            return s_TexKernels[slot];
+            if (s_CopyShader != null)
+                return true;
+
+            if (s_CopyShaderLoadAttempted)
+                return false;
+
+            s_CopyShaderLoadAttempted = true;
+            s_CopyShader = Resources.Load<ComputeShader>(k_CopyShaderResourcePath);
+            if (s_CopyShader == null)
+            {
+                Debug.LogError($"Failed to load ComputeShader from Resources/{k_CopyShaderResourcePath}.compute.");
+                return false;
+            }
+
+            s_CopyKernel = s_CopyShader.FindKernel("CopyTexToBuf");
+            return true;
         }
 
-        private static int GetBufKernel(int slot, uint qualityTier)
+        private static bool TryGetEncoderShader(int slot, bool isHdr, uint qualityTier, out ComputeShader shader, out int kernel)
         {
-            if (qualityTier == 0u) return s_BufFastKernels[slot];
-            if (qualityTier == 1u) return s_BufMedKernels[slot];
-            return s_BufKernels[slot];
+            shader = null;
+            kernel = -1;
+            if (slot < 0 || slot >= 6)
+                return false;
+
+            ComputeShader[] shaders = isHdr ? s_HdrShaders : s_LdrShaders;
+            bool[] attempted = isHdr ? s_HdrLoadAttempted : s_LdrLoadAttempted;
+            int[,] kernels = isHdr ? s_HdrKernels : s_LdrKernels;
+
+            if (shaders[slot] == null)
+            {
+                if (attempted[slot])
+                    return false;
+
+                attempted[slot] = true;
+                string resourcePath = isHdr ? s_HdrShaderNames[slot] : s_LdrShaderNames[slot];
+                ComputeShader loaded = Resources.Load<ComputeShader>(resourcePath);
+                if (loaded == null)
+                {
+                    Debug.LogError($"Failed to load ComputeShader from Resources/{resourcePath}.compute.");
+                    return false;
+                }
+
+                shaders[slot] = loaded;
+                kernels[slot, 0] = loaded.FindKernel("EncodeFast");
+                kernels[slot, 1] = loaded.FindKernel("EncodeMed");
+                kernels[slot, 2] = loaded.FindKernel("EncodeFull");
+            }
+
+            shader = shaders[slot];
+            int tierIdx = qualityTier == 0u ? 0 : (qualityTier == 1u ? 1 : 2);
+            kernel = kernels[slot, tierIdx];
+            return true;
         }
 
         private static uint ResolveShaderMode(GraphicsFormat sourceFormat, TextureType textureType, out bool isSRGB, out bool isHdr)
@@ -327,87 +393,6 @@ namespace Aperture.Astcenc.Runtime
             }
 
             return hasAlpha ? k_ModeLdrRgba : k_ModeLdrRgb;
-        }
-
-        private static bool EnsureShaderLoaded()
-        {
-            if (s_Shader != null)
-                return true;
-
-            if (s_ShaderLoadAttempted)
-                return false;
-
-            s_ShaderLoadAttempted = true;
-            s_Shader = Resources.Load<ComputeShader>(k_ShaderResourcePath);
-            if (s_Shader == null)
-            {
-                Debug.LogError($"Failed to load ComputeShader from Resources/{k_ShaderResourcePath}.compute.");
-                return false;
-            }
-
-            s_KwHdrVariant = new LocalKeyword(s_Shader, "ASTC_HDR_VARIANT");
-
-            s_TexKernels = new int[6]
-            {
-                s_Shader.FindKernel("EncodeTex4x4"),
-                s_Shader.FindKernel("EncodeTex5x5"),
-                s_Shader.FindKernel("EncodeTex6x6"),
-                s_Shader.FindKernel("EncodeTex8x8"),
-                s_Shader.FindKernel("EncodeTex10x10"),
-                s_Shader.FindKernel("EncodeTex12x12"),
-            };
-
-            s_BufKernels = new int[6]
-            {
-                s_Shader.FindKernel("EncodeBuf4x4"),
-                s_Shader.FindKernel("EncodeBuf5x5"),
-                s_Shader.FindKernel("EncodeBuf6x6"),
-                s_Shader.FindKernel("EncodeBuf8x8"),
-                s_Shader.FindKernel("EncodeBuf10x10"),
-                s_Shader.FindKernel("EncodeBuf12x12"),
-            };
-
-            s_TexMedKernels = new int[6]
-            {
-                s_Shader.FindKernel("EncodeTex4x4Med"),
-                s_Shader.FindKernel("EncodeTex5x5Med"),
-                s_Shader.FindKernel("EncodeTex6x6Med"),
-                s_Shader.FindKernel("EncodeTex8x8Med"),
-                s_Shader.FindKernel("EncodeTex10x10Med"),
-                s_Shader.FindKernel("EncodeTex12x12Med"),
-            };
-
-            s_BufMedKernels = new int[6]
-            {
-                s_Shader.FindKernel("EncodeBuf4x4Med"),
-                s_Shader.FindKernel("EncodeBuf5x5Med"),
-                s_Shader.FindKernel("EncodeBuf6x6Med"),
-                s_Shader.FindKernel("EncodeBuf8x8Med"),
-                s_Shader.FindKernel("EncodeBuf10x10Med"),
-                s_Shader.FindKernel("EncodeBuf12x12Med"),
-            };
-
-            s_TexFastKernels = new int[6]
-            {
-                s_Shader.FindKernel("EncodeTex4x4Fast"),
-                s_Shader.FindKernel("EncodeTex5x5Fast"),
-                s_Shader.FindKernel("EncodeTex6x6Fast"),
-                s_Shader.FindKernel("EncodeTex8x8Fast"),
-                s_Shader.FindKernel("EncodeTex10x10Fast"),
-                s_Shader.FindKernel("EncodeTex12x12Fast"),
-            };
-
-            s_BufFastKernels = new int[6]
-            {
-                s_Shader.FindKernel("EncodeBuf4x4Fast"),
-                s_Shader.FindKernel("EncodeBuf5x5Fast"),
-                s_Shader.FindKernel("EncodeBuf6x6Fast"),
-                s_Shader.FindKernel("EncodeBuf8x8Fast"),
-                s_Shader.FindKernel("EncodeBuf10x10Fast"),
-                s_Shader.FindKernel("EncodeBuf12x12Fast"),
-            };
-
-            return true;
         }
 
         private static RenderTextureDescriptor CreateBlockRTDescriptor(int blockW, int blockH)
@@ -441,22 +426,26 @@ namespace Aperture.Astcenc.Runtime
 
                 for (int variant = 0; variant < 2; variant++)
                 {
-                    uint mode = variant == 0 ? k_ModeHdrRgb : k_ModeLdrRgb;
+                    bool isHdr = variant == 0;
+                    uint mode = isHdr ? k_ModeHdrRgb : k_ModeLdrRgb;
                     for (uint tier = 0u; tier <= 2u; tier++)
                     {
-                        SetCommonUniforms(s_Shader, 4, 4, 0, 1, 1, 0, mode, false, false, tier);
+                        if (!TryGetEncoderShader(slot, isHdr, tier, out ComputeShader shader, out int kernel))
+                            continue;
 
-                        int texKernel = GetTexKernel(slot, tier);
-                        s_Shader.SetTexture(texKernel, s_PropSourceTex, dummySrc);
-                        s_Shader.SetTexture(texKernel, s_PropDestTex, rt);
-                        s_Shader.Dispatch(texKernel, 1, 1, 1);
-
-                        int bufKernel = GetBufKernel(slot, tier);
-                        s_Shader.SetTexture(bufKernel, s_PropSourceTex, dummySrc);
-                        s_Shader.SetBuffer(bufKernel, s_PropDestBuffer, buf);
-                        s_Shader.Dispatch(bufKernel, 1, 1, 1);
+                        SetCommonUniforms(shader, 4, 4, 0, 1, 1, mode, false, false, tier);
+                        shader.SetTexture(kernel, s_PropSourceTex, dummySrc);
+                        shader.SetTexture(kernel, s_PropDestTex, rt);
+                        shader.Dispatch(kernel, 1, 1, 1);
                     }
                 }
+
+                s_CopyShader.SetTexture(s_CopyKernel, s_PropSrcBlockTex, rt);
+                s_CopyShader.SetBuffer(s_CopyKernel, s_PropDestBuffer, buf);
+                s_CopyShader.SetInt(s_PropBlockCountX, 1);
+                s_CopyShader.SetInt(s_PropBlockCountY, 1);
+                s_CopyShader.SetInt(s_PropBufferBlockOffset, 0);
+                s_CopyShader.Dispatch(s_CopyKernel, 1, 1, 1);
 
                 if (EnsureMipShaderLoaded())
                 {
@@ -677,15 +666,12 @@ namespace Aperture.Astcenc.Runtime
             }
             s_BufferPool.Clear();
 
-            s_Shader = null;
-            s_ShaderLoadAttempted = false;
-            s_KwHdrVariant = default;
-            s_TexKernels = null;
-            s_BufKernels = null;
-            s_TexMedKernels = null;
-            s_BufMedKernels = null;
-            s_TexFastKernels = null;
-            s_BufFastKernels = null;
+            Array.Clear(s_LdrShaders, 0, s_LdrShaders.Length);
+            Array.Clear(s_LdrLoadAttempted, 0, s_LdrLoadAttempted.Length);
+            Array.Clear(s_HdrShaders, 0, s_HdrShaders.Length);
+            Array.Clear(s_HdrLoadAttempted, 0, s_HdrLoadAttempted.Length);
+            s_CopyShader = null;
+            s_CopyShaderLoadAttempted = false;
             s_MipShader = null;
             s_MipShaderLoadAttempted = false;
         }
@@ -693,17 +679,14 @@ namespace Aperture.Astcenc.Runtime
         private static void SetCommonUniforms(
             ComputeShader shader,
             int srcWidth, int srcHeight, int mipLevel,
-            int blockCountX, int blockCountY, int bufferBlockOffset,
+            int blockCountX, int blockCountY,
             uint mode, bool isSRGB, bool useAlphaWeight, uint qualityTier)
         {
-            bool isHdrMode = mode == k_ModeHdrRgb || mode == k_ModeHdrRgba;
-            shader.SetKeyword(s_KwHdrVariant, isHdrMode);
             shader.SetInt(s_PropSrcWidth, srcWidth);
             shader.SetInt(s_PropSrcHeight, srcHeight);
             shader.SetInt(s_PropMipLevel, mipLevel);
             shader.SetInt(s_PropBlockCountX, blockCountX);
             shader.SetInt(s_PropBlockCountY, blockCountY);
-            shader.SetInt(s_PropBufferBlockOffset, bufferBlockOffset);
             shader.SetInt(s_PropMode, (int)mode);
             shader.SetInt(s_PropIsSRGB, isSRGB ? 1 : 0);
             shader.SetInt(s_PropUseAlphaWeight, useAlphaWeight ? 1 : 0);
@@ -714,17 +697,14 @@ namespace Aperture.Astcenc.Runtime
             CommandBuffer cmd,
             ComputeShader shader,
             int srcWidth, int srcHeight, int mipLevel,
-            int blockCountX, int blockCountY, int bufferBlockOffset,
+            int blockCountX, int blockCountY,
             uint mode, bool isSRGB, bool useAlphaWeight, uint qualityTier)
         {
-            bool isHdrMode = mode == k_ModeHdrRgb || mode == k_ModeHdrRgba;
-            cmd.SetKeyword(shader, s_KwHdrVariant, isHdrMode);
             cmd.SetComputeIntParam(shader, s_PropSrcWidth, srcWidth);
             cmd.SetComputeIntParam(shader, s_PropSrcHeight, srcHeight);
             cmd.SetComputeIntParam(shader, s_PropMipLevel, mipLevel);
             cmd.SetComputeIntParam(shader, s_PropBlockCountX, blockCountX);
             cmd.SetComputeIntParam(shader, s_PropBlockCountY, blockCountY);
-            cmd.SetComputeIntParam(shader, s_PropBufferBlockOffset, bufferBlockOffset);
             cmd.SetComputeIntParam(shader, s_PropMode, (int)mode);
             cmd.SetComputeIntParam(shader, s_PropIsSRGB, isSRGB ? 1 : 0);
             cmd.SetComputeIntParam(shader, s_PropUseAlphaWeight, useAlphaWeight ? 1 : 0);
@@ -771,7 +751,8 @@ namespace Aperture.Astcenc.Runtime
 
             uint mode = ResolveShaderMode(source.graphicsFormat, textureType, out bool isSRGB, out bool isHdr);
             uint qualityTier = MapQualityTier(quality);
-            int kernel = GetBufKernel(slot, qualityTier);
+            if (!TryGetEncoderShader(slot, isHdr, qualityTier, out ComputeShader shader, out int kernel))
+                return null;
 
             bool useFloat16Mip = (isHdr || isSRGB) && textureType != TextureType.Normal;
             int mipKernel = textureType == TextureType.Normal ? s_MipKernelNormal : s_MipKernelColor;
@@ -779,6 +760,7 @@ namespace Aperture.Astcenc.Runtime
             ComputeBuffer buffer = AcquireBlockBuffer(totalBlocks);
             RenderTexture prevMipRT = null;
             RenderTexture currMipRT = null;
+            RenderTexture blockRT = null;
             try
             {
                 int blockOffset = 0;
@@ -828,13 +810,26 @@ namespace Aperture.Astcenc.Runtime
                         encodeIsSRGB = isSRGB && textureType != TextureType.Normal;
                     }
 
-                    s_Shader.SetTexture(kernel, s_PropSourceTex, encodeSrc);
-                    s_Shader.SetBuffer(kernel, s_PropDestBuffer, buffer);
-                    SetCommonUniforms(s_Shader, mipW, mipH, encodeSrcMip, blockCountX, blockCountY, blockOffset, mode, encodeIsSRGB, useAlphaWeight, qualityTier);
+                    blockRT = RenderTexture.GetTemporary(CreateBlockRTDescriptor(blockCountX, blockCountY));
+                    blockRT.Create();
+
+                    shader.SetTexture(kernel, s_PropSourceTex, encodeSrc);
+                    shader.SetTexture(kernel, s_PropDestTex, blockRT);
+                    SetCommonUniforms(shader, mipW, mipH, encodeSrcMip, blockCountX, blockCountY, mode, encodeIsSRGB, useAlphaWeight, qualityTier);
 
                     int groupsX = (blockCountX + 7) >> 3;
                     int groupsY = GetDispatchGroupsY(blockCountY, blockSize);
-                    s_Shader.Dispatch(kernel, groupsX, groupsY, 1);
+                    shader.Dispatch(kernel, groupsX, groupsY, 1);
+
+                    s_CopyShader.SetTexture(s_CopyKernel, s_PropSrcBlockTex, blockRT);
+                    s_CopyShader.SetBuffer(s_CopyKernel, s_PropDestBuffer, buffer);
+                    s_CopyShader.SetInt(s_PropBlockCountX, blockCountX);
+                    s_CopyShader.SetInt(s_PropBlockCountY, blockCountY);
+                    s_CopyShader.SetInt(s_PropBufferBlockOffset, blockOffset);
+                    s_CopyShader.Dispatch(s_CopyKernel, groupsX, (blockCountY + 7) >> 3, 1);
+
+                    RenderTexture.ReleaseTemporary(blockRT);
+                    blockRT = null;
 
                     blockOffset += blockCountX * blockCountY;
                 }
@@ -849,6 +844,8 @@ namespace Aperture.Astcenc.Runtime
             }
             finally
             {
+                if (blockRT != null)
+                    RenderTexture.ReleaseTemporary(blockRT);
                 if (currMipRT != null)
                     RenderTexture.ReleaseTemporary(currMipRT);
                 if (prevMipRT != null)
@@ -1142,9 +1139,10 @@ namespace Aperture.Astcenc.Runtime
             if (destY < 0 || (destY % (int)by) != 0 || destY + blockCountY * (int)by > alignedDstH)
                 throw new ArgumentOutOfRangeException(nameof(destY), destY, $"destY must be a non-negative multiple of {by} and fit within destination mip height {dstMipH}.");
 
-            uint mode = ResolveShaderMode(source.graphicsFormat, textureType, out bool isSRGB, out _);
+            uint mode = ResolveShaderMode(source.graphicsFormat, textureType, out bool isSRGB, out bool isHdr);
             uint qualityTier = MapQualityTier(quality);
-            int kernel = GetTexKernel(slot, qualityTier);
+            if (!TryGetEncoderShader(slot, isHdr, qualityTier, out ComputeShader shader, out int kernel))
+                throw new InvalidOperationException($"Failed to load GPU ASTC encoder shader for block size {blockSize} (HDR={isHdr}).");
 
             // Temp RT lifetime is owned by the CommandBuffer, so it stays valid however late the buffer executes.
             var tempRT = new RenderTargetIdentifier(s_PropTempBlocksRT);
@@ -1163,20 +1161,20 @@ namespace Aperture.Astcenc.Runtime
                 var tempSliceRT = new RenderTargetIdentifier(s_PropTempSliceRT);
                 cmd.GetTemporaryRT(s_PropTempSliceRT, sliceDesc, FilterMode.Point);
                 cmd.CopyTexture(source, sourceSlice, sourceMip, 0, 0, mipW, mipH, tempSliceRT, 0, 0, 0, 0);
-                cmd.SetComputeTextureParam(s_Shader, kernel, s_PropSourceTex, tempSliceRT);
-                SetCommonUniforms(cmd, s_Shader, mipW, mipH, 0, blockCountX, blockCountY, 0, mode, isSRGB, useAlphaWeight, qualityTier);
+                cmd.SetComputeTextureParam(shader, kernel, s_PropSourceTex, tempSliceRT);
+                SetCommonUniforms(cmd, shader, mipW, mipH, 0, blockCountX, blockCountY, mode, isSRGB, useAlphaWeight, qualityTier);
             }
             else
             {
-                cmd.SetComputeTextureParam(s_Shader, kernel, s_PropSourceTex, source);
-                SetCommonUniforms(cmd, s_Shader, mipW, mipH, sourceMip, blockCountX, blockCountY, 0, mode, isSRGB, useAlphaWeight, qualityTier);
+                cmd.SetComputeTextureParam(shader, kernel, s_PropSourceTex, source);
+                SetCommonUniforms(cmd, shader, mipW, mipH, sourceMip, blockCountX, blockCountY, mode, isSRGB, useAlphaWeight, qualityTier);
             }
 
-            cmd.SetComputeTextureParam(s_Shader, kernel, s_PropDestTex, tempRT);
+            cmd.SetComputeTextureParam(shader, kernel, s_PropDestTex, tempRT);
 
             int groupsX = (blockCountX + 7) >> 3;
             int groupsY = GetDispatchGroupsY(blockCountY, blockSize);
-            cmd.DispatchCompute(s_Shader, kernel, groupsX, groupsY, 1);
+            cmd.DispatchCompute(shader, kernel, groupsX, groupsY, 1);
 
             cmd.CopyTexture(tempRT, 0, 0, 0, 0, blockCountX, blockCountY, destination, destSlice, destMip, destX, destY);
             cmd.ReleaseTemporaryRT(s_PropTempBlocksRT);
@@ -1327,7 +1325,8 @@ namespace Aperture.Astcenc.Runtime
 
             uint mode = ResolveShaderMode(source.graphicsFormat, textureType, out bool isSRGB, out bool isHdr);
             uint qualityTier = MapQualityTier(quality);
-            int kernel = GetTexKernel(slot, qualityTier);
+            if (!TryGetEncoderShader(slot, isHdr, qualityTier, out ComputeShader shader, out int kernel))
+                throw new InvalidOperationException($"Failed to load GPU ASTC encoder shader for block size {blockSize} (HDR={isHdr}).");
             bool useFloat16Mip = (isHdr || isSRGB) && textureType != TextureType.Normal;
             int mipKernel = textureType == TextureType.Normal ? s_MipKernelNormal : s_MipKernelColor;
 
@@ -1373,10 +1372,10 @@ namespace Aperture.Astcenc.Runtime
 
                 bool encodeIsSRGB = isSRGB && textureType != TextureType.Normal;
                 cmd.GetTemporaryRT(s_PropTempBlocksRT, CreateBlockRTDescriptor(blockCountX, blockCountY), FilterMode.Point);
-                cmd.SetComputeTextureParam(s_Shader, kernel, s_PropSourceTex, currMipRT);
-                cmd.SetComputeTextureParam(s_Shader, kernel, s_PropDestTex, tempBlocksRT);
-                SetCommonUniforms(cmd, s_Shader, mipW, mipH, 0, blockCountX, blockCountY, 0, mode, encodeIsSRGB, useAlphaWeight, qualityTier);
-                cmd.DispatchCompute(s_Shader, kernel, (blockCountX + 7) >> 3, GetDispatchGroupsY(blockCountY, blockSize), 1);
+                cmd.SetComputeTextureParam(shader, kernel, s_PropSourceTex, currMipRT);
+                cmd.SetComputeTextureParam(shader, kernel, s_PropDestTex, tempBlocksRT);
+                SetCommonUniforms(cmd, shader, mipW, mipH, 0, blockCountX, blockCountY, mode, encodeIsSRGB, useAlphaWeight, qualityTier);
+                cmd.DispatchCompute(shader, kernel, (blockCountX + 7) >> 3, GetDispatchGroupsY(blockCountY, blockSize), 1);
                 cmd.CopyTexture(tempBlocksRT, 0, 0, 0, 0, blockCountX, blockCountY, dst, 0, mip, 0, 0);
                 cmd.ReleaseTemporaryRT(s_PropTempBlocksRT);
 
@@ -1607,9 +1606,10 @@ namespace Aperture.Astcenc.Runtime
                 && Encoder.GetBlockSize(blockSize, out uint bx, out uint by, out _))
             {
                 int slot = BlockSizeToSlot(blockSize);
-                uint mode = ResolveShaderMode(inputTexture.graphicsFormat, textureType, out bool isSRGB, out _);
+                uint mode = ResolveShaderMode(inputTexture.graphicsFormat, textureType, out bool isSRGB, out bool isHdr);
                 uint qualityTier = MapQualityTier(quality);
-                int kernel = GetTexKernel(slot, qualityTier);
+                if (!TryGetEncoderShader(slot, isHdr, qualityTier, out ComputeShader shader, out int kernel))
+                    return false;
 
                 var mipRTs = new RenderTexture[mipCount];
                 try
@@ -1625,10 +1625,10 @@ namespace Aperture.Astcenc.Runtime
                         rt.Create();
                         mipRTs[mip] = rt;
 
-                        s_Shader.SetTexture(kernel, s_PropSourceTex, inputTexture);
-                        s_Shader.SetTexture(kernel, s_PropDestTex, rt);
-                        SetCommonUniforms(s_Shader, mipW, mipH, mip, blockW, blockH, 0, mode, isSRGB, useAlphaWeight, qualityTier);
-                        s_Shader.Dispatch(kernel, (blockW + 7) >> 3, GetDispatchGroupsY(blockH, blockSize), 1);
+                        shader.SetTexture(kernel, s_PropSourceTex, inputTexture);
+                        shader.SetTexture(kernel, s_PropDestTex, rt);
+                        SetCommonUniforms(shader, mipW, mipH, mip, blockW, blockH, mode, isSRGB, useAlphaWeight, qualityTier);
+                        shader.Dispatch(kernel, (blockW + 7) >> 3, GetDispatchGroupsY(blockH, blockSize), 1);
                     }
 
                     if (!inputTexture.Reinitialize(width, height, astcFormat, mipCount > 1))

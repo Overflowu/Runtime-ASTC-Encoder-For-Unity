@@ -14,15 +14,19 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Preprocess all HLSL block-size and Fast-only variants
+      - name: Preprocess all HLSL block-size, quality, and LDR/HDR variants
         run: |
           set -e
-          SHADERS="Assets/ASTC Encoder/Runtime/Gpu/Shaders"
-          for bx in 4 5 6 8 10 12; do
-            clang -E -P -x c -I"$SHADERS" -DBLOCK_X=$bx -DBLOCK_Y=$bx "$SHADERS/AstcGpuCore.hlsl" > /dev/null
-            clang -E -P -x c -I"$SHADERS" -DBLOCK_X=$bx -DBLOCK_Y=$bx -DASTC_FAST_ONLY=1 "$SHADERS/AstcGpuCore.hlsl" > /dev/null
+          RES="Assets/ASTC Encoder/Runtime/Resources"
+          for f in "$RES"/AstcGpuEncoder_*.compute; do
+            EXTRA=""
+            case "$f" in *_Hdr.compute) EXTRA="-DASTC_HDR_VARIANT=1" ;; esac
+            clang -E -P -x c $EXTRA "$f" > /dev/null
+            clang -E -P -x c $EXTRA -DASTC_NO_2P=1 "$f" > /dev/null
+            clang -E -P -x c $EXTRA -DASTC_FAST_ONLY=1 "$f" > /dev/null
           done
-          clang -E -P -x c "Assets/ASTC Encoder/Runtime/Resources/AstcGpuMipGenerator.compute" > /dev/null
+          clang -E -P -x c "$RES/AstcGpuBufferCopy.compute" > /dev/null
+          clang -E -P -x c "$RES/AstcGpuMipGenerator.compute" > /dev/null
           echo "All HLSL shader variants preprocessed cleanly!"
 
       - name: Verify Unity .meta files and GUID uniqueness
