@@ -498,16 +498,39 @@ uint4 AstcReverse128(uint4 v)
         AstcReverseBits32(v.x));
 }
 
-// Shared per-thread BISE symbol scratch buffer (eliminates array-by-value copies in FXC/HLSLcc/DXC).
-// Max weights per block: 4x4 dual-plane = 32; 5x5+ dual-plane = 50 (all 1P grids <= 36).
-#if (BLOCK_X == 4) && (BLOCK_Y == 4)
-#define ASTC_MAX_BISE_VALS 32
+// Unified per-thread weight grid + BISE symbol scratch array (eliminates separate g_AstcBiseVals and X4714).
+// - Non-Fast: uint4[ASTC_MAX_GRID]: .x = asuint(w0), .y = asuint(w1), .z = packed uq0|(uq1<<8), .w = 2x 8-bit BISE symbols.
+// - Fast:     uint3[ASTC_MAX_GRID]: .x = asuint(w0), .y = asuint(w1), .z = 2x 8-bit BISE symbols.
+#if (BLOCK_X <= 5) && (BLOCK_Y <= 5)
+#define ASTC_MAX_GRID (BLOCK_X * BLOCK_Y)
 #else
-#define ASTC_MAX_BISE_VALS 50
+#define ASTC_MAX_GRID 36
 #endif
-static uint g_AstcBiseVals[ASTC_MAX_BISE_VALS];
 
-// Encodes up to 64 BISE symbols from g_AstcBiseVals[0..count-1] into a 128-bit block starting at startBit.
+#if defined(ASTC_FAST_ONLY)
+static uint3 g_AstcGrid[ASTC_MAX_GRID];
+#define ASTC_BISE_WORD(slot) g_AstcGrid[(slot)].z
+#else
+static uint4 g_AstcGrid[ASTC_MAX_GRID];
+#define ASTC_BISE_WORD(slot) g_AstcGrid[(slot)].w
+#endif
+
+uint AstcGetBiseVal(uint idx)
+{
+    uint w = ASTC_BISE_WORD(idx >> 1u);
+    return ((idx & 1u) == 0u) ? (w & 0xFFu) : ((w >> 8u) & 0xFFu);
+}
+
+void AstcSetBiseVal(uint idx, uint val)
+{
+    uint slot = idx >> 1u;
+    uint w = ASTC_BISE_WORD(slot);
+    ASTC_BISE_WORD(slot) = ((idx & 1u) == 0u)
+        ? ((w & 0xFF00u) | (val & 0xFFu))
+        : ((w & 0x00FFu) | ((val & 0xFFu) << 8u));
+}
+
+// Encodes up to 2*ASTC_MAX_GRID BISE symbols packed in g_AstcGrid into a 128-bit block starting at startBit.
 void AstcEncodeBise(inout uint4 dst, uint startBit, uint q, uint count)
 {
     uint rangeVal, b, t, qu;
@@ -518,7 +541,7 @@ void AstcEncodeBise(inout uint4 dst, uint startBit, uint q, uint count)
     {
         [loop] for (uint i = 0u; i < count; ++i)
         {
-            AstcWriteBits128(dst, bitPos, b, g_AstcBiseVals[i]);
+            AstcWriteBits128(dst, bitPos, b, AstcGetBiseVal(i));
             bitPos += b;
         }
     }
@@ -527,11 +550,11 @@ void AstcEncodeBise(inout uint4 dst, uint startBit, uint q, uint count)
         uint lowMask = (b > 0u) ? ((1u << b) - 1u) : 0u;
         [loop] for (uint i = 0u; i < count; i += 5u)
         {
-            uint v0 = g_AstcBiseVals[i];
-            uint v1 = (i + 1u < count) ? g_AstcBiseVals[i + 1u] : 0u;
-            uint v2 = (i + 2u < count) ? g_AstcBiseVals[i + 2u] : 0u;
-            uint v3 = (i + 3u < count) ? g_AstcBiseVals[i + 3u] : 0u;
-            uint v4 = (i + 4u < count) ? g_AstcBiseVals[i + 4u] : 0u;
+            uint v0 = AstcGetBiseVal(i);
+            uint v1 = (i + 1u < count) ? AstcGetBiseVal(i + 1u) : 0u;
+            uint v2 = (i + 2u < count) ? AstcGetBiseVal(i + 2u) : 0u;
+            uint v3 = (i + 3u < count) ? AstcGetBiseVal(i + 3u) : 0u;
+            uint v4 = (i + 4u < count) ? AstcGetBiseVal(i + 4u) : 0u;
 
             uint T = AstcPack5Trits(v0 >> b, v1 >> b, v2 >> b, v3 >> b, v4 >> b);
 
@@ -539,7 +562,7 @@ void AstcEncodeBise(inout uint4 dst, uint startBit, uint q, uint count)
             [loop] for (uint j = 0u; j < 5u; ++j)
             {
                 if (i + j >= count) break;
-                uint vj = g_AstcBiseVals[i + j];
+                uint vj = AstcGetBiseVal(i + j);
                 uint tBits = (j == 2u || j == 4u) ? 1u : 2u;
                 uint tMask = (tBits == 1u) ? 1u : 3u;
                 AstcWriteBits128(dst, bitPos, b, vj & lowMask); bitPos += b;
@@ -553,9 +576,9 @@ void AstcEncodeBise(inout uint4 dst, uint startBit, uint q, uint count)
         uint lowMask = (b > 0u) ? ((1u << b) - 1u) : 0u;
         [loop] for (uint i = 0u; i < count; i += 3u)
         {
-            uint v0 = g_AstcBiseVals[i];
-            uint v1 = (i + 1u < count) ? g_AstcBiseVals[i + 1u] : 0u;
-            uint v2 = (i + 2u < count) ? g_AstcBiseVals[i + 2u] : 0u;
+            uint v0 = AstcGetBiseVal(i);
+            uint v1 = (i + 1u < count) ? AstcGetBiseVal(i + 1u) : 0u;
+            uint v2 = (i + 2u < count) ? AstcGetBiseVal(i + 2u) : 0u;
 
             uint Q = AstcPack3Quints(v0 >> b, v1 >> b, v2 >> b);
 
@@ -563,7 +586,7 @@ void AstcEncodeBise(inout uint4 dst, uint startBit, uint q, uint count)
             [loop] for (uint j = 0u; j < 3u; ++j)
             {
                 if (i + j >= count) break;
-                uint vj = g_AstcBiseVals[i + j];
+                uint vj = AstcGetBiseVal(i + j);
                 uint qBits = (j == 0u) ? 3u : 2u;
                 uint qMask = (qBits == 3u) ? 7u : 3u;
                 AstcWriteBits128(dst, bitPos, b, vj & lowMask); bitPos += b;

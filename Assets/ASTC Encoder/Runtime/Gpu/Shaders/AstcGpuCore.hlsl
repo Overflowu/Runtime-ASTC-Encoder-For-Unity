@@ -45,12 +45,6 @@ struct AstcCandidate
 #endif
 };
 
-#if (BLOCK_X <= 5) && (BLOCK_Y <= 5)
-#define ASTC_MAX_GRID (BLOCK_X * BLOCK_Y)
-#else
-#define ASTC_MAX_GRID 36
-#endif
-
 #define ASTC_MAX_BLOCK (BLOCK_X * BLOCK_Y)
 
 #if ASTC_ENABLE_2P
@@ -59,14 +53,11 @@ struct AstcCandidate
 #define ASTC_MAX_EP_CODES 8
 #endif
 
-// Shared per-thread scratch arrays: packed into vector arrays to minimize FXC/DXC indexableTemp slots (eliminates X4714).
-// g_AstcGrid: .x = asuint(plane0 float), .y = asuint(plane1 float), .z = packed unquantized uq0 | (uq1 << 8).
+// Shared per-thread endpoint code scratch array (g_AstcGrid is declared in AstcGpuBise.hlsl).
 #if defined(ASTC_FAST_ONLY)
-static uint2 g_AstcGrid[ASTC_MAX_GRID];
 static uint  g_AstcEpCodes[ASTC_MAX_EP_CODES];
 #define ASTC_EP_CUR(i) g_AstcEpCodes[(i)]
 #else
-static uint3 g_AstcGrid[ASTC_MAX_GRID];
 static uint2 g_AstcEpCodes[ASTC_MAX_EP_CODES];
 #define ASTC_EP_CUR(i)  g_AstcEpCodes[(i)].x
 #define ASTC_EP_BEST(i) g_AstcEpCodes[(i)].y
@@ -484,80 +475,82 @@ void AstcFitSubsetEndpoints(
 
 #if !defined(ASTC_FAST_ONLY)
     // Optional least-squares endpoint refinement with separate RGB (imp) and Alpha (1.0) normal equations
-#if !defined(ASTC_NO_2P)
-    [loop]
+#if defined(ASTC_NO_2P)
+    if (refineIters > 0u)
+#else
+    [loop] for (uint iter = 0u; iter < refineIters; ++iter)
 #endif
-    for (uint iter = 0u; iter < refineIters; ++iter)
     {
         float4 dir = (e1 - e0) * mask;
         float dirLenSq = dot(dir, dir);
-        if (dirLenSq <= 1e-6) break;
-
-        bool useAlphaW = (effMode == ASTC_EFF_LDR_RGBA && _AstcUseAlphaWeight != 0u);
-        float4 scaledDir = dir / dirLenSq;
-        float projBias = -dot(e0, scaledDir);
-
-        float a00_rgb = 0.0, a01_rgb = 0.0, a11_rgb = 0.0;
-        float a00_a   = 0.0, a01_a   = 0.0, a11_a   = 0.0;
-        float4 b0 = 0.0, b1 = 0.0;
-
-        [loop] for (uint yr = 0u; yr < BLOCK_Y; ++yr)
+        if (dirLenSq > 1e-6)
         {
-            [loop] for (uint xr = 0u; xr < BLOCK_X; ++xr)
+            bool useAlphaW = (effMode == ASTC_EFF_LDR_RGBA && _AstcUseAlphaWeight != 0u);
+            float4 scaledDir = dir / max(dirLenSq, 1e-6);
+            float projBias = -dot(e0, scaledDir);
+
+            float a00_rgb = 0.0, a01_rgb = 0.0, a11_rgb = 0.0;
+            float a00_a   = 0.0, a01_a   = 0.0, a11_a   = 0.0;
+            float4 b0 = 0.0, b1 = 0.0;
+
+            [loop] for (uint yr = 0u; yr < BLOCK_Y; ++yr)
             {
+                [loop] for (uint xr = 0u; xr < BLOCK_X; ++xr)
+                {
 #if ASTC_ENABLE_2P
-                if (partFilter < 2u && AstcSelectPartition2(partSeed, xr, yr, smallBlock) != partFilter)
-                    continue;
+                    if (partFilter < 2u && AstcSelectPartition2(partSeed, xr, yr, smallBlock) != partFilter)
+                        continue;
 #endif
 
-                float imp;
-                float4 p = AstcFetchWorkingPixel(baseX, baseY, xr, yr, effMode, imp);
-                float4 chImp = AstcGetChannelImp(effMode, imp);
-                float w;
-                if (useAlphaW)
-                {
-                    float4 wDir = dir * chImp;
-                    float denom = dot(wDir, dir);
-                    w = (denom > 1e-6) ? saturate(dot((p - e0) * mask, wDir) / denom) : 0.0;
+                    float imp;
+                    float4 p = AstcFetchWorkingPixel(baseX, baseY, xr, yr, effMode, imp);
+                    float4 chImp = AstcGetChannelImp(effMode, imp);
+                    float w;
+                    if (useAlphaW)
+                    {
+                        float4 wDir = dir * chImp;
+                        float denom = dot(wDir, dir);
+                        w = (denom > 1e-6) ? saturate(dot((p - e0) * mask, wDir) / max(denom, 1e-6)) : 0.0;
+                    }
+                    else
+                    {
+                        w = saturate(dot(p, scaledDir) + projBias);
+                    }
+                    float omw = 1.0 - w;
+
+                    float wRgb = chImp.x;
+                    a00_rgb += wRgb * omw * omw;
+                    a01_rgb += wRgb * w * omw;
+                    a11_rgb += wRgb * w * w;
+
+                    a00_a += omw * omw;
+                    a01_a += w * omw;
+                    a11_a += w * w;
+
+                    b0 += p * (chImp * omw);
+                    b1 += p * (chImp * w);
                 }
-                else
-                {
-                    w = saturate(dot(p, scaledDir) + projBias);
-                }
-                float omw = 1.0 - w;
-
-                float wRgb = chImp.x;
-                a00_rgb += wRgb * omw * omw;
-                a01_rgb += wRgb * w * omw;
-                a11_rgb += wRgb * w * w;
-
-                a00_a += omw * omw;
-                a01_a += w * omw;
-                a11_a += w * w;
-
-                b0 += p * (chImp * omw);
-                b1 += p * (chImp * w);
             }
-        }
 
-        float detRgb = a00_rgb * a11_rgb - a01_rgb * a01_rgb;
-        if (detRgb > 1e-4)
-        {
-            float invDetRgb = 1.0 / detRgb;
-            float3 newE0Rgb = (a11_rgb * b0.rgb - a01_rgb * b1.rgb) * invDetRgb;
-            float3 newE1Rgb = (a00_rgb * b1.rgb - a01_rgb * b0.rgb) * invDetRgb;
-            e0.rgb = lerp(e0.rgb, AstcClampWorkingColor(float4(newE0Rgb, 0.0), effMode).rgb, mask.rgb);
-            e1.rgb = lerp(e1.rgb, AstcClampWorkingColor(float4(newE1Rgb, 0.0), effMode).rgb, mask.rgb);
-        }
+            float detRgb = a00_rgb * a11_rgb - a01_rgb * a01_rgb;
+            if (detRgb > 1e-4)
+            {
+                float invDetRgb = 1.0 / detRgb;
+                float3 newE0Rgb = (a11_rgb * b0.rgb - a01_rgb * b1.rgb) * invDetRgb;
+                float3 newE1Rgb = (a00_rgb * b1.rgb - a01_rgb * b0.rgb) * invDetRgb;
+                e0.rgb = lerp(e0.rgb, AstcClampWorkingColor(float4(newE0Rgb, 0.0), effMode).rgb, mask.rgb);
+                e1.rgb = lerp(e1.rgb, AstcClampWorkingColor(float4(newE1Rgb, 0.0), effMode).rgb, mask.rgb);
+            }
 
-        float detA = a00_a * a11_a - a01_a * a01_a;
-        if (mask.a > 0.0 && detA > 1e-4)
-        {
-            float invDetA = 1.0 / detA;
-            float newE0A = (a11_a * b0.a - a01_a * b1.a) * invDetA;
-            float newE1A = (a00_a * b1.a - a01_a * b0.a) * invDetA;
-            e0.a = AstcClampWorkingColor(float4(0.0, 0.0, 0.0, newE0A), effMode).a;
-            e1.a = AstcClampWorkingColor(float4(0.0, 0.0, 0.0, newE1A), effMode).a;
+            float detA = a00_a * a11_a - a01_a * a01_a;
+            if (mask.a > 0.0 && detA > 1e-4)
+            {
+                float invDetA = 1.0 / detA;
+                float newE0A = (a11_a * b0.a - a01_a * b1.a) * invDetA;
+                float newE1A = (a00_a * b1.a - a01_a * b0.a) * invDetA;
+                e0.a = AstcClampWorkingColor(float4(0.0, 0.0, 0.0, newE0A), effMode).a;
+                e1.a = AstcClampWorkingColor(float4(0.0, 0.0, 0.0, newE1A), effMode).a;
+            }
         }
     }
 #endif
@@ -1312,15 +1305,20 @@ uint4 AstcAssembleBlock(uint baseX, uint baseY, uint effMode, AstcCandidate c)
             AstcComputePlane1WeightGrid(baseX, baseY, effMode, c.dualPlaneChannel, AstcGetChannel(uqE0, c.dualPlaneChannel), AstcGetChannel(uqE1, c.dualPlaneChannel), c.gridW, c.gridH);
         }
 
-        uint planes = isDual ? 2u : 1u;
         [loop] for (uint k = 0u; k < gridCount; ++k)
         {
+#if defined(ASTC_HDR_VARIANT)
+            uint dummyUq;
+            AstcSetBiseVal(k, AstcQuantizeWeight(asfloat(g_AstcGrid[k].x), c.wQuant, dummyUq));
+#else
+            uint planes = isDual ? 2u : 1u;
             [loop] for (uint pl = 0u; pl < planes; ++pl)
             {
                 float wf = asfloat((pl == 0u) ? g_AstcGrid[k].x : g_AstcGrid[k].y);
                 uint dummyUq;
-                g_AstcBiseVals[isDual ? (2u * k + pl) : k] = AstcQuantizeWeight(wf, c.wQuant, dummyUq);
+                AstcSetBiseVal(isDual ? (2u * k + pl) : k, AstcQuantizeWeight(wf, c.wQuant, dummyUq));
             }
+#endif
         }
         if (isDual) totalWeights = gridCount * 2u;
 
@@ -1330,7 +1328,7 @@ uint4 AstcAssembleBlock(uint baseX, uint baseY, uint effMode, AstcCandidate c)
         {
             [loop] for (uint wi = 0u; wi < totalWeights; ++wi)
             {
-                uint revW = AstcReverseSmallBits(g_AstcBiseVals[wi], wBits2);
+                uint revW = AstcReverseSmallBits(AstcGetBiseVal(wi), wBits2);
                 AstcWriteBits128(block, 128u - (wi + 1u) * wBits2, wBits2, revW);
             }
             weightsPackedDirect = true;
@@ -1356,7 +1354,7 @@ uint4 AstcAssembleBlock(uint baseX, uint baseY, uint effMode, AstcCandidate c)
                 uint weightBits = AstcGetBiseBitCount(totalWeights, c.wQuant);
                 AstcWriteBits128(block, 128u - weightBits - 2u, 2u, c.dualPlaneChannel);
             }
-            [loop] for (uint ei = 0u; ei < epPerPart; ++ei) g_AstcBiseVals[ei] = ASTC_EP_CUR(ei);
+            [loop] for (uint ei = 0u; ei < epPerPart; ++ei) AstcSetBiseVal(ei, ASTC_EP_CUR(ei));
             dstBuf = block;
             startBit = 17u;
             biseQ = c.epQuant;
@@ -1370,7 +1368,7 @@ uint4 AstcAssembleBlock(uint baseX, uint baseY, uint effMode, AstcCandidate c)
     return block;
 }
 #else
-// Packs pre-computed weights (g_AstcBiseVals) and endpoints (ASTC_EP_BEST) into a 128-bit ASTC block.
+// Packs pre-computed weights (packed in g_AstcGrid.w) and endpoints (ASTC_EP_BEST) into a 128-bit ASTC block.
 uint4 AstcPackFinalBlock(uint effMode, AstcCandidate c, uint totalWeights)
 {
     uint epPerPart = AstcGetEpCountForEffMode(effMode);
@@ -1384,7 +1382,7 @@ uint4 AstcPackFinalBlock(uint effMode, AstcCandidate c, uint totalWeights)
     {
         [loop] for (uint wi = 0u; wi < totalWeights; ++wi)
         {
-            uint revW = AstcReverseSmallBits(g_AstcBiseVals[wi], wBits2);
+            uint revW = AstcReverseSmallBits(AstcGetBiseVal(wi), wBits2);
             AstcWriteBits128(block, 128u - (wi + 1u) * wBits2, wBits2, revW);
         }
     }
@@ -1427,7 +1425,7 @@ uint4 AstcPackFinalBlock(uint effMode, AstcCandidate c, uint totalWeights)
                     AstcWriteBits128(block, 128u - weightBits - 2u, 2u, c.dualPlaneChannel);
                 }
             }
-            [loop] for (uint ei = 0u; ei < biseCnt; ++ei) g_AstcBiseVals[ei] = ASTC_EP_BEST(ei);
+            [loop] for (uint ei = 0u; ei < biseCnt; ++ei) AstcSetBiseVal(ei, ASTC_EP_BEST(ei));
             dstBuf = block;
         }
 
@@ -2196,7 +2194,7 @@ uint4 AstcEncodeBlock(uint blockXIdx, uint blockYIdx)
                         {
                             float wf = asfloat((pl == 0u) ? g_AstcGrid[k].x : g_AstcGrid[k].y);
                             uint uqP;
-                            g_AstcBiseVals[isDualFinal ? (2u * k + pl) : k] = AstcQuantizeWeight(wf, wQ, uqP);
+                            AstcSetBiseVal(isDualFinal ? (2u * k + pl) : k, AstcQuantizeWeight(wf, wQ, uqP));
                             packedUq |= (uqP << (pl * 8u));
                         }
                         g_AstcGrid[k].z = packedUq;
