@@ -1728,7 +1728,7 @@ namespace Aperture.Astcenc.Runtime
                 && Encoder.GetBlockSize(blockSize, out uint bx, out uint by, out _))
             {
                 int slot = BlockSizeToSlot(blockSize);
-                uint mode = ResolveShaderMode(inputTexture.graphicsFormat, textureType, out bool isSRGB, out bool isHdr);
+                uint mode = ResolveShaderMode(inputTexture.graphicsFormat, textureType, out bool isSRGB, out isHdr);
                 uint qualityTier = MapQualityTier(quality);
                 if (!TryGetEncoderShader(slot, isHdr, qualityTier, out ComputeShader shader, out int kernel))
                     return false;
