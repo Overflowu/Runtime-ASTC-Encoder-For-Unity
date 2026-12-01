@@ -100,35 +100,48 @@ uint AstcPack5Trits(uint t0, uint t1, uint t2, uint t3, uint t4)
         C = (t2 << 4u) | (t1 << 2u) | t0;
     }
 
+    uint res;
     if (t4 == 2u)
     {
-        return (t3 == 2u)
+        res = (t3 == 2u)
             ? (((C >> 2u) << 5u) | (7u << 2u) | (C & 3u))
             : ((t3 << 7u) | (3u << 5u) | C);
     }
-    return (t4 << 7u) | (t3 << 5u) | C;
+    else
+    {
+        res = (t4 << 7u) | (t3 << 5u) | C;
+    }
+    return res;
 }
 
 // Pure-ALU BISE 3-quint packer -> 7-bit integer (exact match to Khronos ASTC spec).
 uint AstcPack3Quints(uint q0, uint q1, uint q2)
 {
+    uint res;
     if (q2 == 4u)
     {
         if (q1 == 4u)
         {
-            return (q0 == 4u) ? 7u : ((1u << 5u) | (q0 << 3u) | 7u);
+            res = (q0 == 4u) ? 7u : ((1u << 5u) | (q0 << 3u) | 7u);
         }
-        if (q0 == 4u)
+        else if (q0 == 4u)
         {
-            return (1u << 5u) | (q1 << 3u) | 6u;
+            res = (1u << 5u) | (q1 << 3u) | 6u;
         }
-        return ((3u - (q0 >> 1u)) << 5u) | (q1 << 3u) | 6u | (q0 & 1u);
+        else
+        {
+            res = ((3u - (q0 >> 1u)) << 5u) | (q1 << 3u) | 6u | (q0 & 1u);
+        }
     }
-    if (q1 == 4u)
+    else if (q1 == 4u)
     {
-        return (q0 == 4u) ? ((q2 << 3u) | 6u) : ((q2 << 5u) | (q0 << 3u) | 5u);
+        res = (q0 == 4u) ? ((q2 << 3u) | 6u) : ((q2 << 5u) | (q0 << 3u) | 5u);
     }
-    return (q2 << 5u) | (q1 << 3u) | q0;
+    else
+    {
+        res = (q2 << 5u) | (q1 << 3u) | q0;
+    }
+    return res;
 }
 
 // Maps a monotonically ordered quantized level k in [0, range-1] to the ASTC BISE code.
@@ -137,27 +150,27 @@ uint AstcLinearToCode(uint k, uint q)
 {
     uint rangeVal, b, t, qu;
     AstcGetQuantParams(q, rangeVal, b, t, qu);
-    if ((t == 0u && qu == 0u) || b == 0u)
+    uint res = k;
+    if (!((t == 0u && qu == 0u) || b == 0u))
     {
-        return k;
-    }
+        uint halfR = rangeVal >> 1u;
+        uint val = (k < halfR) ? k : ((rangeVal - 1u) - k);
+        uint oddBit = (k < halfR) ? 0u : 1u;
 
-    uint halfR = rangeVal >> 1u;
-    uint val = (k < halfR) ? k : ((rangeVal - 1u) - k);
-    uint oddBit = (k < halfR) ? 0u : 1u;
-
-    uint m, d;
-    if (t != 0u)
-    {
-        m = (val * 0xAAABu) >> 17u;
-        d = val - m * 3u;
+        uint m, d;
+        if (t != 0u)
+        {
+            m = (val * 0xAAABu) >> 17u;
+            d = val - m * 3u;
+        }
+        else
+        {
+            m = (val * 0xCCCDu) >> 18u;
+            d = val - m * 5u;
+        }
+        res = (d << b) | (m << 1u) | oddBit;
     }
-    else
-    {
-        m = (val * 0xCCCDu) >> 18u;
-        d = val - m * 5u;
-    }
-    return (d << b) | (m << 1u) | oddBit;
+    return res;
 }
 
 // Exact Khronos ASTC color unquantization: BISE code v -> [0, 255].
@@ -165,6 +178,7 @@ uint AstcUnquantizeColor(uint v, uint q)
 {
     uint rangeVal, b, t, qu;
     AstcGetQuantParams(q, rangeVal, b, t, qu);
+    uint res;
 
     if (t == 0u && qu == 0u)
     {
@@ -177,38 +191,41 @@ uint AstcUnquantizeColor(uint v, uint q)
         {
             r = (b == 3u) ? ((v << 5u) | (v << 2u) | (v >> 1u)) : ((b == 2u) ? (v * 85u) : (v * 255u));
         }
-        return r & 0xFFu;
-    }
-
-    uint D = v >> b;
-    uint low = v & ((1u << b) - 1u);
-    uint A = ((low & 1u) != 0u) ? 0x1FFu : 0u;
-    uint m = low >> 1u;
-
-    uint C = 0u;
-    uint B = 0u;
-    if (t != 0u)
-    {
-        C = (b == 1u) ? 204u : ((b == 2u) ? 93u : ((b == 3u) ? 44u : ((b == 4u) ? 22u : ((b == 5u) ? 11u : 5u))));
-        B = (b == 1u) ? 0u
-          : (b == 2u) ? ((m << 8u) | (m << 4u) | (m << 2u) | (m << 1u))
-          : (b == 3u) ? ((m << 7u) | (m << 2u) | m)
-          : (b == 4u) ? ((m << 6u) | m)
-          : (b == 5u) ? ((m << 5u) | (m >> 2u))
-                      : ((m << 4u) | (m >> 4u));
+        res = r & 0xFFu;
     }
     else
     {
-        C = (b == 1u) ? 113u : ((b == 2u) ? 54u : ((b == 3u) ? 26u : ((b == 4u) ? 13u : 6u)));
-        B = (b == 1u) ? 0u
-          : (b == 2u) ? ((m << 8u) | (m << 3u) | (m << 2u))
-          : (b == 3u) ? ((m << 7u) | (m << 1u) | (m >> 1u))
-          : (b == 4u) ? ((m << 6u) | (m >> 1u))
-                      : ((m << 5u) | (m >> 3u));
-    }
+        uint D = v >> b;
+        uint low = v & ((1u << b) - 1u);
+        uint A = ((low & 1u) != 0u) ? 0x1FFu : 0u;
+        uint m = low >> 1u;
 
-    uint T = (D * C + B) ^ A;
-    return (A & 0x80u) | (T >> 2u);
+        uint C = 0u;
+        uint B = 0u;
+        if (t != 0u)
+        {
+            C = (b == 1u) ? 204u : ((b == 2u) ? 93u : ((b == 3u) ? 44u : ((b == 4u) ? 22u : ((b == 5u) ? 11u : 5u))));
+            B = (b == 1u) ? 0u
+              : (b == 2u) ? ((m << 8u) | (m << 4u) | (m << 2u) | (m << 1u))
+              : (b == 3u) ? ((m << 7u) | (m << 2u) | m)
+              : (b == 4u) ? ((m << 6u) | m)
+              : (b == 5u) ? ((m << 5u) | (m >> 2u))
+                          : ((m << 4u) | (m >> 4u));
+        }
+        else
+        {
+            C = (b == 1u) ? 113u : ((b == 2u) ? 54u : ((b == 3u) ? 26u : ((b == 4u) ? 13u : 6u)));
+            B = (b == 1u) ? 0u
+              : (b == 2u) ? ((m << 8u) | (m << 3u) | (m << 2u))
+              : (b == 3u) ? ((m << 7u) | (m << 1u) | (m >> 1u))
+              : (b == 4u) ? ((m << 6u) | (m >> 1u))
+                          : ((m << 5u) | (m >> 3u));
+        }
+
+        uint T = (D * C + B) ^ A;
+        res = (A & 0x80u) | (T >> 2u);
+    }
+    return res;
 }
 
 uint AstcUnquantizePow2Weight(uint v, uint b)
@@ -285,50 +302,58 @@ uint AstcUnquantizeWeight(uint v, uint q)
 // When min128 is true, constrains the unquantized value to >= 128 (HDR modeval/majcomp == 3 direct endpoints).
 uint AstcQuantizeColorRange(uint c8, uint q, bool min128, out uint unquantOut)
 {
+    unquantOut = 0u;
     uint rangeVal, b, t, qu;
     AstcGetQuantParams(q, rangeVal, b, t, qu);
     if (min128) c8 = max(c8, 128u);
+
+    uint resultCode;
     if (q == ASTC_QUANT_256)
     {
         unquantOut = c8;
-        return c8;
+        resultCode = c8;
     }
-
-    int minK = min128 ? (int)(rangeVal >> 1u) : 0;
-    int maxK = (int)rangeVal - 1;
-    int kEst = clamp((int)floor((float)c8 * (float)maxK / 255.0 + 0.5), minK, maxK);
-
-    // O(1) fast path for pure power-of-2 quantization ranges (no trit/quint search loop or integer div/mod).
-    if (t == 0u && qu == 0u)
+    else
     {
-        uint v = (uint)kEst;
-        uint r = v << (8u - b);
-        if (b < 8u) r |= v >> max((int)b * 2 - 8, 0);
-        if (b <= 3u)
+        int minK = min128 ? (int)(rangeVal >> 1u) : 0;
+        int maxK = (int)rangeVal - 1;
+        int kEst = clamp((int)floor((float)c8 * (float)maxK / 255.0 + 0.5), minK, maxK);
+
+        // O(1) fast path for pure power-of-2 quantization ranges (no trit/quint search loop or integer div/mod).
+        if (t == 0u && qu == 0u)
         {
-            r = (b == 3u) ? ((v << 5u) | (v << 2u) | (v >> 1u)) : ((b == 2u) ? (v * 85u) : (v * 255u));
+            uint v = (uint)kEst;
+            uint r = v << (8u - b);
+            if (b < 8u) r |= v >> max((int)b * 2 - 8, 0);
+            if (b <= 3u)
+            {
+                r = (b == 3u) ? ((v << 5u) | (v << 2u) | (v >> 1u)) : ((b == 2u) ? (v * 85u) : (v * 255u));
+            }
+            unquantOut = r & 0xFFu;
+            resultCode = v;
         }
-        unquantOut = r & 0xFFu;
-        return v;
+        else
+        {
+            uint bestCode = 0u;
+            uint bestUq = 0u;
+            int bestErr = 10000;
+
+            [loop] for (int step = 0; step < 3; ++step)
+            {
+                int dk = (step == 0) ? 0 : ((step == 1) ? -1 : 1);
+                int k = kEst + dk;
+                if (k < minK || k > maxK) continue;
+                uint code = AstcLinearToCode((uint)k, q);
+                uint uq = AstcUnquantizeColor(code, q);
+                int err = abs((int)uq - (int)c8);
+                if (err < bestErr) { bestErr = err; bestCode = code; bestUq = uq; }
+            }
+
+            unquantOut = bestUq;
+            resultCode = bestCode;
+        }
     }
-
-    uint bestCode = 0u;
-    uint bestUq = 0u;
-    int bestErr = 10000;
-
-    [loop] for (int step = 0; step < 3; ++step)
-    {
-        int dk = (step == 0) ? 0 : ((step == 1) ? -1 : 1);
-        int k = kEst + dk;
-        if (k < minK || k > maxK) continue;
-        uint code = AstcLinearToCode((uint)k, q);
-        uint uq = AstcUnquantizeColor(code, q);
-        int err = abs((int)uq - (int)c8);
-        if (err < bestErr) { bestErr = err; bestCode = code; bestUq = uq; }
-    }
-
-    unquantOut = bestUq;
-    return bestCode;
+    return resultCode;
 }
 
 uint AstcQuantizeColor(uint c8, uint q, out uint unquantOut)
@@ -344,10 +369,10 @@ uint AstcQuantizeColorMin128(uint c8, uint q, out uint unquantOut)
 // Reverses the lowest b bits (b in 1..4) of a power-of-2 weight code for direct MSB-descending packing.
 uint AstcReverseSmallBits(uint v, uint b)
 {
-    if (b == 2u) return ((v & 1u) << 1u) | (v >> 1u);
-    if (b == 3u) return ((v & 1u) << 2u) | (v & 2u) | (v >> 2u);
-    if (b == 4u) return ((v & 1u) << 3u) | ((v & 2u) << 1u) | ((v & 4u) >> 1u) | (v >> 3u);
-    return v & 1u;
+    return (b == 2u) ? (((v & 1u) << 1u) | (v >> 1u))
+         : (b == 3u) ? (((v & 1u) << 2u) | (v & 2u) | (v >> 2u))
+         : (b == 4u) ? (((v & 1u) << 3u) | ((v & 2u) << 1u) | ((v & 4u) >> 1u) | (v >> 3u))
+                     : (v & 1u);
 }
 
 // Compact 56-entry packed LUT for all non-power-of-2 ASTC weight quant modes (QUANT_3/5/6/10/12/20).
@@ -398,35 +423,40 @@ uint AstcQuantizeWeight(float w01, uint q, out uint unquantOut)
     AstcGetQuantParams(q, rangeVal, b, t, qu);
 
     uint maxK = rangeVal - 1u;
+    uint resultCode;
     if (t == 0u && qu == 0u)
     {
-        return AstcQuantizePow2Weight(w01, maxK, b, unquantOut);
+        resultCode = AstcQuantizePow2Weight(w01, maxK, b, unquantOut);
     }
-    float sw = saturate(w01);
-    uint kEst = min((uint)floor(sw * (float)maxK + 0.5), maxK);
+    else
+    {
+        float sw = saturate(w01);
+        uint kEst = min((uint)floor(sw * (float)maxK + 0.5), maxK);
 
-    // O(1) exact LUT path for all trit/quint weight ranges (QUANT_3/5/6/10/12/20):
-    // because unquantized weights are strictly monotonic, checking kEst and 1 neighbor in the
-    // direction of (w64 - uqEst) guarantees the exact nearest BISE code with zero loops.
-    uint lutBase = (q == ASTC_QUANT_3)  ? 0u
-                 : (q == ASTC_QUANT_5)  ? 3u
-                 : (q == ASTC_QUANT_6)  ? 8u
-                 : (q == ASTC_QUANT_10) ? 14u
-                 : (q == ASTC_QUANT_12) ? 24u
-                                        : 36u;
+        // O(1) exact LUT path for all trit/quint weight ranges (QUANT_3/5/6/10/12/20):
+        // because unquantized weights are strictly monotonic, checking kEst and 1 neighbor in the
+        // direction of (w64 - uqEst) guarantees the exact nearest BISE code with zero loops.
+        uint lutBase = (q == ASTC_QUANT_3)  ? 0u
+                     : (q == ASTC_QUANT_5)  ? 3u
+                     : (q == ASTC_QUANT_6)  ? 8u
+                     : (q == ASTC_QUANT_10) ? 14u
+                     : (q == ASTC_QUANT_12) ? 24u
+                                            : 36u;
 
-    uint e0 = kAstcWeightLut[lutBase + kEst];
-    uint uq0 = e0 >> 8u;
-    float w64 = sw * 64.0;
-    float diff0 = w64 - (float)uq0;
+        uint e0 = kAstcWeightLut[lutBase + kEst];
+        uint uq0 = e0 >> 8u;
+        float w64 = sw * 64.0;
+        float diff0 = w64 - (float)uq0;
 
-    uint kNbr = AstcWeightNeighbor(kEst, maxK, diff0);
-    uint e1 = kAstcWeightLut[lutBase + kNbr];
-    uint uq1 = e1 >> 8u;
+        uint kNbr = AstcWeightNeighbor(kEst, maxK, diff0);
+        uint e1 = kAstcWeightLut[lutBase + kNbr];
+        uint uq1 = e1 >> 8u;
 
-    uint bestEntry = (abs(w64 - (float)uq1) < abs(diff0)) ? e1 : e0;
-    unquantOut = bestEntry >> 8u;
-    return bestEntry & 0xFFu;
+        uint bestEntry = (abs(w64 - (float)uq1) < abs(diff0)) ? e1 : e0;
+        unquantOut = bestEntry >> 8u;
+        resultCode = bestEntry & 0xFFu;
+    }
+    return resultCode;
 }
 
 // Writes up to 24 bits into a 128-bit block (little-endian uint4), branchless.
@@ -469,7 +499,13 @@ uint4 AstcReverse128(uint4 v)
 }
 
 // Shared per-thread BISE symbol scratch buffer (eliminates array-by-value copies in FXC/HLSLcc/DXC).
-static uint g_AstcBiseVals[64];
+// Max weights per block: 4x4 dual-plane = 32; 5x5+ dual-plane = 50 (all 1P grids <= 36).
+#if (BLOCK_X == 4) && (BLOCK_Y == 4)
+#define ASTC_MAX_BISE_VALS 32
+#else
+#define ASTC_MAX_BISE_VALS 50
+#endif
+static uint g_AstcBiseVals[ASTC_MAX_BISE_VALS];
 
 // Encodes up to 64 BISE symbols from g_AstcBiseVals[0..count-1] into a 128-bit block starting at startBit.
 void AstcEncodeBise(inout uint4 dst, uint startBit, uint q, uint count)

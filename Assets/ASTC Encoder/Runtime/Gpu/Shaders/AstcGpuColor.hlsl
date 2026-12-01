@@ -66,22 +66,22 @@ uint AstcFloatToHalfU16(float x)
 // ASTC HDR Endpoint Quantization (CEM 11 / CEM 14 / CEM 15)
 // ============================================================================
 
-// Shared per-thread scratch arrays for HDR endpoint quantization (avoids per-call-site indexableTemp explosion in FXC).
-static uint g_AstcHdrCodes[6];
-static uint g_AstcHdrRawV[6];
-static uint g_AstcHdrCandCodes[6];
-static uint g_AstcHdrUqV[6];
+#if defined(ASTC_HDR_VARIANT)
+// Shared per-thread scratch array for HDR endpoint quantization (x=Codes, y=RawV, z=CandCodes, w=UqV).
+static uint4 g_AstcHdrWork[6];
 
 // Exact Khronos ASTC Spec CEM 11 (HDR RGB Direct) hardware unpacker.
-// Reads 6 unquantized 8-bit endpoint values from g_AstcHdrUqV[0..5], returns hardware-reconstructed LNS endpoints in [0, 65535].
+// Reads 6 unquantized 8-bit endpoint values from g_AstcHdrWork[0..5].w, returns hardware-reconstructed LNS endpoints in [0, 65535].
 void AstcUnpackHdrRgb(out float3 outE0Lns, out float3 outE1Lns)
 {
-    uint v0 = g_AstcHdrUqV[0];
-    uint v1 = g_AstcHdrUqV[1];
-    uint v2 = g_AstcHdrUqV[2];
-    uint v3 = g_AstcHdrUqV[3];
-    uint v4 = g_AstcHdrUqV[4];
-    uint v5 = g_AstcHdrUqV[5];
+    outE0Lns = 0.0;
+    outE1Lns = 0.0;
+    uint v0 = g_AstcHdrWork[0].w;
+    uint v1 = g_AstcHdrWork[1].w;
+    uint v2 = g_AstcHdrWork[2].w;
+    uint v3 = g_AstcHdrWork[3].w;
+    uint v4 = g_AstcHdrWork[4].w;
+    uint v5 = g_AstcHdrWork[5].w;
 
     uint majcomp = ((v4 & 0x80u) >> 7u) | (((v5 & 0x80u) >> 7u) << 1u);
     if (majcomp == 3u)
@@ -162,7 +162,7 @@ void AstcUnpackHdrRgb(out float3 outE0Lns, out float3 outE1Lns)
     outE1Lns = float3((float)(r1 << 4), (float)(g1 << 4), (float)(bl1 << 4));
 }
 
-// Packs CEM 11 delta mode fields into 6 8-bit endpoint values in g_AstcHdrRawV[0..5].
+// Packs CEM 11 delta mode fields into 6 8-bit endpoint values in g_AstcHdrWork[0..5].y.
 void AstcPackHdrRgbDeltaMode(uint majcomp, uint modeval, uint a, uint b0, uint b1, uint c, uint d0, uint d1)
 {
     uint v0 = a & 0xFFu;
@@ -227,11 +227,11 @@ void AstcPackHdrRgbDeltaMode(uint majcomp, uint modeval, uint a, uint b0, uint b
     v4 |= (bit2 << 6u) | (bit4 << 5u);
     v5 |= (bit3 << 6u) | (bit5 << 5u);
 
-    g_AstcHdrRawV[0] = v0; g_AstcHdrRawV[1] = v1; g_AstcHdrRawV[2] = v2;
-    g_AstcHdrRawV[3] = v3; g_AstcHdrRawV[4] = v4; g_AstcHdrRawV[5] = v5;
+    g_AstcHdrWork[0].y = v0; g_AstcHdrWork[1].y = v1; g_AstcHdrWork[2].y = v2;
+    g_AstcHdrWork[3].y = v3; g_AstcHdrWork[4].y = v4; g_AstcHdrWork[5].y = v5;
 }
 
-// Encodes HDR RGB endpoints e0, e1 (in LNS [0, 65535]) into g_AstcHdrCodes[0..5]
+// Encodes HDR RGB endpoints e0, e1 (in LNS [0, 65535]) into g_AstcHdrWork[0..5].x
 // using CEM_HDR_RGB_DIRECT (11): tries high-precision majcomp 0/1/2 delta modes (up to 12-bit)
 // and compares exact hardware-reconstructed LNS MSE against majcomp == 3 direct mode.
 void AstcQuantizeHdrRgbEndpoints(
@@ -242,22 +242,22 @@ void AstcQuantizeHdrRgbEndpoints(
     out float3 uq1Lns)
 {
     // Baseline: majcomp == 3 direct mode (always valid)
-    g_AstcHdrRawV[0] = (uint)clamp(floor(e0Lns.r / 256.0 + 0.5), 0.0, 255.0);
-    g_AstcHdrRawV[1] = (uint)clamp(floor(e1Lns.r / 256.0 + 0.5), 0.0, 255.0);
-    g_AstcHdrRawV[2] = (uint)clamp(floor(e0Lns.g / 256.0 + 0.5), 0.0, 255.0);
-    g_AstcHdrRawV[3] = (uint)clamp(floor(e1Lns.g / 256.0 + 0.5), 0.0, 255.0);
-    g_AstcHdrRawV[4] = 128u + (uint)clamp(floor(e0Lns.b / 512.0 + 0.5), 0.0, 127.0);
-    g_AstcHdrRawV[5] = 128u + (uint)clamp(floor(e1Lns.b / 512.0 + 0.5), 0.0, 127.0);
+    g_AstcHdrWork[0].y = (uint)clamp(floor(e0Lns.r / 256.0 + 0.5), 0.0, 255.0);
+    g_AstcHdrWork[1].y = (uint)clamp(floor(e1Lns.r / 256.0 + 0.5), 0.0, 255.0);
+    g_AstcHdrWork[2].y = (uint)clamp(floor(e0Lns.g / 256.0 + 0.5), 0.0, 255.0);
+    g_AstcHdrWork[3].y = (uint)clamp(floor(e1Lns.g / 256.0 + 0.5), 0.0, 255.0);
+    g_AstcHdrWork[4].y = 128u + (uint)clamp(floor(e0Lns.b / 512.0 + 0.5), 0.0, 127.0);
+    g_AstcHdrWork[5].y = 128u + (uint)clamp(floor(e1Lns.b / 512.0 + 0.5), 0.0, 127.0);
 
     [loop] for (uint bi = 0u; bi < 6u; ++bi)
     {
         uint uqTmp;
-        g_AstcHdrCodes[bi] = AstcQuantizeColorRange(g_AstcHdrRawV[bi], epQuant, bi >= 4u, uqTmp);
-        g_AstcHdrUqV[bi] = uqTmp;
+        g_AstcHdrWork[bi].x = AstcQuantizeColorRange(g_AstcHdrWork[bi].y, epQuant, bi >= 4u, uqTmp);
+        g_AstcHdrWork[bi].w = uqTmp;
     }
 
-    uq0Lns = float3((float)(g_AstcHdrUqV[0] << 8u), (float)(g_AstcHdrUqV[2] << 8u), (float)((g_AstcHdrUqV[4] & 0x7Fu) << 9u));
-    uq1Lns = float3((float)(g_AstcHdrUqV[1] << 8u), (float)(g_AstcHdrUqV[3] << 8u), (float)((g_AstcHdrUqV[5] & 0x7Fu) << 9u));
+    uq0Lns = float3((float)(g_AstcHdrWork[0].w << 8u), (float)(g_AstcHdrWork[2].w << 8u), (float)((g_AstcHdrWork[4].w & 0x7Fu) << 9u));
+    uq1Lns = float3((float)(g_AstcHdrWork[1].w << 8u), (float)(g_AstcHdrWork[3].w << 8u), (float)((g_AstcHdrWork[5].w & 0x7Fu) << 9u));
 
     float3 d0 = uq0Lns - e0Lns;
     float3 d1 = uq1Lns - e1Lns;
@@ -335,8 +335,8 @@ void AstcQuantizeHdrRgbEndpoints(
             [loop] for (uint ci = 0u; ci < 6u; ++ci)
             {
                 uint uqTmp;
-                g_AstcHdrCandCodes[ci] = AstcQuantizeColor(g_AstcHdrRawV[ci], epQuant, uqTmp);
-                g_AstcHdrUqV[ci] = uqTmp;
+                g_AstcHdrWork[ci].z = AstcQuantizeColor(g_AstcHdrWork[ci].y, epQuant, uqTmp);
+                g_AstcHdrWork[ci].w = uqTmp;
             }
 
             float3 cand0, cand1;
@@ -346,7 +346,7 @@ void AstcQuantizeHdrRgbEndpoints(
             float candErr = dot(cd0, cd0) + dot(cd1, cd1);
             if (candErr < bestErr)
             {
-                [loop] for (uint cj = 0u; cj < 6u; ++cj) g_AstcHdrCodes[cj] = g_AstcHdrCandCodes[cj];
+                [loop] for (uint cj = 0u; cj < 6u; ++cj) g_AstcHdrWork[cj].x = g_AstcHdrWork[cj].z;
                 uq0Lns = cand0;
                 uq1Lns = cand1;
             }
@@ -354,6 +354,7 @@ void AstcQuantizeHdrRgbEndpoints(
         }
     }
 }
+#endif // ASTC_HDR_VARIANT
 
 // Encodes HDR Alpha endpoints a0, a1 (in LNS [0, 65535]) for CEM_HDR_RGBA_DIRECT (15)
 // using direct modeval == 3 (bit 7 == 1 on both endpoints).
@@ -529,26 +530,26 @@ void AstcComputeInfillTap(
 }
 
 // Evaluates the exact ASTC hardware interpolated weight [0, 64] at texel (x, y)
-// from a packed unquantized grid array gridUq[36] (plane 0 in bits 0..7, plane 1 in bits 8..15).
-#define ASTC_EVAL_INFILL_SHIFT(gridUq, shift, tx, ty, bx, by, gw, gh, outWeight64)              \
-    if ((gw) == (bx) && (gh) == (by))                                                           \
-    {                                                                                           \
-        (outWeight64) = ((gridUq)[(ty) * (gw) + (tx)] >> (shift)) & 0xFFu;                      \
-    }                                                                                           \
-    else                                                                                        \
-    {                                                                                           \
-        uint _js, _jt;                                                                          \
-        uint4 _tw;                                                                              \
-        AstcComputeInfillTap((tx), (ty), (bx), (by), (gw), (gh), _js, _jt, _tw);                \
-        uint _idx00 = _jt * (gw) + _js;                                                         \
-        uint _p00 = ((gridUq)[_idx00] >> (shift)) & 0xFFu;                                      \
-        uint _p10 = (_tw.y > 0u) ? (((gridUq)[_idx00 + 1u] >> (shift)) & 0xFFu) : 0u;           \
-        uint _p01 = (_tw.z > 0u) ? (((gridUq)[_idx00 + (gw)] >> (shift)) & 0xFFu) : 0u;         \
-        uint _p11 = (_tw.w > 0u) ? (((gridUq)[_idx00 + (gw) + 1u] >> (shift)) & 0xFFu) : 0u;    \
-        (outWeight64) = (_p00 * _tw.x + _p10 * _tw.y + _p01 * _tw.z + _p11 * _tw.w + 8u) >> 4u; \
+// from the packed .z component of g_AstcGrid (plane 0 in bits 0..7, plane 1 in bits 8..15).
+#define ASTC_EVAL_INFILL_SHIFT(gridArr, shift, tx, ty, bx, by, gw, gh, outWeight64)               \
+    if ((gw) == (bx) && (gh) == (by))                                                             \
+    {                                                                                             \
+        (outWeight64) = ((gridArr)[(ty) * (gw) + (tx)].z >> (shift)) & 0xFFu;                     \
+    }                                                                                             \
+    else                                                                                          \
+    {                                                                                             \
+        uint _js, _jt;                                                                            \
+        uint4 _tw;                                                                                \
+        AstcComputeInfillTap((tx), (ty), (bx), (by), (gw), (gh), _js, _jt, _tw);                  \
+        uint _idx00 = _jt * (gw) + _js;                                                           \
+        uint _p00 = ((gridArr)[_idx00].z >> (shift)) & 0xFFu;                                     \
+        uint _p10 = (_tw.y > 0u) ? (((gridArr)[_idx00 + 1u].z >> (shift)) & 0xFFu) : 0u;          \
+        uint _p01 = (_tw.z > 0u) ? (((gridArr)[_idx00 + (gw)].z >> (shift)) & 0xFFu) : 0u;        \
+        uint _p11 = (_tw.w > 0u) ? (((gridArr)[_idx00 + (gw) + 1u].z >> (shift)) & 0xFFu) : 0u;   \
+        (outWeight64) = (_p00 * _tw.x + _p10 * _tw.y + _p01 * _tw.z + _p11 * _tw.w + 8u) >> 4u;   \
     }
 
-#define ASTC_EVAL_INFILL(gridUq, tx, ty, bx, by, gw, gh, outWeight64) \
-    ASTC_EVAL_INFILL_SHIFT(gridUq, 0u, tx, ty, bx, by, gw, gh, outWeight64)
+#define ASTC_EVAL_INFILL(gridArr, tx, ty, bx, by, gw, gh, outWeight64) \
+    ASTC_EVAL_INFILL_SHIFT(gridArr, 0u, tx, ty, bx, by, gw, gh, outWeight64)
 
 #endif // ASTC_GPU_COLOR_HLSL
