@@ -393,6 +393,7 @@ uint AstcQuantizePow2Weight(float w01, uint maxK, uint b, out uint unquantOut)
 // Quantizes a normalized weight w01 in [0, 1] to the exact nearest BISE code and returns unquantized [0, 64].
 uint AstcQuantizeWeight(float w01, uint q, out uint unquantOut)
 {
+    unquantOut = 0u;
     uint rangeVal, b, t, qu;
     AstcGetQuantParams(q, rangeVal, b, t, qu);
 
