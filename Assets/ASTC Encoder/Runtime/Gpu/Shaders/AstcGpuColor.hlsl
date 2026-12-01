@@ -529,23 +529,26 @@ void AstcComputeInfillTap(
 }
 
 // Evaluates the exact ASTC hardware interpolated weight [0, 64] at texel (x, y)
-// from a local unquantized grid array gridUq[36] without passing the array by value.
-#define ASTC_EVAL_INFILL(gridUq, tx, ty, bx, by, gw, gh, outWeight64)                  \
-    if ((gw) == (bx) && (gh) == (by))                                                  \
-    {                                                                                  \
-        (outWeight64) = (gridUq)[(ty) * (gw) + (tx)];                                  \
-    }                                                                                  \
-    else                                                                               \
-    {                                                                                  \
-        uint _js, _jt;                                                                 \
-        uint4 _tw;                                                                     \
-        AstcComputeInfillTap((tx), (ty), (bx), (by), (gw), (gh), _js, _jt, _tw);       \
-        uint _idx00 = _jt * (gw) + _js;                                                \
-        uint _p00 = (gridUq)[_idx00];                                                  \
-        uint _p10 = (_tw.y > 0u) ? (gridUq)[_idx00 + 1u] : 0u;                         \
-        uint _p01 = (_tw.z > 0u) ? (gridUq)[_idx00 + (gw)] : 0u;                       \
-        uint _p11 = (_tw.w > 0u) ? (gridUq)[_idx00 + (gw) + 1u] : 0u;                  \
+// from a packed unquantized grid array gridUq[36] (plane 0 in bits 0..7, plane 1 in bits 8..15).
+#define ASTC_EVAL_INFILL_SHIFT(gridUq, shift, tx, ty, bx, by, gw, gh, outWeight64)              \
+    if ((gw) == (bx) && (gh) == (by))                                                           \
+    {                                                                                           \
+        (outWeight64) = ((gridUq)[(ty) * (gw) + (tx)] >> (shift)) & 0xFFu;                      \
+    }                                                                                           \
+    else                                                                                        \
+    {                                                                                           \
+        uint _js, _jt;                                                                          \
+        uint4 _tw;                                                                              \
+        AstcComputeInfillTap((tx), (ty), (bx), (by), (gw), (gh), _js, _jt, _tw);                \
+        uint _idx00 = _jt * (gw) + _js;                                                         \
+        uint _p00 = ((gridUq)[_idx00] >> (shift)) & 0xFFu;                                      \
+        uint _p10 = (_tw.y > 0u) ? (((gridUq)[_idx00 + 1u] >> (shift)) & 0xFFu) : 0u;           \
+        uint _p01 = (_tw.z > 0u) ? (((gridUq)[_idx00 + (gw)] >> (shift)) & 0xFFu) : 0u;         \
+        uint _p11 = (_tw.w > 0u) ? (((gridUq)[_idx00 + (gw) + 1u] >> (shift)) & 0xFFu) : 0u;    \
         (outWeight64) = (_p00 * _tw.x + _p10 * _tw.y + _p01 * _tw.z + _p11 * _tw.w + 8u) >> 4u; \
     }
+
+#define ASTC_EVAL_INFILL(gridUq, tx, ty, bx, by, gw, gh, outWeight64) \
+    ASTC_EVAL_INFILL_SHIFT(gridUq, 0u, tx, ty, bx, by, gw, gh, outWeight64)
 
 #endif // ASTC_GPU_COLOR_HLSL
