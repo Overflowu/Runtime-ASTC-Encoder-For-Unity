@@ -17,8 +17,8 @@ All compression methods accept `EncodeBackend` (default `EncodeBackend.Auto`: pr
 | `Encoder.SupportsGpuDirectCopy(blockSize, srgb, isHdr)` | Checks whether the GPU supports zero-readback `CopyTexture` into the target ASTC format |
 | `Encoder.IsSupport(Texture texture, EncodeBackend backend = EncodeBackend.Auto)` | Validates texture compatibility for the given backend (GPU accepts non-readable `Texture2D` and non-MSAA `RenderTexture`) |
 | `Encoder.GetTargetAstcFormat(sourceFormat, blockSize, textureType)` | Resolves the target ASTC `GraphicsFormat` (`TextureType.Normal` always resolves to linear `_UNorm`) |
-| `Encoder.PreloadGpu(blockSize)` | Warms up Fast/Full GPU encoder kernels and the GPU mipmap generator |
-| `Encoder.ReleaseGpuCache()` | Releases cached Compute Shader references |
+| `Encoder.PreloadGpu(blockSize)` | Warms up the LDR and HDR Fast, Medium, and Full GPU kernels for both output types, plus the GPU mipmap generator |
+| `Encoder.ReleaseGpuCache()` | On the Unity main thread, releases cached shader references and idle block buffers; in-flight readbacks release their buffers on completion |
 | `Encoder.ReleaseCpuContextPool()` | Releases all cached native `AstcContext` instances held by the static CPU pool |
 
 ### Compression & Encoding

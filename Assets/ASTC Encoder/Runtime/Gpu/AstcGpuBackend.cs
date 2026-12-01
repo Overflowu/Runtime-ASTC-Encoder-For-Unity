@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -49,8 +50,11 @@ namespace Aperture.Astcenc.Runtime
 
         private static ComputeShader s_Shader;
         private static bool s_ShaderLoadAttempted;
+        private static LocalKeyword s_KwHdrVariant;
         private static int[] s_TexKernels;
         private static int[] s_BufKernels;
+        private static int[] s_TexMedKernels;
+        private static int[] s_BufMedKernels;
         private static int[] s_TexFastKernels;
         private static int[] s_BufFastKernels;
 
@@ -293,12 +297,16 @@ namespace Aperture.Astcenc.Runtime
 
         private static int GetTexKernel(int slot, uint qualityTier)
         {
-            return qualityTier == 0u ? s_TexFastKernels[slot] : s_TexKernels[slot];
+            if (qualityTier == 0u) return s_TexFastKernels[slot];
+            if (qualityTier == 1u) return s_TexMedKernels[slot];
+            return s_TexKernels[slot];
         }
 
         private static int GetBufKernel(int slot, uint qualityTier)
         {
-            return qualityTier == 0u ? s_BufFastKernels[slot] : s_BufKernels[slot];
+            if (qualityTier == 0u) return s_BufFastKernels[slot];
+            if (qualityTier == 1u) return s_BufMedKernels[slot];
+            return s_BufKernels[slot];
         }
 
         private static uint ResolveShaderMode(GraphicsFormat sourceFormat, TextureType textureType, out bool isSRGB, out bool isHdr)
@@ -337,6 +345,8 @@ namespace Aperture.Astcenc.Runtime
                 return false;
             }
 
+            s_KwHdrVariant = new LocalKeyword(s_Shader, "ASTC_HDR_VARIANT");
+
             s_TexKernels = new int[6]
             {
                 s_Shader.FindKernel("EncodeTex4x4"),
@@ -355,6 +365,26 @@ namespace Aperture.Astcenc.Runtime
                 s_Shader.FindKernel("EncodeBuf8x8"),
                 s_Shader.FindKernel("EncodeBuf10x10"),
                 s_Shader.FindKernel("EncodeBuf12x12"),
+            };
+
+            s_TexMedKernels = new int[6]
+            {
+                s_Shader.FindKernel("EncodeTex4x4Med"),
+                s_Shader.FindKernel("EncodeTex5x5Med"),
+                s_Shader.FindKernel("EncodeTex6x6Med"),
+                s_Shader.FindKernel("EncodeTex8x8Med"),
+                s_Shader.FindKernel("EncodeTex10x10Med"),
+                s_Shader.FindKernel("EncodeTex12x12Med"),
+            };
+
+            s_BufMedKernels = new int[6]
+            {
+                s_Shader.FindKernel("EncodeBuf4x4Med"),
+                s_Shader.FindKernel("EncodeBuf5x5Med"),
+                s_Shader.FindKernel("EncodeBuf6x6Med"),
+                s_Shader.FindKernel("EncodeBuf8x8Med"),
+                s_Shader.FindKernel("EncodeBuf10x10Med"),
+                s_Shader.FindKernel("EncodeBuf12x12Med"),
             };
 
             s_TexFastKernels = new int[6]
@@ -409,30 +439,24 @@ namespace Aperture.Astcenc.Runtime
                 rt.Create();
                 buf = new ComputeBuffer(1, k_BytesPerBlock, ComputeBufferType.Structured);
 
-                // Warm up both Fast and Full kernels for Texture and Buffer outputs to prevent first-use PSO stalls.
-                int texFastKernel = s_TexFastKernels[slot];
-                s_Shader.SetTexture(texFastKernel, s_PropSourceTex, dummySrc);
-                s_Shader.SetTexture(texFastKernel, s_PropDestTex, rt);
-                SetCommonUniforms(s_Shader, 4, 4, 0, 1, 1, 0, k_ModeLdrRgb, false, false, 0u);
-                s_Shader.Dispatch(texFastKernel, 1, 1, 1);
+                for (int variant = 0; variant < 2; variant++)
+                {
+                    uint mode = variant == 0 ? k_ModeHdrRgb : k_ModeLdrRgb;
+                    for (uint tier = 0u; tier <= 2u; tier++)
+                    {
+                        SetCommonUniforms(s_Shader, 4, 4, 0, 1, 1, 0, mode, false, false, tier);
 
-                int bufFastKernel = s_BufFastKernels[slot];
-                s_Shader.SetTexture(bufFastKernel, s_PropSourceTex, dummySrc);
-                s_Shader.SetBuffer(bufFastKernel, s_PropDestBuffer, buf);
-                SetCommonUniforms(s_Shader, 4, 4, 0, 1, 1, 0, k_ModeLdrRgb, false, false, 0u);
-                s_Shader.Dispatch(bufFastKernel, 1, 1, 1);
+                        int texKernel = GetTexKernel(slot, tier);
+                        s_Shader.SetTexture(texKernel, s_PropSourceTex, dummySrc);
+                        s_Shader.SetTexture(texKernel, s_PropDestTex, rt);
+                        s_Shader.Dispatch(texKernel, 1, 1, 1);
 
-                int texKernel = s_TexKernels[slot];
-                s_Shader.SetTexture(texKernel, s_PropSourceTex, dummySrc);
-                s_Shader.SetTexture(texKernel, s_PropDestTex, rt);
-                SetCommonUniforms(s_Shader, 4, 4, 0, 1, 1, 0, k_ModeLdrRgb, false, false, 1u);
-                s_Shader.Dispatch(texKernel, 1, 1, 1);
-
-                int bufKernel = s_BufKernels[slot];
-                s_Shader.SetTexture(bufKernel, s_PropSourceTex, dummySrc);
-                s_Shader.SetBuffer(bufKernel, s_PropDestBuffer, buf);
-                SetCommonUniforms(s_Shader, 4, 4, 0, 1, 1, 0, k_ModeLdrRgb, false, false, 1u);
-                s_Shader.Dispatch(bufKernel, 1, 1, 1);
+                        int bufKernel = GetBufKernel(slot, tier);
+                        s_Shader.SetTexture(bufKernel, s_PropSourceTex, dummySrc);
+                        s_Shader.SetBuffer(bufKernel, s_PropDestBuffer, buf);
+                        s_Shader.Dispatch(bufKernel, 1, 1, 1);
+                    }
+                }
 
                 if (EnsureMipShaderLoaded())
                 {
@@ -551,12 +575,115 @@ namespace Aperture.Astcenc.Runtime
             };
         }
 
+        private const int k_MaxPooledBuffers = 4;
+        private const int k_MinPooledBufferBlocks = 1024;
+        private const int k_MaxPooledBufferBlocks = (8 * 1024 * 1024) / k_BytesPerBlock;
+        private const int k_PooledBlockBudget = (16 * 1024 * 1024) / k_BytesPerBlock;
+        private static readonly List<ComputeBuffer> s_BufferPool = new List<ComputeBuffer>(k_MaxPooledBuffers);
+        private static uint s_BufferPoolGeneration;
+
+        private static void PruneInvalidBlockBuffers()
+        {
+            for (int i = s_BufferPool.Count - 1; i >= 0; i--)
+            {
+                ComputeBuffer buffer = s_BufferPool[i];
+                if (buffer != null && buffer.IsValid())
+                    continue;
+
+                buffer?.Release();
+                s_BufferPool.RemoveAt(i);
+            }
+        }
+
+        private static ComputeBuffer AcquireBlockBuffer(int requiredBlocks)
+        {
+            if (requiredBlocks > k_MaxPooledBufferBlocks)
+                return new ComputeBuffer(requiredBlocks, k_BytesPerBlock, ComputeBufferType.Structured);
+
+            PruneInvalidBlockBuffers();
+            int bestIdx = -1;
+            int bestCount = int.MaxValue;
+            for (int i = s_BufferPool.Count - 1; i >= 0; i--)
+            {
+                ComputeBuffer candidate = s_BufferPool[i];
+                if (candidate.count >= requiredBlocks && candidate.count < bestCount)
+                {
+                    bestCount = candidate.count;
+                    bestIdx = i;
+                }
+            }
+
+            if (bestIdx >= 0)
+            {
+                ComputeBuffer reused = s_BufferPool[bestIdx];
+                s_BufferPool.RemoveAt(bestIdx);
+                return reused;
+            }
+
+            int allocBlocks = k_MinPooledBufferBlocks;
+            while (allocBlocks < requiredBlocks)
+                allocBlocks <<= 1;
+            return new ComputeBuffer(allocBlocks, k_BytesPerBlock, ComputeBufferType.Structured);
+        }
+
+        private static void ReturnBlockBuffer(ComputeBuffer buffer, uint generation)
+        {
+            if (buffer == null)
+                return;
+
+            if (generation != s_BufferPoolGeneration || !buffer.IsValid() || buffer.count > k_MaxPooledBufferBlocks)
+            {
+                buffer.Release();
+                return;
+            }
+
+            PruneInvalidBlockBuffers();
+            int totalBlocks = buffer.count;
+            int smallestIdx = -1;
+            int smallestCount = int.MaxValue;
+            for (int i = 0; i < s_BufferPool.Count; i++)
+            {
+                int count = s_BufferPool[i].count;
+                totalBlocks += count;
+                if (count < smallestCount)
+                {
+                    smallestIdx = i;
+                    smallestCount = count;
+                }
+            }
+
+            if (s_BufferPool.Count < k_MaxPooledBuffers && totalBlocks <= k_PooledBlockBudget)
+            {
+                s_BufferPool.Add(buffer);
+            }
+            else if (smallestIdx >= 0 && buffer.count > smallestCount && totalBlocks - smallestCount <= k_PooledBlockBudget)
+            {
+                s_BufferPool[smallestIdx].Release();
+                s_BufferPool[smallestIdx] = buffer;
+            }
+            else
+            {
+                buffer.Release();
+            }
+        }
+
         internal static void ReleaseCache()
         {
+            unchecked { s_BufferPoolGeneration++; }
+            for (int i = 0; i < s_BufferPool.Count; i++)
+            {
+                if (s_BufferPool[i] != null)
+                    s_BufferPool[i].Release();
+            }
+            s_BufferPool.Clear();
+
             s_Shader = null;
             s_ShaderLoadAttempted = false;
+            s_KwHdrVariant = default;
             s_TexKernels = null;
             s_BufKernels = null;
+            s_TexMedKernels = null;
+            s_BufMedKernels = null;
             s_TexFastKernels = null;
             s_BufFastKernels = null;
             s_MipShader = null;
@@ -569,6 +696,8 @@ namespace Aperture.Astcenc.Runtime
             int blockCountX, int blockCountY, int bufferBlockOffset,
             uint mode, bool isSRGB, bool useAlphaWeight, uint qualityTier)
         {
+            bool isHdrMode = mode == k_ModeHdrRgb || mode == k_ModeHdrRgba;
+            shader.SetKeyword(s_KwHdrVariant, isHdrMode);
             shader.SetInt(s_PropSrcWidth, srcWidth);
             shader.SetInt(s_PropSrcHeight, srcHeight);
             shader.SetInt(s_PropMipLevel, mipLevel);
@@ -588,6 +717,8 @@ namespace Aperture.Astcenc.Runtime
             int blockCountX, int blockCountY, int bufferBlockOffset,
             uint mode, bool isSRGB, bool useAlphaWeight, uint qualityTier)
         {
+            bool isHdrMode = mode == k_ModeHdrRgb || mode == k_ModeHdrRgba;
+            cmd.SetKeyword(shader, s_KwHdrVariant, isHdrMode);
             cmd.SetComputeIntParam(shader, s_PropSrcWidth, srcWidth);
             cmd.SetComputeIntParam(shader, s_PropSrcHeight, srcHeight);
             cmd.SetComputeIntParam(shader, s_PropMipLevel, mipLevel);
@@ -622,9 +753,11 @@ namespace Aperture.Astcenc.Runtime
             int mipCount,
             bool useAlphaWeight,
             bool generateMipmaps,
-            out int totalBytes)
+            out int totalBytes,
+            out uint bufferGeneration)
         {
             totalBytes = 0;
+            bufferGeneration = s_BufferPoolGeneration;
             if (!IsSupported || !IsInputSupported(source))
                 return null;
 
@@ -633,7 +766,7 @@ namespace Aperture.Astcenc.Runtime
                 return null;
 
             int totalBlocks = CalculateTotalBlocks(source.width, source.height, mipCount, bx, by);
-            if (totalBlocks <= 0)
+            if (totalBlocks <= 0 || totalBlocks > int.MaxValue / k_BytesPerBlock)
                 return null;
 
             uint mode = ResolveShaderMode(source.graphicsFormat, textureType, out bool isSRGB, out bool isHdr);
@@ -643,7 +776,7 @@ namespace Aperture.Astcenc.Runtime
             bool useFloat16Mip = (isHdr || isSRGB) && textureType != TextureType.Normal;
             int mipKernel = textureType == TextureType.Normal ? s_MipKernelNormal : s_MipKernelColor;
 
-            var buffer = new ComputeBuffer(totalBlocks, k_BytesPerBlock, ComputeBufferType.Structured);
+            ComputeBuffer buffer = AcquireBlockBuffer(totalBlocks);
             RenderTexture prevMipRT = null;
             RenderTexture currMipRT = null;
             try
@@ -711,7 +844,7 @@ namespace Aperture.Astcenc.Runtime
             }
             catch
             {
-                buffer.Release();
+                ReturnBlockBuffer(buffer, bufferGeneration);
                 throw;
             }
             finally
@@ -754,8 +887,8 @@ namespace Aperture.Astcenc.Runtime
             }
 
             int mipCount = ResolveEffectiveMipCount(source, includeMipmaps, generateMipmaps, out bool willGenMips);
-            ComputeBuffer buffer = DispatchAllMipsToBuffer(source, textureType, blockSize, quality, mipCount, useAlphaWeight, willGenMips, out int totalBytes);
-            if (buffer == null || totalBytes <= 0)
+            ComputeBuffer buffer = DispatchAllMipsToBuffer(source, textureType, blockSize, quality, mipCount, useAlphaWeight, willGenMips, out int totalBytes, out uint bufferGeneration);
+            if (buffer == null)
                 return null;
 
             try
@@ -763,7 +896,7 @@ namespace Aperture.Astcenc.Runtime
                 // Avoid LOH managed array allocation when AsyncGPUReadback is available.
                 if (SystemInfo.supportsAsyncGPUReadback)
                 {
-                    AsyncGPUReadbackRequest req = AsyncGPUReadback.Request(buffer);
+                    AsyncGPUReadbackRequest req = AsyncGPUReadback.Request(buffer, totalBytes, 0);
                     req.WaitForCompletion();
                     if (req.hasError)
                     {
@@ -791,7 +924,7 @@ namespace Aperture.Astcenc.Runtime
 
                 int totalBlocks = totalBytes / k_BytesPerBlock;
                 var blocks = new AstcBlock128[totalBlocks];
-                buffer.GetData(blocks);
+                buffer.GetData(blocks, 0, 0, totalBlocks);
 
                 IntPtr fallbackUnmanaged = Marshal.AllocHGlobal(totalBytes);
                 try
@@ -813,7 +946,7 @@ namespace Aperture.Astcenc.Runtime
             }
             finally
             {
-                buffer.Release();
+                ReturnBlockBuffer(buffer, bufferGeneration);
             }
         }
 
@@ -848,8 +981,8 @@ namespace Aperture.Astcenc.Runtime
             }
 
             int mipCount = ResolveEffectiveMipCount(source, includeMipmaps, generateMipmaps, out bool willGenMips);
-            ComputeBuffer buffer = DispatchAllMipsToBuffer(source, textureType, blockSize, quality, mipCount, useAlphaWeight, willGenMips, out int totalBytes);
-            if (buffer == null || totalBytes <= 0)
+            ComputeBuffer buffer = DispatchAllMipsToBuffer(source, textureType, blockSize, quality, mipCount, useAlphaWeight, willGenMips, out int totalBytes, out uint bufferGeneration);
+            if (buffer == null)
                 return Task.FromResult<AstcRaw>(null);
 
             var tcs = new TaskCompletionSource<AstcRaw>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -861,7 +994,7 @@ namespace Aperture.Astcenc.Runtime
 
             try
             {
-                AsyncGPUReadback.Request(buffer, request =>
+                AsyncGPUReadback.Request(buffer, totalBytes, 0, request =>
                 {
                     cancelReg.Dispose();
                     try
@@ -908,14 +1041,14 @@ namespace Aperture.Astcenc.Runtime
                     }
                     finally
                     {
-                        buffer.Release();
+                        ReturnBlockBuffer(buffer, bufferGeneration);
                     }
                 });
             }
             catch
             {
                 cancelReg.Dispose();
-                buffer.Release();
+                ReturnBlockBuffer(buffer, bufferGeneration);
                 throw;
             }
 

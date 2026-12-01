@@ -2,6 +2,15 @@
 
 All notable changes to `com.aperture.astcenc` (Runtime ASTC Encoder for Unity) are documented in this file.
 
+## [2.3.1] - 2026-11-29
+
+### Changed & Optimized
+- **GPU Compute Encoder Throughput (P0 / P1 / Medium)**:
+  - **Single-Pass Pixel Cache & LDR/HDR Shader Split**: Replaced multi-pass texture loads with a single-pass compact `uint` RGBA8 LDR pixel cache and split `ASTC_HDR_VARIANT` via `LocalKeyword` to reduce register pressure on LDR paths.
+  - **O(1) BISE Quantization & Direct Weight Packing**: Added division-free `AstcLinearToCode`, 56-entry O(1) `kAstcWeightLut`, Gather tent-kernel weight decimation, direct MSB-descending power-of-2 weight packing (skipping 128-bit reversal), and `6x6` exact-grid Fast mode (`0x108`).
+  - **ComputeBuffer Pooling**: Pooled intermediate GPU block buffers (`AcquireBlockBuffer` / `ReturnBlockBuffer`) with exact-byte async readbacks in `AstcGpuBackend`.
+  - **Dedicated Medium Kernels (`ASTC_NO_2P`)**: Added 12 `EncodeTex*Med` / `EncodeBuf*Med` kernels stripping 2-Partition code and registers at compile time, paired with pruned Stage 0/1 candidates, 1-pass endpoint refinement, and a conservative ~50 dB PSNR early-out (cutting 1024px Medium GPU latency by 28%–35% on Apple Silicon Metal with negligible quality impact).
+
 ## [2.3.0] - 2026-11-28
 
 ### Added

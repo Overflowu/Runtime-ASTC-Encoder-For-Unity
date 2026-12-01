@@ -1,0 +1,74 @@
+#pragma kernel CheckWeightQuantization
+#pragma kernel CheckGatherTaps
+
+#include "../../Runtime/Gpu/Shaders/AstcGpuColor.hlsl"
+
+RWStructuredBuffer<uint> _Results;
+
+static const uint kPow2Modes[5] =
+{
+    ASTC_QUANT_2, ASTC_QUANT_4, ASTC_QUANT_8, ASTC_QUANT_16, ASTC_QUANT_32
+};
+
+[numthreads(64, 1, 1)]
+void CheckWeightQuantization(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x > 1024u) return;
+    float target = (float)id.x / 1024.0;
+    uint bits = id.y + 1u;
+    uint maxK = (1u << bits) - 1u;
+    uint weight, directWeight;
+    uint code = AstcQuantizeWeight(target, kPow2Modes[id.y], weight);
+    uint directCode = AstcQuantizePow2Weight(target, maxK, bits, directWeight);
+    _Results[id.y * 1025u + id.x] = code == directCode && weight == directWeight
+        ? (weight << 8u) | code : 0xFFFFFFFFu;
+}
+
+static const uint kBlockSizes[6] = { 4u, 5u, 6u, 8u, 10u, 12u };
+
+[numthreads(16, 1, 1)]
+void CheckGatherTaps(uint3 id : SV_DispatchThreadID)
+{
+    uint blockSize = kBlockSizes[id.y / 25u];
+    uint gw = 4u + id.y % 5u;
+    uint gh = 4u + id.y % 25u / 5u;
+    uint index = id.y * 144u + id.x;
+    _Results[index] = 0u;
+    if (id.x >= blockSize * blockSize || gw > blockSize || gh > blockSize) return;
+
+    uint x = id.x % blockSize;
+    uint y = id.x / blockSize;
+    uint js, jt;
+    uint4 weights;
+    AstcComputeInfillTap(x, y, blockSize, blockSize, gw, gh, js, jt, weights);
+    uint scaleX = AstcInfillScale(blockSize, gw);
+    uint scaleY = AstcInfillScale(blockSize, gh);
+    uint s = AstcInfillCoord(x, scaleX);
+    uint t = AstcInfillCoord(y, scaleY);
+
+    [loop] for (uint gy = 0u; gy < gh; gy++)
+    {
+        uint2 ys = AstcGatherSpan(gy, scaleY, blockSize);
+        [loop] for (uint gx = 0u; gx < gw; gx++)
+        {
+            uint2 xs = AstcGatherSpan(gx, scaleX, blockSize);
+            bool inCells = gx >= js && gx <= js + 1u && gy >= jt && gy <= jt + 1u;
+            uint expected = inCells ? weights[((gy - jt) * 2u + gx - js) & 3u] : 0u;
+            bool inSpan = x >= xs.x && x <= xs.y && y >= ys.x && y <= ys.y;
+            if (inSpan && !inCells)
+            {
+                _Results[index] = 1u;
+                return;
+            }
+            uint actual = inSpan ? AstcGatherTap(s, t, gx, gy) : 0u;
+            if (actual != expected)
+            {
+                _Results[index] = 2u;
+                return;
+            }
+        }
+    }
+
+    if (blockSize == 6u && gw == 5u && gh == 5u && x == 1u && y == 1u)
+        _Results[index] = AstcGatherTap(s, t, 1u, 1u) == 11u ? 0u : 3u;
+}
