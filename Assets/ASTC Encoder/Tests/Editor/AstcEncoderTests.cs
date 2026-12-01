@@ -267,9 +267,9 @@ namespace Aperture.Astcenc.Tests
             foreach (int dim in sizes)
             {
                 Texture2D src = CreateTestTexture(dim, dim, normalMap: false);
-                byte[] refBytes = CreateGradientRgba8(dim, dim);
                 try
                 {
+                    byte[] refBytes = src.GetRawTextureData<byte>().ToArray();
                     foreach (BlockSize bs in s_AllBlockSizes)
                     {
                         var options = AstcCompressOptions.Default;
