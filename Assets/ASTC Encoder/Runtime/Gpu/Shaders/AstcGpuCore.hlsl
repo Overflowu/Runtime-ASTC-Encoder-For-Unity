@@ -68,7 +68,8 @@ static uint2 g_AstcEpCodes[ASTC_MAX_EP_CODES];
 // - HDR variants pack 4x16-bit LNS into uint2 (128 bytes for 4x4, 1152 bytes for 12x12).
 #define ASTC_ENABLE_PIXEL_CACHE 1
 #if defined(ASTC_HDR_VARIANT)
-static uint2 g_AstcPackedBlock[ASTC_MAX_BLOCK];
+// Pack 2 HDR LNS16 pixels per uint4 slot (.xy = even index, .zw = odd index) to halve indexable temp slots.
+static uint4 g_AstcPackedBlock[(ASTC_MAX_BLOCK + 1) / 2];
 
 uint2 AstcPackRgba16(float4 v)
 {
@@ -89,7 +90,9 @@ float4 AstcFetchWorkingPixel(uint baseX, uint baseY, uint x, uint y, uint effMod
 {
     impWeight = 1.0;
 #if defined(ASTC_HDR_VARIANT)
-    uint2 packed = g_AstcPackedBlock[y * BLOCK_X + x];
+    uint idx = y * BLOCK_X + x;
+    uint4 pair = g_AstcPackedBlock[idx >> 1u];
+    uint2 packed = ((idx & 1u) == 0u) ? pair.xy : pair.zw;
     return float4(
         (float)(packed.x & 0xFFFFu),
         (float)(packed.x >> 16u),
@@ -1735,7 +1738,10 @@ uint4 AstcEncodeBlock(uint blockXIdx, uint blockYIdx)
 
             float4 lns = AstcFloatToLns4(r);
             if (isHdrRgbOnly) lns.a = 65535.0;
-            g_AstcPackedBlock[rowOff + x] = AstcPackRgba16(lns);
+            uint pIdx = rowOff + x;
+            uint2 pk16 = AstcPackRgba16(lns);
+            if ((pIdx & 1u) == 0u) g_AstcPackedBlock[pIdx >> 1u].xy = pk16;
+            else                   g_AstcPackedBlock[pIdx >> 1u].zw = pk16;
             sumLns += lns;
             minLns = min(minLns, lns);
             maxLns = max(maxLns, lns);
@@ -1781,8 +1787,10 @@ uint4 AstcEncodeBlock(uint blockXIdx, uint blockYIdx)
                 uint px = min(baseX + cx, _AstcSrcWidth - 1u);
                 float ra = saturate(_AstcSourceTex.Load(int3(px, py, _AstcMipLevel)).a);
                 uint a16 = (uint)clamp(floor(ra * 65535.0 + 0.5), 0.0, 65535.0);
-                uint2 pk = g_AstcPackedBlock[rowOff + cx];
-                g_AstcPackedBlock[rowOff + cx] = uint2(pk.x, (pk.y & 0xFFFFu) | (a16 << 16u));
+                uint cIdx = rowOff + cx;
+                uint cSlot = cIdx >> 1u;
+                if ((cIdx & 1u) == 0u) g_AstcPackedBlock[cSlot].y = (g_AstcPackedBlock[cSlot].y & 0xFFFFu) | (a16 << 16u);
+                else                   g_AstcPackedBlock[cSlot].w = (g_AstcPackedBlock[cSlot].w & 0xFFFFu) | (a16 << 16u);
             }
         }
         hasPreStats = false;
