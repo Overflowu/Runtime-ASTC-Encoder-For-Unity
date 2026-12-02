@@ -2157,7 +2157,6 @@ uint4 AstcEncodeFastOtherLdr(
 
             float spanR = maxT - minT;
             float invSpanR = (spanR > 1e-6) ? (1.0 / spanR) : 0.0;
-            bool dpQ4 = (spanR > 50.0 || spanA > 50.0);
             uint wBits0 = 0u, wBits1 = 0u;
             [loop] for (uint gi = 0u; gi < 16u; ++gi)
             {
@@ -2168,15 +2167,13 @@ uint4 AstcEncodeFastOtherLdr(
                 float tr = saturate((asfloat(g_AstcGrid[gi].x) * 0.25 - minT) * invSpanR);
                 float ta = saturate((asfloat(g_AstcGrid[gi].y) * 0.25) * invSpanA);
 #endif
-                uint kR = dpQ4 ? min((uint)floor(tr * 4.0), 3u) : ((tr < (1.0 / 3.0)) ? 0u : ((tr < (2.0 / 3.0)) ? 1u : 2u));
-                uint kA = dpQ4 ? min((uint)floor(ta * 4.0), 3u) : ((ta < (1.0 / 3.0)) ? 0u : ((ta < (2.0 / 3.0)) ? 1u : 2u));
+                uint kR = (tr < (1.0 / 3.0)) ? 0u : ((tr < (2.0 / 3.0)) ? 1u : 2u);
+                uint kA = (ta < (1.0 / 3.0)) ? 0u : ((ta < (2.0 / 3.0)) ? 1u : 2u);
                 uint pair = kR | (kA << 2u);
                 if (gi < 8u) wBits0 |= (pair << (gi * 4u));
                 else         wBits1 |= (pair << ((gi - 8u) * 4u));
-                uint uR = dpQ4 ? ((kR == 0u) ? 0u : ((kR == 1u) ? 21u : ((kR == 2u) ? 43u : 64u))) : (kR * 32u);
-                uint uA = dpQ4 ? ((kA == 0u) ? 0u : ((kA == 1u) ? 21u : ((kA == 2u) ? 43u : 64u))) : (kA * 32u);
-                g_AstcGrid[gi].x = uR;
-                g_AstcGrid[gi].y = uA;
+                g_AstcGrid[gi].x = kR * 32u;
+                g_AstcGrid[gi].y = kA * 32u;
             }
 
             float s1r = 0.0, s2r = 0.0, s1a = 0.0, s2a = 0.0;
@@ -2240,46 +2237,35 @@ uint4 AstcEncodeFastOtherLdr(
                 r1.a = clamp(meanP.a + b1a * ((fN - s1a) * invA), 0.0, 255.0);
             }
 
-            uint epQ = dpQ4 ? ASTC_QUANT_48 : ASTC_QUANT_128;
             float4 uq0, uq1;
             bool swapped;
-            AstcQuantizeEndpoints(r0, r1, effMode, epQ, 0u, uq0, uq1, swapped);
-            if (dpQ4)
+            AstcQuantizeEndpoints(r0, r1, effMode, ASTC_QUANT_128, 0u, uq0, uq1, swapped);
+            uint wLo = 0u, wHi = 0u;
+            uint ps0 = wBits0, ps1 = wBits1;
+            [loop] for (uint g = 0u; g < 6u; ++g)
             {
-                if (swapped) { wBits0 ^= 0xFFFFFFFFu; wBits1 ^= 0xFFFFFFFFu; }
-                resultBlock = uint4(0u, 0u, AstcReverseBits32(wBits1), AstcReverseBits32(wBits0));
-                AstcWriteBits128(resultBlock, 128u - 66u, 2u, 3u);
-                AstcWriteBits128(resultBlock, 0u, 11u, 0x442u);
+                uint t0 =  ps0        & 3u;
+                uint t1 = (ps0 >> 2u) & 3u;
+                uint t2 = (ps0 >> 4u) & 3u;
+                uint t3 = (ps0 >> 6u) & 3u;
+                uint t4 = (ps0 >> 8u) & 3u;
+                if (swapped) { t0 = 2u - t0; t1 = 2u - t1; t2 = 2u - t2; t3 = 2u - t3; t4 = 2u - t4; }
+                uint pk = AstcPack5Trits(t0, t1, t2, t3, t4);
+                if (g < 4u) wLo |= (pk << (g * 8u));
+                else        wHi |= (pk << ((g - 4u) * 8u));
+                ps0 = (ps0 >> 10u) | (ps1 << 22u);
+                ps1 =  ps1 >> 10u;
             }
-            else
-            {
-                uint wLo = 0u, wHi = 0u;
-                uint ps0 = wBits0, ps1 = wBits1;
-                [loop] for (uint g = 0u; g < 6u; ++g)
-                {
-                    uint t0 =  ps0        & 3u;
-                    uint t1 = (ps0 >> 2u) & 3u;
-                    uint t2 = (ps0 >> 4u) & 3u;
-                    uint t3 = (ps0 >> 6u) & 3u;
-                    uint t4 = (ps0 >> 8u) & 3u;
-                    if (swapped) { t0 = 2u - t0; t1 = 2u - t1; t2 = 2u - t2; t3 = 2u - t3; t4 = 2u - t4; }
-                    uint pk = AstcPack5Trits(t0, t1, t2, t3, t4);
-                    if (g < 4u) wLo |= (pk << (g * 8u));
-                    else        wHi |= (pk << ((g - 4u) * 8u));
-                    ps0 = (ps0 >> 10u) | (ps1 << 22u);
-                    ps1 =  ps1 >> 10u;
-                }
-                uint t30 = ps0 & 3u, t31 = (ps0 >> 2u) & 3u;
-                if (swapped) { t30 = 2u - t30; t31 = 2u - t31; }
-                wHi |= ((AstcPack5Trits(t30, t31, 0u, 0u, 0u) & 0xFu) << 16u);
-                resultBlock = uint4(0u, 0u, AstcReverseBits32(wHi), AstcReverseBits32(wLo));
-                AstcWriteBits128(resultBlock, 128u - 54u, 2u, 3u);
-                AstcWriteBits128(resultBlock, 0u, 11u, 0x451u);
-            }
+            uint t30 = ps0 & 3u, t31 = (ps0 >> 2u) & 3u;
+            if (swapped) { t30 = 2u - t30; t31 = 2u - t31; }
+            wHi |= ((AstcPack5Trits(t30, t31, 0u, 0u, 0u) & 0xFu) << 16u);
+            resultBlock = uint4(0u, 0u, AstcReverseBits32(wHi), AstcReverseBits32(wLo));
+            AstcWriteBits128(resultBlock, 128u - 54u, 2u, 3u);
+            AstcWriteBits128(resultBlock, 0u, 11u, 0x451u);
             AstcWriteBits128(resultBlock, 11u, 2u, 0u);
             AstcWriteBits128(resultBlock, 13u, 4u, ASTC_CEM_LDR_RGBA_DIRECT);
             [loop] for (uint ei = 0u; ei < 8u; ++ei) AstcSetBiseVal(ei, ASTC_EP_CUR(ei));
-            AstcEncodeBise(resultBlock, 17u, epQ, 8u);
+            AstcEncodeBise(resultBlock, 17u, ASTC_QUANT_128, 8u);
             encodedDP = true;
 #endif
         }
