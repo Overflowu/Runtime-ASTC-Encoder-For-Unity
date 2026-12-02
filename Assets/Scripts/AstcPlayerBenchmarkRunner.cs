@@ -120,7 +120,7 @@ public static class AstcPlayerBenchmarkRunner
             SupportsDirectCopy6x6 = Encoder.SupportsGpuDirectCopy(BlockSize.ASTC_6x6)
         };
 
-        BlockSize[] blockSizes = { BlockSize.ASTC_4x4, BlockSize.ASTC_6x6, BlockSize.ASTC_8x8, BlockSize.ASTC_12x12 };
+        BlockSize[] blockSizes = { BlockSize.ASTC_4x4, BlockSize.ASTC_5x5, BlockSize.ASTC_6x6, BlockSize.ASTC_8x8, BlockSize.ASTC_10x10, BlockSize.ASTC_12x12 };
 
         if (Encoder.IsGpuSupported)
         {
@@ -219,61 +219,76 @@ public static class AstcPlayerBenchmarkRunner
             // 2. GPU Zero-Readback DirectCopy, MipGen, sRGB, Normal, HDR
             if (Encoder.IsGpuSupported)
             {
-                // Zero-readback CompressToTexture (1024x1024 ASTC 6x6 Fast, mip0)
-                var direct6x6Opt = AstcCompressOptions.Default;
-                direct6x6Opt.Backend = EncodeBackend.Gpu;
-                direct6x6Opt.BlockSize = BlockSize.ASTC_6x6;
-                direct6x6Opt.Quality = CompressQuality.Fast;
-                direct6x6Opt.IncludeMipmaps = false;
-
-                report.Results.Add(Sample(
-                    name: "GPU_ZeroReadback_1024_6x6_Fast",
-                    category: "GPU_ZeroReadback",
-                    backend: "GPU",
-                    resolution: "1024x1024",
-                    blockSize: "ASTC_6x6",
-                    quality: "Fast",
-                    totalPixels: 1024L * 1024L,
-                    uncompressedBytes: 1024 * 1024 * 4,
-                    warmup: warmup,
-                    iterations: iterations,
-                    action: () =>
-                    {
-                        Texture2D dst = tex1024.CompressToTexture(direct6x6Opt);
-                        int bytes = ExpectedMipChainBytes(1024, 1024, 1, 6);
-                        if (dst != null) UnityEngine.Object.DestroyImmediate(dst);
-                        return dst != null ? bytes : 0;
-                    },
-                    notes: Encoder.SupportsGpuDirectCopy(BlockSize.ASTC_6x6) ? "Direct CopyTexture (zero CPU readback)" : "Readback fallback"));
-
-                // Zero-readback CompressToTexture with single-CommandBuffer GPU mipmap generation (1024x1024 + Full Mips)
-                var mipGenOpt = AstcCompressOptions.Default;
-                mipGenOpt.Backend = EncodeBackend.Gpu;
-                mipGenOpt.BlockSize = BlockSize.ASTC_6x6;
-                mipGenOpt.Quality = CompressQuality.Fast;
-                mipGenOpt.IncludeMipmaps = true;
-                mipGenOpt.GenerateMipmaps = true;
                 long mip1024Pixels = CalculateMipChainPixels(1024, 1024);
-
-                report.Results.Add(Sample(
-                    name: "GPU_ZeroReadback_MipGen_1024_6x6_Fast",
-                    category: "GPU_ZeroReadback",
-                    backend: "GPU",
-                    resolution: "1024x1024+Mips",
-                    blockSize: "ASTC_6x6",
-                    quality: "Fast",
-                    totalPixels: mip1024Pixels,
-                    uncompressedBytes: (int)(mip1024Pixels * 4L),
-                    warmup: warmup,
-                    iterations: iterations,
-                    action: () =>
+                foreach (BlockSize bs in blockSizes)
+                {
+                    int blockDim = bs switch
                     {
-                        Texture2D dst = tex1024.CompressToTexture(mipGenOpt);
-                        int bytes = ExpectedMipChainBytes(1024, 1024, 11, 6);
-                        if (dst != null) UnityEngine.Object.DestroyImmediate(dst);
-                        return dst != null ? bytes : 0;
-                    },
-                    notes: "Single-CommandBuffer GPU MipGen + ASTC encode"));
+                        BlockSize.ASTC_4x4 => 4,
+                        BlockSize.ASTC_5x5 => 5,
+                        BlockSize.ASTC_6x6 => 6,
+                        BlockSize.ASTC_8x8 => 8,
+                        BlockSize.ASTC_10x10 => 10,
+                        BlockSize.ASTC_12x12 => 12,
+                        _ => 6,
+                    };
+                    string dimTag = $"{blockDim}x{blockDim}";
+
+                    // Zero-readback CompressToTexture (1024x1024 mip0)
+                    var directOpt = AstcCompressOptions.Default;
+                    directOpt.Backend = EncodeBackend.Gpu;
+                    directOpt.BlockSize = bs;
+                    directOpt.Quality = CompressQuality.Fast;
+                    directOpt.IncludeMipmaps = false;
+
+                    report.Results.Add(Sample(
+                        name: $"GPU_ZeroReadback_1024_{dimTag}_Fast",
+                        category: "GPU_ZeroReadback",
+                        backend: "GPU",
+                        resolution: "1024x1024",
+                        blockSize: bs.ToString(),
+                        quality: "Fast",
+                        totalPixels: 1024L * 1024L,
+                        uncompressedBytes: 1024 * 1024 * 4,
+                        warmup: warmup,
+                        iterations: iterations,
+                        action: () =>
+                        {
+                            Texture2D dst = tex1024.CompressToTexture(directOpt);
+                            int bytes = ExpectedMipChainBytes(1024, 1024, 1, blockDim);
+                            if (dst != null) UnityEngine.Object.DestroyImmediate(dst);
+                            return dst != null ? bytes : 0;
+                        },
+                        notes: Encoder.SupportsGpuDirectCopy(bs) ? "Direct CopyTexture (zero CPU readback)" : "Readback fallback"));
+
+                    // Zero-readback CompressToTexture with single-CommandBuffer GPU mipmap generation (1024x1024 + Full Mips)
+                    var mipGenOpt = AstcCompressOptions.Default;
+                    mipGenOpt.Backend = EncodeBackend.Gpu;
+                    mipGenOpt.BlockSize = bs;
+                    mipGenOpt.Quality = CompressQuality.Fast;
+                    mipGenOpt.IncludeMipmaps = true;
+                    mipGenOpt.GenerateMipmaps = true;
+
+                    report.Results.Add(Sample(
+                        name: $"GPU_ZeroReadback_MipGen_1024_{dimTag}_Fast",
+                        category: "GPU_ZeroReadback",
+                        backend: "GPU",
+                        resolution: "1024x1024+Mips",
+                        blockSize: bs.ToString(),
+                        quality: "Fast",
+                        totalPixels: mip1024Pixels,
+                        uncompressedBytes: (int)(mip1024Pixels * 4L),
+                        warmup: warmup,
+                        iterations: iterations,
+                        action: () =>
+                        {
+                            Texture2D dst = tex1024.CompressToTexture(mipGenOpt);
+                            int bytes = ExpectedMipChainBytes(1024, 1024, 11, blockDim);
+                            if (dst != null) UnityEngine.Object.DestroyImmediate(dst);
+                            return dst != null ? bytes : 0;
+                        },
+                        notes: "Single-CommandBuffer GPU MipGen + ASTC encode"));
+                }
 
                 // Normal Map GPU vs CPU (with MeanNormalDeg)
                 report.Results.Add(MeasureNormalWithQuality("GPU_Normal_512_6x6_Medium", tex512Normal, refNormal512, BlockSize.ASTC_6x6, CompressQuality.Medium, EncodeBackend.Gpu, warmup, iterations));
