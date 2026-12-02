@@ -2841,7 +2841,7 @@ uint4 AstcEncodeFastOtherLdr(
             maxT = max(maxT, t);
             uint idx = row10 + x2;
             uint slot = idx >> 2u;
-            uint q16 = ((uint)(int)clamp(floor(t * 32.0 + 0.5), -32767.0, 32767.0)) & 0xFFFFu;
+            uint q16 = (uint)clamp(floor(t * 32.0 + 32768.5), 0.0, 65535.0);
             uint shift16 = (idx & 1u) * 16u;
             if ((idx & 2u) == 0u) g_AstcGrid[slot].x |= (q16 << shift16);
             else                  g_AstcGrid[slot].y |= (q16 << shift16);
@@ -2892,7 +2892,7 @@ uint4 AstcEncodeFastOtherLdr(
                         uint slot = idx >> 2u;
                         uint pk = ((idx & 2u) == 0u) ? g_AstcGrid[slot].x : g_AstcGrid[slot].y;
                         uint h16 = ((idx & 1u) == 0u) ? (pk & 0xFFFFu) : (pk >> 16u);
-                        float pt = (float)((int)(h16 << 16u) >> 16) * (1.0 / 32.0);
+                        float pt = ((float)h16 - 32768.0) * (1.0 / 32.0);
                         nSum += pt;
                         nCnt += 1.0;
                     }
@@ -2959,7 +2959,7 @@ uint4 AstcEncodeFastOtherLdr(
                 uint slot = idx >> 2u;
                 uint pk = ((idx & 2u) == 0u) ? g_AstcGrid[slot].x : g_AstcGrid[slot].y;
                 uint h16 = ((idx & 1u) == 0u) ? (pk & 0xFFFFu) : (pk >> 16u);
-                float pt = (float)((int)(h16 << 16u) >> 16) * (1.0 / 32.0);
+                float pt = ((float)h16 - 32768.0) * (1.0 / 32.0);
                 cs1 += wf; cs2 += wf * wf; cb1 += pt * wf;
             }
         }
