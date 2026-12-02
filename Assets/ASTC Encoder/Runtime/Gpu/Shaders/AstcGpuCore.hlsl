@@ -1643,7 +1643,9 @@ uint4 AstcEncodeFast6x6Ldr(
         }
     }
 
-    // Fast 16-seed Hamming match for 2-Partition 4x4 Q2 (RGBA only: 16 endpoints in 83 bits == exact 5-bit Po2 ASTC_QUANT_32)
+    // Fast 16-seed Hamming match for 2-Partition 5x5 Q2 (0x0E1u: 25 weight bits >= 24 Khronos min; 16 RGBA eps in 74 bits == ASTC_QUANT_24)
+    uint4 resultBlock = uint4(0u, 0u, 0u, 0u);
+    bool encoded2P = false;
     if (hasAlpha && !useAlphaW && offAxisVar > 600.0)
     {
         uint bestSeedIdx = 0u;
@@ -1673,8 +1675,8 @@ uint4 AstcEncodeFast6x6Ldr(
             }
             if ((ax2.x + ax2.y + ax2.z) < 0.0) ax2 = -ax2;
 
-            // Pass 2P-A: scatter 36 texels into 16 4x4 cells in g_AstcGrid[0..15].xy
-            [loop] for (uint ci = 0u; ci < 16u; ++ci)
+            // Pass 2P-A: scatter 36 texels into 25 5x5 cells in g_AstcGrid[0..24].xy
+            [loop] for (uint ci = 0u; ci < 25u; ++ci)
             {
                 g_AstcGrid[ci].x = asuint(0.0);
                 g_AstcGrid[ci].y = 0u;
@@ -1682,13 +1684,17 @@ uint4 AstcEncodeFast6x6Ldr(
             float p0Sum = 0.0, p1Sum = 0.0, n0 = 0.0, n1 = 0.0;
             [loop] for (uint ya = 0u; ya < 6u; ++ya)
             {
-                uint gy4 = ((ya == 0u) ? 0u : ((ya <= 2u) ? 1u : ((ya <= 4u) ? 2u : 3u))) * 4u;
+                uint ct = (205u * ya * 4u + 32u) >> 6u;
+                uint js = ct >> 4u, ft = ct & 15u;
+                uint gy5 = (js + ((ft >= 8u && js < 4u) ? 1u : 0u)) * 5u;
                 uint rowOff = ya * 6u;
                 [loop] for (uint xa = 0u; xa < 6u; ++xa)
                 {
-                    uint gx = (xa == 0u) ? 0u : ((xa <= 2u) ? 1u : ((xa <= 4u) ? 2u : 3u));
+                    uint cs = (205u * xa * 4u + 32u) >> 6u;
+                    uint is = cs >> 4u, fs = cs & 15u;
+                    uint gx = is + ((fs >= 8u && is < 4u) ? 1u : 0u);
                     uint idx = rowOff + xa;
-                    uint k = gy4 + gx;
+                    uint k = gy5 + gx;
                     float imp;
                     float4 p = AstcFetchWorkingPixel(baseX, baseY, xa, ya, effMode, imp);
                     float t = dot(p, ax2);
@@ -1701,40 +1707,40 @@ uint4 AstcEncodeFast6x6Ldr(
 
             float mid0 = (n0 > 0.5) ? (p0Sum / n0) : 0.0;
             float mid1 = (n1 > 0.5) ? (p1Sum / n1) : 0.0;
-            uint w16Bits = 0u;
-            [loop] for (uint wk = 0u; wk < 16u; ++wk)
+            uint w25Bits = 0u;
+            [loop] for (uint wk = 0u; wk < 25u; ++wk)
             {
                 uint cc = g_AstcGrid[wk].y;
                 float c0f = (float)(cc & 0xFFu);
                 float c1f = (float)(cc >> 8u);
                 if (asfloat(g_AstcGrid[wk].x) >= c0f * mid0 + c1f * mid1)
                 {
-                    w16Bits |= (1u << wk);
+                    w25Bits |= (1u << wk);
                 }
             }
 
-            // Pass 2P-B: closed-form LS endpoints for both partitions on exact 4x4->6x6 infilled weights
+            // Pass 2P-B: closed-form LS endpoints for both partitions on exact 5x5->6x6 infilled weights
             float pa00_0 = 0.0, pa01_0 = 0.0, pa11_0 = 0.0;
             float pa00_1 = 0.0, pa01_1 = 0.0, pa11_1 = 0.0;
             float4 pb0_0 = 0.0, pb1_0 = 0.0, pb0_1 = 0.0, pb1_1 = 0.0;
             [loop] for (uint yb = 0u; yb < 6u; ++yb)
             {
-                uint jt = (yb <= 1u) ? 0u : ((yb <= 3u) ? 1u : ((yb == 4u) ? 2u : 3u));
-                uint ft = (yb == 1u) ? 10u : ((yb == 2u) ? 3u : ((yb == 3u) ? 13u : ((yb == 4u) ? 6u : 0u)));
+                uint ct = (205u * yb * 4u + 32u) >> 6u;
+                uint jt = ct >> 4u, ft = ct & 15u;
                 uint rowOff = yb * 6u;
                 [loop] for (uint xb = 0u; xb < 6u; ++xb)
                 {
-                    uint js = (xb <= 1u) ? 0u : ((xb <= 3u) ? 1u : ((xb == 4u) ? 2u : 3u));
-                    uint fs = (xb == 1u) ? 10u : ((xb == 2u) ? 3u : ((xb == 3u) ? 13u : ((xb == 4u) ? 6u : 0u)));
+                    uint cs = (205u * xb * 4u + 32u) >> 6u;
+                    uint js = cs >> 4u, fs = cs & 15u;
                     uint tw11 = (fs * ft + 8u) >> 4u;
                     uint tw00 = 16u - fs - ft + tw11;
                     uint tw10 = fs - tw11;
                     uint tw01 = ft - tw11;
-                    uint gIdx = jt * 4u + js;
-                    uint w16 = (((w16Bits >> gIdx) & 1u) * tw00)
-                             + ((tw10 > 0u) ? (((w16Bits >> (gIdx + 1u)) & 1u) * tw10) : 0u)
-                             + ((tw01 > 0u) ? (((w16Bits >> (gIdx + 4u)) & 1u) * tw01) : 0u)
-                             + ((tw11 > 0u) ? (((w16Bits >> (gIdx + 5u)) & 1u) * tw11) : 0u);
+                    uint gIdx = jt * 5u + js;
+                    uint w16 = (((w25Bits >> gIdx) & 1u) * tw00)
+                             + ((js < 4u) ? (((w25Bits >> (gIdx + 1u)) & 1u) * tw10) : 0u)
+                             + ((jt < 4u) ? (((w25Bits >> (gIdx + 5u)) & 1u) * tw01) : 0u)
+                             + ((js < 4u && jt < 4u) ? (((w25Bits >> (gIdx + 6u)) & 1u) * tw11) : 0u);
                     float wf = (float)w16 * (1.0 / 16.0);
                     float om = 1.0 - wf;
 
@@ -1775,10 +1781,8 @@ uint4 AstcEncodeFast6x6Ldr(
                 pe1_1 = clamp((pb1_1 * pa00_1 - pb0_1 * pa01_1) * inv1, 0.0, 255.0);
             }
 
-            // Pure 5-bit Po2 endpoint quantization (ASTC_QUANT_32: 16 endpoints x 5 bits = 80 <= 83 available bits).
+            // ASTC_QUANT_24 endpoint quantization (16 endpoints in 74 bits = exact 74-bit BISE fit).
             // Try CEM 13 (RGBA Base+Offset) first (2x endpoint precision when both partitions have delta in [-32, 31]).
-            const float kScale5 = 31.0 / 255.0;
-
             uint4 b0_p0 = (uint4)clamp(floor(pe0_0 + 0.5), 0.0, 255.0);
             uint4 b1_p0 = (uint4)clamp(floor(pe1_0 + 0.5), 0.0, 255.0);
             uint4 b0_p1 = (uint4)clamp(floor(pe0_1 + 0.5), 0.0, 255.0);
@@ -1804,15 +1808,19 @@ uint4 AstcEncodeFast6x6Ldr(
                         int dc = (ch == 0u) ? dv.x : ((ch == 1u) ? dv.y : ((ch == 2u) ? dv.z : dv.w));
                         uint raw0 = (bc & 0x7Fu) << 1u;
                         uint raw1 = (bc & 0x80u) | ((((uint)dc) & 0x3Fu) << 1u);
-                        uint k0 = min((uint)floor((float)raw0 * kScale5 + 0.5), 31u);
-                        uint k1 = min((uint)floor((float)raw1 * kScale5 + 0.5), 31u);
-                        // Clamp k1 to preserve bit 7 (base MSB)
-                        k1 = (bc < 128u) ? min(k1, 15u) : max(k1, 16u);
+                        uint uq0_unused = 0u, uq1 = 0u;
+                        uint k0 = AstcQuantizeColor(raw0, ASTC_QUANT_24, uq0_unused);
+                        uint k1 = AstcQuantizeColor(raw1, ASTC_QUANT_24, uq1);
+                        // Preserve bit 7 (base MSB): ASTC_QUANT_24 rank 11 (code 22 -> 121) is max < 128, rank 12 (code 23 -> 134) is min >= 128
+                        if ((bc < 128u && uq1 >= 128u) || (bc >= 128u && uq1 < 128u))
+                        {
+                            k1 = (bc < 128u) ? 22u : 23u;
+                            uq1 = (bc < 128u) ? 121u : 134u;
+                        }
                         AstcSetBiseVal(baseOff + ch * 2u,      k0);
                         AstcSetBiseVal(baseOff + ch * 2u + 1u, k1);
                         if (ch < 3u)
                         {
-                            uint uq1 = (k1 << 3u) | (k1 >> 2u);
                             int sd = (int)((uq1 >> 1u) & 0x3Fu);
                             if (sd >= 32) sd -= 64;
                             sdSum += sd;
@@ -1829,37 +1837,43 @@ uint4 AstcEncodeFast6x6Ldr(
                 {
                     uint4 q0 = (pt == 0u) ? b0_p0 : b0_p1;
                     uint4 q1 = (pt == 0u) ? b1_p0 : b1_p1;
-                    uint4 k0 = min((uint4)floor((float4)q0 * kScale5 + 0.5), 31u);
-                    uint4 k1 = min((uint4)floor((float4)q1 * kScale5 + 0.5), 31u);
-                    uint3 u0 = (k0.xyz << 3u) | (k0.xyz >> 2u);
-                    uint3 u1 = (k1.xyz << 3u) | (k1.xyz >> 2u);
-                    if ((u0.x + u0.y + u0.z) > (u1.x + u1.y + u1.z))
+                    uint u0r = 0u, u0g = 0u, u0b = 0u, u0a = 0u;
+                    uint u1r = 0u, u1g = 0u, u1b = 0u, u1a = 0u;
+                    uint k0r = AstcQuantizeColor(q0.x, ASTC_QUANT_24, u0r);
+                    uint k1r = AstcQuantizeColor(q1.x, ASTC_QUANT_24, u1r);
+                    uint k0g = AstcQuantizeColor(q0.y, ASTC_QUANT_24, u0g);
+                    uint k1g = AstcQuantizeColor(q1.y, ASTC_QUANT_24, u1g);
+                    uint k0b = AstcQuantizeColor(q0.z, ASTC_QUANT_24, u0b);
+                    uint k1b = AstcQuantizeColor(q1.z, ASTC_QUANT_24, u1b);
+                    uint k0a = AstcQuantizeColor(q0.w, ASTC_QUANT_24, u0a);
+                    uint k1a = AstcQuantizeColor(q1.w, ASTC_QUANT_24, u1a);
+                    if ((u0r + u0g + u0b) > (u1r + u1g + u1b))
                     {
-                        uint3 midK = (k0.xyz + k1.xyz + 1u) >> 1u;
-                        k0.xyz = midK;
-                        k1.xyz = midK;
+                        uint dummy = 0u;
+                        k0r = AstcQuantizeColor((q0.x + q1.x + 1u) >> 1u, ASTC_QUANT_24, dummy); k1r = k0r;
+                        k0g = AstcQuantizeColor((q0.y + q1.y + 1u) >> 1u, ASTC_QUANT_24, dummy); k1g = k0g;
+                        k0b = AstcQuantizeColor((q0.z + q1.z + 1u) >> 1u, ASTC_QUANT_24, dummy); k1b = k0b;
                     }
                     uint baseOff = pt * 8u;
-                    AstcSetBiseVal(baseOff + 0u, k0.x); AstcSetBiseVal(baseOff + 1u, k1.x);
-                    AstcSetBiseVal(baseOff + 2u, k0.y); AstcSetBiseVal(baseOff + 3u, k1.y);
-                    AstcSetBiseVal(baseOff + 4u, k0.z); AstcSetBiseVal(baseOff + 5u, k1.z);
-                    AstcSetBiseVal(baseOff + 6u, k0.w); AstcSetBiseVal(baseOff + 7u, k1.w);
+                    AstcSetBiseVal(baseOff + 0u, k0r); AstcSetBiseVal(baseOff + 1u, k1r);
+                    AstcSetBiseVal(baseOff + 2u, k0g); AstcSetBiseVal(baseOff + 3u, k1g);
+                    AstcSetBiseVal(baseOff + 4u, k0b); AstcSetBiseVal(baseOff + 5u, k1b);
+                    AstcSetBiseVal(baseOff + 6u, k0a); AstcSetBiseVal(baseOff + 7u, k1a);
                 }
             }
 
-            uint4 blk2P = uint4(0u, 0u, 0u, AstcReverseBits32(w16Bits) & 0xFFFF0000u);
-            AstcWriteBits128(blk2P, 0u, 11u, 0x041u);
-            AstcWriteBits128(blk2P, 11u, 2u, 1u);
-            AstcWriteBits128(blk2P, 13u, 10u, pm.z);
-            AstcWriteBits128(blk2P, 23u, 6u, cem2P << 2u);
-            [loop] for (uint ei = 0u; ei < 16u; ++ei)
-            {
-                AstcWriteBits128(blk2P, 29u + ei * 5u, 5u, AstcGetBiseVal(ei));
-            }
-            return blk2P;
+            resultBlock = uint4(0u, 0u, 0u, AstcReverseBits32(w25Bits) & 0xFFFFFF80u);
+            AstcWriteBits128(resultBlock, 0u, 11u, 0x0E1u);
+            AstcWriteBits128(resultBlock, 11u, 2u, 1u);
+            AstcWriteBits128(resultBlock, 13u, 10u, pm.z);
+            AstcWriteBits128(resultBlock, 23u, 6u, cem2P << 2u);
+            AstcEncodeBise(resultBlock, 29u, ASTC_QUANT_24, 16u);
+            encoded2P = true;
         }
     }
 
+    if (!encoded2P)
+    {
     // Pass 3 (1-Partition): select 6x6 Q3 (0x114, epQ 256/96) vs 6x6 Q4 (0x108, epQ 80/24) before the loop
     float span = maxT - minT;
     bool useQ4 = (!hasAlpha && span > 140.0 && offAxisVar < eigVal * 0.25)
@@ -1940,7 +1954,6 @@ uint4 AstcEncodeFast6x6Ldr(
     bool swapped;
     AstcQuantizeEndpoints(r0, r1, effMode, epQ, 0u, uq0, uq1, swapped);
 
-    uint4 block;
     if (!useQ4)
     {
         uint wLo = 0u, wHi = 0u;
@@ -1963,8 +1976,8 @@ uint4 AstcEncodeFast6x6Ldr(
         uint t35 = s0 & 3u;
         if (swapped) t35 = 2u - t35;
         wHi |= (t35 << 24u);
-        block = uint4(0u, 0u, AstcReverseBits32(wHi), AstcReverseBits32(wLo));
-        AstcWriteBits128(block, 0u, 11u, 0x114u);
+        resultBlock = uint4(0u, 0u, AstcReverseBits32(wHi), AstcReverseBits32(wLo));
+        AstcWriteBits128(resultBlock, 0u, 11u, 0x114u);
     }
     else
     {
@@ -1974,16 +1987,17 @@ uint4 AstcEncodeFast6x6Ldr(
             wBits1 ^= 0xFFFFFFFFu;
             wBits2 ^= 0x000000FFu;
         }
-        block = uint4(0u, AstcReverseBits32(wBits2), AstcReverseBits32(wBits1), AstcReverseBits32(wBits0));
-        AstcWriteBits128(block, 0u, 11u, 0x108u);
+        resultBlock = uint4(0u, AstcReverseBits32(wBits2), AstcReverseBits32(wBits1), AstcReverseBits32(wBits0));
+        AstcWriteBits128(resultBlock, 0u, 11u, 0x108u);
     }
 
     uint epPerPart = hasAlpha ? 8u : 6u;
-    AstcWriteBits128(block, 11u, 2u, 0u);
-    AstcWriteBits128(block, 13u, 4u, hasAlpha ? ASTC_CEM_LDR_RGBA_DIRECT : ASTC_CEM_LDR_RGB_DIRECT);
+    AstcWriteBits128(resultBlock, 11u, 2u, 0u);
+    AstcWriteBits128(resultBlock, 13u, 4u, hasAlpha ? ASTC_CEM_LDR_RGBA_DIRECT : ASTC_CEM_LDR_RGB_DIRECT);
     [loop] for (uint ei = 0u; ei < epPerPart; ++ei) AstcSetBiseVal(ei, ASTC_EP_CUR(ei));
-    AstcEncodeBise(block, 17u, epQ, epPerPart);
-    return block;
+    AstcEncodeBise(resultBlock, 17u, epQ, epPerPart);
+    }
+    return resultBlock;
 }
 #elif !defined(ASTC_HDR_VARIANT)
 // 3-pass LDR Fast encoder for 4x4, 5x5, 8x8, 10x10, and 12x12:
@@ -2024,6 +2038,9 @@ uint4 AstcEncodeFastOtherLdr(
     float c22 = cov1.w - sumD.z * meanD.z;
     float c23 = hasAlpha ? (cov2.x - sumD.z * meanD.w) : 0.0;
     float c33 = hasAlpha ? (cov2.y - sumD.w * meanD.w) : 0.0;
+
+    uint4 resultBlock = uint4(0u, 0u, 0u, 0u);
+    bool encodedDP = false;
 
 #if (BLOCK_X == 4 && BLOCK_Y == 4) || (BLOCK_X == 5 && BLOCK_Y == 5) || (BLOCK_X == 8 && BLOCK_Y == 8)
     // Conditional Dual-Plane (plane 1 = Alpha, CCS = 3) when Alpha has significant variance orthogonal to RGB
@@ -2092,14 +2109,14 @@ uint4 AstcEncodeFastOtherLdr(
             bool swapped;
             AstcQuantizeEndpoints(r0, r1, effMode, ASTC_QUANT_160, 0u, uq0, uq1, swapped);
             if (swapped) { w0 ^= 0xFFFFFFFFu; w1 ^= 0x0003FFFFu; }
-            uint4 blk = uint4(0u, 0u, AstcReverseBits32(w1), AstcReverseBits32(w0));
-            AstcWriteBits128(blk, 128u - 52u, 2u, 3u);
-            AstcWriteBits128(blk, 0u, 11u, 0x4E1u);
-            AstcWriteBits128(blk, 11u, 2u, 0u);
-            AstcWriteBits128(blk, 13u, 4u, ASTC_CEM_LDR_RGBA_DIRECT);
+            resultBlock = uint4(0u, 0u, AstcReverseBits32(w1), AstcReverseBits32(w0));
+            AstcWriteBits128(resultBlock, 128u - 52u, 2u, 3u);
+            AstcWriteBits128(resultBlock, 0u, 11u, 0x4E1u);
+            AstcWriteBits128(resultBlock, 11u, 2u, 0u);
+            AstcWriteBits128(resultBlock, 13u, 4u, ASTC_CEM_LDR_RGBA_DIRECT);
             [loop] for (uint ei = 0u; ei < 8u; ++ei) AstcSetBiseVal(ei, ASTC_EP_CUR(ei));
-            AstcEncodeBise(blk, 17u, ASTC_QUANT_160, 8u);
-            return blk;
+            AstcEncodeBise(resultBlock, 17u, ASTC_QUANT_160, 8u);
+            encodedDP = true;
 #else
             // 4x4 or 8x8 Dual-Plane 4x4 Q3/Q4 (0x451 / 0x442, ccs=3 Alpha)
             float minT = 1e30, maxT = -1e30;
@@ -2170,6 +2187,7 @@ uint4 AstcEncodeFastOtherLdr(
 #if BLOCK_X == 8
                 uint ct = (147u * y3 * 3u + 32u) >> 6u;
                 uint js = ct >> 4u, ft = ct & 15u;
+                uint js1 = min(js + 1u, 3u);
 #endif
                 [loop] for (uint x3 = 0u; x3 < BLOCK_X; ++x3)
                 {
@@ -2181,17 +2199,17 @@ uint4 AstcEncodeFastOtherLdr(
 #else
                     uint cs = (147u * x3 * 3u + 32u) >> 6u;
                     uint is = cs >> 4u, fs = cs & 15u;
+                    uint is1 = min(is + 1u, 3u);
                     uint w11 = (fs * ft + 8u) >> 4u;
                     uint w10 = ft - w11, w01 = fs - w11, w00 = 16u - fs - ft + w11;
-                    uint i00 = js * 4u + is;
-                    uint r64 = (g_AstcGrid[i00].x * w00
-                        + ((is < 3u) ? (g_AstcGrid[i00 + 1u].x * w01) : 0u)
-                        + ((js < 3u) ? (g_AstcGrid[i00 + 4u].x * w10) : 0u)
-                        + ((is < 3u && js < 3u) ? (g_AstcGrid[i00 + 5u].x * w11) : 0u) + 8u) >> 4u;
-                    uint a64 = (g_AstcGrid[i00].y * w00
-                        + ((is < 3u) ? (g_AstcGrid[i00 + 1u].y * w01) : 0u)
-                        + ((js < 3u) ? (g_AstcGrid[i00 + 4u].y * w10) : 0u)
-                        + ((is < 3u && js < 3u) ? (g_AstcGrid[i00 + 5u].y * w11) : 0u) + 8u) >> 4u;
+                    uint r64 = (g_AstcGrid[js * 4u + is].x * w00
+                        + g_AstcGrid[js * 4u + is1].x * w01
+                        + g_AstcGrid[js1 * 4u + is].x * w10
+                        + g_AstcGrid[js1 * 4u + is1].x * w11 + 8u) >> 4u;
+                    uint a64 = (g_AstcGrid[js * 4u + is].y * w00
+                        + g_AstcGrid[js * 4u + is1].y * w01
+                        + g_AstcGrid[js1 * 4u + is].y * w10
+                        + g_AstcGrid[js1 * 4u + is1].y * w11 + 8u) >> 4u;
                     wr = (float)r64 * (1.0 / 64.0);
                     wa = (float)a64 * (1.0 / 64.0);
 #endif
@@ -2226,13 +2244,12 @@ uint4 AstcEncodeFastOtherLdr(
             float4 uq0, uq1;
             bool swapped;
             AstcQuantizeEndpoints(r0, r1, effMode, epQ, 0u, uq0, uq1, swapped);
-            uint4 blk;
             if (dpQ4)
             {
                 if (swapped) { wBits0 ^= 0xFFFFFFFFu; wBits1 ^= 0xFFFFFFFFu; }
-                blk = uint4(0u, 0u, AstcReverseBits32(wBits1), AstcReverseBits32(wBits0));
-                AstcWriteBits128(blk, 128u - 66u, 2u, 3u);
-                AstcWriteBits128(blk, 0u, 11u, 0x442u);
+                resultBlock = uint4(0u, 0u, AstcReverseBits32(wBits1), AstcReverseBits32(wBits0));
+                AstcWriteBits128(resultBlock, 128u - 66u, 2u, 3u);
+                AstcWriteBits128(resultBlock, 0u, 11u, 0x442u);
             }
             else
             {
@@ -2255,19 +2272,22 @@ uint4 AstcEncodeFastOtherLdr(
                 uint t30 = ps0 & 3u, t31 = (ps0 >> 2u) & 3u;
                 if (swapped) { t30 = 2u - t30; t31 = 2u - t31; }
                 wHi |= ((AstcPack5Trits(t30, t31, 0u, 0u, 0u) & 0xFu) << 16u);
-                blk = uint4(0u, 0u, AstcReverseBits32(wHi), AstcReverseBits32(wLo));
-                AstcWriteBits128(blk, 128u - 54u, 2u, 3u);
-                AstcWriteBits128(blk, 0u, 11u, 0x451u);
+                resultBlock = uint4(0u, 0u, AstcReverseBits32(wHi), AstcReverseBits32(wLo));
+                AstcWriteBits128(resultBlock, 128u - 54u, 2u, 3u);
+                AstcWriteBits128(resultBlock, 0u, 11u, 0x451u);
             }
-            AstcWriteBits128(blk, 11u, 2u, 0u);
-            AstcWriteBits128(blk, 13u, 4u, ASTC_CEM_LDR_RGBA_DIRECT);
+            AstcWriteBits128(resultBlock, 11u, 2u, 0u);
+            AstcWriteBits128(resultBlock, 13u, 4u, ASTC_CEM_LDR_RGBA_DIRECT);
             [loop] for (uint ei = 0u; ei < 8u; ++ei) AstcSetBiseVal(ei, ASTC_EP_CUR(ei));
-            AstcEncodeBise(blk, 17u, epQ, 8u);
-            return blk;
+            AstcEncodeBise(resultBlock, 17u, epQ, 8u);
+            encodedDP = true;
 #endif
         }
     }
 #endif // BLOCK_X == 4 || 5 || 8
+
+    if (!encodedDP)
+    {
 
     // 1-Plane 4D PCA via 4 power iterations on exact Pass-1 covariance
     float4 covR = float4(c00, c01, c02, c03);
@@ -2337,7 +2357,7 @@ uint4 AstcEncodeFastOtherLdr(
     uint epCnt = hasAlpha ? 8u : 6u;
     [loop] for (uint ei = 0u; ei < epCnt; ++ei) AstcSetBiseVal(ei, ASTC_EP_CUR(ei));
     AstcEncodeBise(blk, 17u, ASTC_QUANT_192, epCnt);
-    return blk;
+    resultBlock = blk;
 
 #elif BLOCK_X == 5 && BLOCK_Y == 5
     // 5x5 1P: 5x5 Q4 (0x0E2, epQ 256/192) or high-span RGB 5x5 Q8 (0x0F3, epQ 64) + LS endpoints
@@ -2438,7 +2458,7 @@ uint4 AstcEncodeFastOtherLdr(
     uint epCnt = hasAlpha ? 8u : 6u;
     [loop] for (uint ei = 0u; ei < epCnt; ++ei) AstcSetBiseVal(ei, ASTC_EP_CUR(ei));
     AstcEncodeBise(blk, 17u, epQ, epCnt);
-    return blk;
+    resultBlock = blk;
 
 #elif BLOCK_X == 8 && BLOCK_Y == 8
     // 8x8 1P: 5x5 Q6 (RGB, 0x0E3, epQ 192) or 5x5 Q4 (RGBA, 0x0E2, epQ 192) + LS endpoints
@@ -2510,17 +2530,18 @@ uint4 AstcEncodeFastOtherLdr(
     {
         uint ct = (147u * y3 * 4u + 32u) >> 6u;
         uint js = ct >> 4u, ft = ct & 15u;
+        uint js1 = min(js + 1u, 4u);
         [loop] for (uint x3 = 0u; x3 < 8u; ++x3)
         {
             uint cs = (147u * x3 * 4u + 32u) >> 6u;
             uint is = cs >> 4u, fs = cs & 15u;
+            uint is1 = min(is + 1u, 4u);
             uint w11 = (fs * ft + 8u) >> 4u;
             uint w10 = ft - w11, w01 = fs - w11, w00 = 16u - fs - ft + w11;
-            uint i00 = js * 5u + is;
-            uint w64 = (g_AstcGrid[i00].x * w00
-                + ((is < 4u) ? (g_AstcGrid[i00 + 1u].x * w01) : 0u)
-                + ((js < 4u) ? (g_AstcGrid[i00 + 5u].x * w10) : 0u)
-                + ((is < 4u && js < 4u) ? (g_AstcGrid[i00 + 6u].x * w11) : 0u) + 8u) >> 4u;
+            uint w64 = (g_AstcGrid[js * 5u + is].x * w00
+                + g_AstcGrid[js * 5u + is1].x * w01
+                + g_AstcGrid[js1 * 5u + is].x * w10
+                + g_AstcGrid[js1 * 5u + is1].x * w11 + 8u) >> 4u;
             float wf = (float)w64 * (1.0 / 64.0);
             float imp;
             float4 p = AstcFetchWorkingPixel(baseX, baseY, x3, y3, effMode, imp);
@@ -2587,7 +2608,7 @@ uint4 AstcEncodeFastOtherLdr(
     uint epCnt = hasAlpha ? 8u : 6u;
     [loop] for (uint ei = 0u; ei < epCnt; ++ei) AstcSetBiseVal(ei, ASTC_EP_CUR(ei));
     AstcEncodeBise(blk, 17u, ASTC_QUANT_192, epCnt);
-    return blk;
+    resultBlock = blk;
 
 #elif BLOCK_X == 10 && BLOCK_Y == 10
     // 10x10 1P: 8x8 Q2 (0x544, 64 1-bit weights, epQ 192 RGB / 48 RGBA) + nearest-cell mean-sign + LS endpoints
@@ -2687,7 +2708,7 @@ uint4 AstcEncodeFastOtherLdr(
     uint epCnt = hasAlpha ? 8u : 6u;
     [loop] for (uint ei = 0u; ei < epCnt; ++ei) AstcSetBiseVal(ei, ASTC_EP_CUR(ei));
     AstcEncodeBise(blk, 17u, epQ, epCnt);
-    return blk;
+    resultBlock = blk;
 
 #else
     // 12x12 1P: 6x6 Q3 (0x114, 36 trits, epQ 256 RGB / 96 RGBA) with exact 2x2 cell scatter + Lloyd-Max + LS endpoints
@@ -2726,17 +2747,18 @@ uint4 AstcEncodeFastOtherLdr(
     {
         uint ct = (93u * y3 * 5u + 32u) >> 6u;
         uint js = ct >> 4u, ft = ct & 15u;
+        uint js1 = min(js + 1u, 5u);
         [loop] for (uint x3 = 0u; x3 < 12u; ++x3)
         {
             uint cs = (93u * x3 * 5u + 32u) >> 6u;
             uint is = cs >> 4u, fs = cs & 15u;
+            uint is1 = min(is + 1u, 5u);
             uint w11 = (fs * ft + 8u) >> 4u;
             uint w10 = ft - w11, w01 = fs - w11, w00 = 16u - fs - ft + w11;
-            uint i00 = js * 6u + is;
-            uint w64 = (g_AstcGrid[i00].y * w00
-                + ((is < 5u) ? (g_AstcGrid[i00 + 1u].y * w01) : 0u)
-                + ((js < 5u) ? (g_AstcGrid[i00 + 6u].y * w10) : 0u)
-                + ((is < 5u && js < 5u) ? (g_AstcGrid[i00 + 7u].y * w11) : 0u) + 8u) >> 4u;
+            uint w64 = (g_AstcGrid[js * 6u + is].y * w00
+                + g_AstcGrid[js * 6u + is1].y * w01
+                + g_AstcGrid[js1 * 6u + is].y * w10
+                + g_AstcGrid[js1 * 6u + is1].y * w11 + 8u) >> 4u;
             float wf = (float)w64 * (1.0 / 64.0);
             float imp;
             float4 p = AstcFetchWorkingPixel(baseX, baseY, x3, y3, effMode, imp);
@@ -2800,8 +2822,10 @@ uint4 AstcEncodeFastOtherLdr(
     uint epCnt = hasAlpha ? 8u : 6u;
     [loop] for (uint ei = 0u; ei < epCnt; ++ei) AstcSetBiseVal(ei, ASTC_EP_CUR(ei));
     AstcEncodeBise(blk, 17u, epQ, epCnt);
-    return blk;
+    resultBlock = blk;
 #endif
+    }
+    return resultBlock;
 }
 #endif // !ASTC_HDR_VARIANT
 #else
