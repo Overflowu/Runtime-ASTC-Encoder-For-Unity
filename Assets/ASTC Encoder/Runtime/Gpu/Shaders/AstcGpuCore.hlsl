@@ -2000,13 +2000,24 @@ uint4 AstcEncodeFast6x6Ldr(
     return resultBlock;
 }
 #elif !defined(ASTC_HDR_VARIANT)
+#if BLOCK_X == 5 && BLOCK_Y == 5
+// 16 canonical geometric 2-partition seeds for 5x5 (uint2(mask25, seed)), zero-mismatch verified against Khronos hash52.
+static const uint2 kAstc5x5PartTable[16] =
+{
+    uint2(0x00003FFu, 256u), uint2(0x1FF8000u,  60u), uint2(0x000001Fu, 120u), uint2(0x1CE739Cu,  28u),
+    uint2(0x18C6318u,  31u), uint2(0x0108421u,  16u), uint2(0x0008CEFu,  72u), uint2(0x0000467u, 125u),
+    uint2(0x0119DFEu, 424u), uint2(0x0F38C20u, 512u), uint2(0x008639Eu, 293u), uint2(0x10C73DFu, 601u),
+    uint2(0x1FE6000u,  15u), uint2(0x002339Cu, 830u), uint2(0x18C23FBu, 909u), uint2(0x00339CEu, 179u)
+};
+#endif
+
 // 3-pass LDR Fast encoder for 4x4, 5x5, 8x8, 10x10, and 12x12:
 // - Uses Pass-1 4x4 covariance (Parallel Axis Theorem) to compute exact PCA axis without a MaxAccum pass.
-// - 4x4 & 8x8: Conditional Dual-Plane 4x4 Q3/Q4 (0x451 / 0x442, ccs=3 Alpha) on uncorrelated alpha blocks,
+// - 4x4 & 8x8: Conditional Dual-Plane 4x4 Q3 (0x451, ccs=3 Alpha) on uncorrelated alpha blocks,
 //   otherwise 1P 4x4 Q16/Q8 (4x4) or 5x5 Q6/Q4 (8x8) with closed-form LS endpoints.
-// - 5x5: Conditional Dual-Plane 5x5 Q2 (0x4E1, exact 5x5 grid, epQ 160) on uncorrelated alpha blocks,
+// - 5x5: Adaptive Dual-Plane (5x5 Q2 sharp 0x4E1 / 4x4 Q3 smooth 0x451), conditional exact 2P 5x5 Q2 (0x0E1, CEM 13/12),
 //   otherwise 1P 5x5 Q4 (epQ 256/192) or 5x5 Q8 (high-span RGB) with closed-form LS endpoints.
-// - 10x10: 1P 8x8 Q2 (0x544, 64 1-bit weights, epQ 192/48) with nearest-cell mean-sign + LS endpoints.
+// - 10x10: 5-candidate 1P selector (7x9/9x7 Q2, 9x4/4x9/5x5 Q4; zero ASTC_QUANT_48) + closed-form LS endpoints.
 // - 12x12: 1P 6x6 Q3 (0x114, 36 trits, epQ 256/96) with exact 2x2 cell scatter + Lloyd-Max + LS endpoints.
 uint4 AstcEncodeFastOtherLdr(
     uint baseX, uint baseY,
@@ -2066,208 +2077,236 @@ uint4 AstcEncodeFastOtherLdr(
         float aResid = max(0.0, aVar - (covRA * covRA) / max(rgbEig, 1e-6));
         float rgbOff = max(0.0, rgbVar - rgbEig);
 
+#if BLOCK_X == 5 && BLOCK_Y == 5
+        if (aResid > fN * 4.0 && rgbOff < rgbEig * 0.05)
+#else
         if (aResid > fN * 4.0 && rgbOff < rgbEig * 0.60)
+#endif
         {
             float mp3 = dot(meanP.rgb, v3);
 #if BLOCK_X == 5 && BLOCK_Y == 5
-            // 5x5 Dual-Plane 5x5 Q2 (0x4E1, 50 1-bit weights, epQ = 160): exact 5x5 grid, zero downsampling blur
-            uint w0 = 0u, w1 = 0u;
-            float s1r = 0.0, s1a = 0.0;
-            float3 b1r = 0.0;
-            float b1a = 0.0;
-            [loop] for (uint y = 0u; y < 5u; ++y)
+            if (rgbEig > 3000.0)
             {
-                uint rowOff = y * 5u;
-                [loop] for (uint x = 0u; x < 5u; ++x)
+                // Sharp 5x5 block: exact 5x5 Q2 Dual-Plane (0x4E1, 50 1-bit weights, epQ = 160), zero downsampling blur
+                uint w0 = 0u, w1 = 0u;
+                float s1r = 0.0, s1a = 0.0;
+                float3 b1r = 0.0;
+                float b1a = 0.0;
+                [loop] for (uint y = 0u; y < 5u; ++y)
                 {
-                    float imp;
-                    float4 p = AstcFetchWorkingPixel(baseX, baseY, x, y, effMode, imp);
-                    uint kR = (dot(p.rgb, v3) - mp3 >= 0.0) ? 1u : 0u;
-                    uint kA = (p.a - meanP.a >= 0.0) ? 1u : 0u;
-                    uint bp = (rowOff + x) * 2u;
-                    uint pair = kR | (kA << 1u);
-                    if (bp < 32u) w0 |= (pair << bp);
-                    else          w1 |= (pair << (bp - 32u));
-                    float wr = (float)kR, wa = (float)kA;
-                    float4 dp = p - meanP;
-                    s1r += wr; b1r += dp.rgb * wr;
-                    s1a += wa; b1a += dp.a * wa;
+                    uint rowOff = y * 5u;
+                    [loop] for (uint x = 0u; x < 5u; ++x)
+                    {
+                        float imp;
+                        float4 p = AstcFetchWorkingPixel(baseX, baseY, x, y, effMode, imp);
+                        uint kR = (dot(p.rgb, v3) - mp3 >= 0.0) ? 1u : 0u;
+                        uint kA = (p.a - meanP.a >= 0.0) ? 1u : 0u;
+                        uint bp = (rowOff + x) * 2u;
+                        uint pair = kR | (kA << 1u);
+                        if (bp < 32u) w0 |= (pair << bp);
+                        else          w1 |= (pair << (bp - 32u));
+                        float wr = (float)kR, wa = (float)kA;
+                        float4 dp = p - meanP;
+                        s1r += wr; b1r += dp.rgb * wr;
+                        s1a += wa; b1a += dp.a * wa;
+                    }
                 }
-            }
-            float4 r0 = meanP, r1 = meanP;
-            if (s1r > 0.5 && s1r < 24.5)
-            {
-                r1.rgb = clamp(meanP.rgb + b1r * (1.0 / s1r), 0.0, 255.0);
-                r0.rgb = clamp(meanP.rgb - b1r * (1.0 / (25.0 - s1r)), 0.0, 255.0);
-            }
-            if (s1a > 0.5 && s1a < 24.5)
-            {
-                r1.a = clamp(meanP.a + b1a * (1.0 / s1a), 0.0, 255.0);
-                r0.a = clamp(meanP.a - b1a * (1.0 / (25.0 - s1a)), 0.0, 255.0);
-            }
-            float4 uq0, uq1;
-            bool swapped;
-            AstcQuantizeEndpoints(r0, r1, effMode, ASTC_QUANT_160, 0u, uq0, uq1, swapped);
-            if (swapped) { w0 ^= 0xFFFFFFFFu; w1 ^= 0x0003FFFFu; }
-            resultBlock = uint4(0u, 0u, AstcReverseBits32(w1), AstcReverseBits32(w0));
-            AstcWriteBits128(resultBlock, 128u - 52u, 2u, 3u);
-            AstcWriteBits128(resultBlock, 0u, 11u, 0x4E1u);
-            AstcWriteBits128(resultBlock, 11u, 2u, 0u);
-            AstcWriteBits128(resultBlock, 13u, 4u, ASTC_CEM_LDR_RGBA_DIRECT);
-            [loop] for (uint ei = 0u; ei < 8u; ++ei) AstcSetBiseVal(ei, ASTC_EP_CUR(ei));
-            AstcEncodeBise(resultBlock, 17u, ASTC_QUANT_160, 8u);
-            encodedDP = true;
-#else
-            // 4x4 or 8x8 Dual-Plane 4x4 Q3/Q4 (0x451 / 0x442, ccs=3 Alpha)
-            float minT = 1e30, maxT = -1e30;
-            float minA = preMinC.a, maxA = preMaxC.a;
-            float spanA = maxA - minA;
-            float invSpanA = (spanA > 1e-6) ? (1.0 / spanA) : 0.0;
-
-            [loop] for (uint ci = 0u; ci < 16u; ++ci)
-            {
-                g_AstcGrid[ci].x = asuint(0.0);
-                g_AstcGrid[ci].y = asuint(0.0);
-            }
-            [loop] for (uint y2 = 0u; y2 < BLOCK_Y; ++y2)
-            {
-#if BLOCK_X == 4
-                uint gy4 = y2 * 4u;
-#else
-                uint gy4 = (y2 >> 1u) * 4u;
-#endif
-                [loop] for (uint x2 = 0u; x2 < BLOCK_X; ++x2)
+                float4 r0 = meanP, r1 = meanP;
+                if (s1r > 0.5 && s1r < 24.5)
                 {
-                    float imp;
-                    float4 p = AstcFetchWorkingPixel(baseX, baseY, x2, y2, effMode, imp);
-                    float t = dot(p.rgb, v3) - mp3;
-                    minT = min(minT, t);
-                    maxT = max(maxT, t);
-#if BLOCK_X == 4
-                    uint gi = gy4 + x2;
-                    g_AstcGrid[gi].x = asuint(t);
-                    g_AstcGrid[gi].y = asuint(p.a - minA);
-#else
-                    uint gi = gy4 + (x2 >> 1u);
-                    g_AstcGrid[gi].x = asuint(asfloat(g_AstcGrid[gi].x) + t);
-                    g_AstcGrid[gi].y = asuint(asfloat(g_AstcGrid[gi].y) + (p.a - minA));
+                    r1.rgb = clamp(meanP.rgb + b1r * (1.0 / s1r), 0.0, 255.0);
+                    r0.rgb = clamp(meanP.rgb - b1r * (1.0 / (25.0 - s1r)), 0.0, 255.0);
+                }
+                if (s1a > 0.5 && s1a < 24.5)
+                {
+                    r1.a = clamp(meanP.a + b1a * (1.0 / s1a), 0.0, 255.0);
+                    r0.a = clamp(meanP.a - b1a * (1.0 / (25.0 - s1a)), 0.0, 255.0);
+                }
+                float4 uq0, uq1;
+                bool swapped;
+                AstcQuantizeEndpoints(r0, r1, effMode, ASTC_QUANT_160, 0u, uq0, uq1, swapped);
+                if (swapped) { w0 ^= 0xFFFFFFFFu; w1 ^= 0x0003FFFFu; }
+                resultBlock = uint4(0u, 0u, AstcReverseBits32(w1), AstcReverseBits32(w0));
+                AstcWriteBits128(resultBlock, 128u - 52u, 2u, 3u);
+                AstcWriteBits128(resultBlock, 0u, 11u, 0x4E1u);
+                AstcWriteBits128(resultBlock, 11u, 2u, 0u);
+                AstcWriteBits128(resultBlock, 13u, 4u, ASTC_CEM_LDR_RGBA_DIRECT);
+                [loop] for (uint ei = 0u; ei < 8u; ++ei) AstcSetBiseVal(ei, ASTC_EP_CUR(ei));
+                AstcEncodeBise(resultBlock, 17u, ASTC_QUANT_160, 8u);
+                encodedDP = true;
+            }
+            else
+#endif
+            {
+                // 4x4, smooth 5x5, or 8x8 Dual-Plane 4x4 Q3 (0x451, ccs=3 Alpha, epQ=128)
+                float minT = 1e30, maxT = -1e30;
+                float minA = preMinC.a, maxA = preMaxC.a;
+                float spanA = maxA - minA;
+                float invSpanA = (spanA > 1e-6) ? (1.0 / spanA) : 0.0;
+
+                [loop] for (uint ci = 0u; ci < 16u; ++ci)
+                {
+                    g_AstcGrid[ci].x = asuint(0.0);
+                    g_AstcGrid[ci].y = asuint(0.0);
+#if BLOCK_X == 5 && BLOCK_Y == 5
+                    g_AstcGrid[ci].z = asuint(0.0);
 #endif
                 }
-            }
-
-            float spanR = maxT - minT;
-            float invSpanR = (spanR > 1e-6) ? (1.0 / spanR) : 0.0;
-            uint wBits0 = 0u, wBits1 = 0u;
-            [loop] for (uint gi = 0u; gi < 16u; ++gi)
-            {
-#if BLOCK_X == 4
-                float tr = saturate((asfloat(g_AstcGrid[gi].x) - minT) * invSpanR);
-                float ta = saturate(asfloat(g_AstcGrid[gi].y) * invSpanA);
-#else
-                float tr = saturate((asfloat(g_AstcGrid[gi].x) * 0.25 - minT) * invSpanR);
-                float ta = saturate((asfloat(g_AstcGrid[gi].y) * 0.25) * invSpanA);
-#endif
-                uint kR = (tr < (1.0 / 3.0)) ? 0u : ((tr < (2.0 / 3.0)) ? 1u : 2u);
-                uint kA = (ta < (1.0 / 3.0)) ? 0u : ((ta < (2.0 / 3.0)) ? 1u : 2u);
-                uint pair = kR | (kA << 2u);
-                if (gi < 8u) wBits0 |= (pair << (gi * 4u));
-                else         wBits1 |= (pair << ((gi - 8u) * 4u));
-                g_AstcGrid[gi].x = kR * 32u;
-                g_AstcGrid[gi].y = kA * 32u;
-            }
-
-            float s1r = 0.0, s2r = 0.0, s1a = 0.0, s2a = 0.0;
-            float3 b1r = 0.0;
-            float b1a = 0.0;
-            [loop] for (uint y3 = 0u; y3 < BLOCK_Y; ++y3)
-            {
-#if BLOCK_X == 8
-                uint ct = (147u * y3 * 3u + 32u) >> 6u;
-                uint js = ct >> 4u, ft = ct & 15u;
-                uint js1 = min(js + 1u, 3u);
-#endif
-                [loop] for (uint x3 = 0u; x3 < BLOCK_X; ++x3)
+                [loop] for (uint y2 = 0u; y2 < BLOCK_Y; ++y2)
                 {
-                    float wr, wa;
 #if BLOCK_X == 4
-                    uint gi = y3 * 4u + x3;
-                    wr = (float)g_AstcGrid[gi].x * (1.0 / 64.0);
-                    wa = (float)g_AstcGrid[gi].y * (1.0 / 64.0);
+                    uint gy4 = y2 * 4u;
+#elif BLOCK_X == 5
+                    uint ct2 = (256u * y2 * 3u + 32u) >> 6u;
+                    uint js2 = ct2 >> 4u, ft2 = ct2 & 15u;
+                    uint gy4 = (js2 + ((ft2 >= 8u && js2 < 3u) ? 1u : 0u)) * 4u;
 #else
-                    uint cs = (147u * x3 * 3u + 32u) >> 6u;
-                    uint is = cs >> 4u, fs = cs & 15u;
-                    uint is1 = min(is + 1u, 3u);
-                    uint w11 = (fs * ft + 8u) >> 4u;
-                    uint w10 = ft - w11, w01 = fs - w11, w00 = 16u - fs - ft + w11;
-                    uint r64 = (g_AstcGrid[js * 4u + is].x * w00
-                        + g_AstcGrid[js * 4u + is1].x * w01
-                        + g_AstcGrid[js1 * 4u + is].x * w10
-                        + g_AstcGrid[js1 * 4u + is1].x * w11 + 8u) >> 4u;
-                    uint a64 = (g_AstcGrid[js * 4u + is].y * w00
-                        + g_AstcGrid[js * 4u + is1].y * w01
-                        + g_AstcGrid[js1 * 4u + is].y * w10
-                        + g_AstcGrid[js1 * 4u + is1].y * w11 + 8u) >> 4u;
-                    wr = (float)r64 * (1.0 / 64.0);
-                    wa = (float)a64 * (1.0 / 64.0);
+                    uint gy4 = (y2 >> 1u) * 4u;
 #endif
-                    float imp;
-                    float4 p = AstcFetchWorkingPixel(baseX, baseY, x3, y3, effMode, imp);
-                    float4 dp = p - meanP;
-                    s1r += wr; s2r += wr * wr; b1r += dp.rgb * wr;
-                    s1a += wa; s2a += wa * wa; b1a += dp.a * wa;
+                    [loop] for (uint x2 = 0u; x2 < BLOCK_X; ++x2)
+                    {
+                        float imp;
+                        float4 p = AstcFetchWorkingPixel(baseX, baseY, x2, y2, effMode, imp);
+                        float t = dot(p.rgb, v3) - mp3;
+                        minT = min(minT, t);
+                        maxT = max(maxT, t);
+#if BLOCK_X == 4
+                        uint gi = gy4 + x2;
+                        g_AstcGrid[gi].x = asuint(t);
+                        g_AstcGrid[gi].y = asuint(p.a - minA);
+#elif BLOCK_X == 5
+                        uint cs2 = (256u * x2 * 3u + 32u) >> 6u;
+                        uint is2 = cs2 >> 4u, fs2 = cs2 & 15u;
+                        uint gi = gy4 + is2 + ((fs2 >= 8u && is2 < 3u) ? 1u : 0u);
+                        g_AstcGrid[gi].x = asuint(asfloat(g_AstcGrid[gi].x) + t);
+                        g_AstcGrid[gi].y = asuint(asfloat(g_AstcGrid[gi].y) + (p.a - minA));
+                        g_AstcGrid[gi].z = asuint(asfloat(g_AstcGrid[gi].z) + 1.0);
+#else
+                        uint gi = gy4 + (x2 >> 1u);
+                        g_AstcGrid[gi].x = asuint(asfloat(g_AstcGrid[gi].x) + t);
+                        g_AstcGrid[gi].y = asuint(asfloat(g_AstcGrid[gi].y) + (p.a - minA));
+#endif
+                    }
                 }
-            }
 
-            float4 r0 = float4(clamp(meanP.rgb + v3 * minT, 0.0, 255.0), minA);
-            float4 r1 = float4(clamp(meanP.rgb + v3 * maxT, 0.0, 255.0), maxA);
-            float a11r = s2r, a01r = s1r - s2r, a00r = fN - 2.0 * s1r + s2r;
-            float detR = a00r * a11r - a01r * a01r;
-            if (detR > 1e-4)
-            {
-                float invR = 1.0 / detR;
-                r0.rgb = clamp(meanP.rgb - b1r * (s1r * invR), 0.0, 255.0);
-                r1.rgb = clamp(meanP.rgb + b1r * ((fN - s1r) * invR), 0.0, 255.0);
-            }
-            float a11a = s2a, a01a = s1a - s2a, a00a = fN - 2.0 * s1a + s2a;
-            float detA = a00a * a11a - a01a * a01a;
-            if (detA > 1e-4)
-            {
-                float invA = 1.0 / detA;
-                r0.a = clamp(meanP.a - b1a * (s1a * invA), 0.0, 255.0);
-                r1.a = clamp(meanP.a + b1a * ((fN - s1a) * invA), 0.0, 255.0);
-            }
-
-            float4 uq0, uq1;
-            bool swapped;
-            AstcQuantizeEndpoints(r0, r1, effMode, ASTC_QUANT_128, 0u, uq0, uq1, swapped);
-            uint wLo = 0u, wHi = 0u;
-            uint ps0 = wBits0, ps1 = wBits1;
-            [loop] for (uint g = 0u; g < 6u; ++g)
-            {
-                uint t0 =  ps0        & 3u;
-                uint t1 = (ps0 >> 2u) & 3u;
-                uint t2 = (ps0 >> 4u) & 3u;
-                uint t3 = (ps0 >> 6u) & 3u;
-                uint t4 = (ps0 >> 8u) & 3u;
-                if (swapped) { t0 = 2u - t0; t1 = 2u - t1; t2 = 2u - t2; t3 = 2u - t3; t4 = 2u - t4; }
-                uint pk = AstcPack5Trits(t0, t1, t2, t3, t4);
-                if (g < 4u) wLo |= (pk << (g * 8u));
-                else        wHi |= (pk << ((g - 4u) * 8u));
-                ps0 = (ps0 >> 10u) | (ps1 << 22u);
-                ps1 =  ps1 >> 10u;
-            }
-            uint t30 = ps0 & 3u, t31 = (ps0 >> 2u) & 3u;
-            if (swapped) { t30 = 2u - t30; t31 = 2u - t31; }
-            wHi |= ((AstcPack5Trits(t30, t31, 0u, 0u, 0u) & 0xFu) << 16u);
-            resultBlock = uint4(0u, 0u, AstcReverseBits32(wHi), AstcReverseBits32(wLo));
-            AstcWriteBits128(resultBlock, 128u - 54u, 2u, 3u);
-            AstcWriteBits128(resultBlock, 0u, 11u, 0x451u);
-            AstcWriteBits128(resultBlock, 11u, 2u, 0u);
-            AstcWriteBits128(resultBlock, 13u, 4u, ASTC_CEM_LDR_RGBA_DIRECT);
-            [loop] for (uint ei = 0u; ei < 8u; ++ei) AstcSetBiseVal(ei, ASTC_EP_CUR(ei));
-            AstcEncodeBise(resultBlock, 17u, ASTC_QUANT_128, 8u);
-            encodedDP = true;
+                float spanR = maxT - minT;
+                float invSpanR = (spanR > 1e-6) ? (1.0 / spanR) : 0.0;
+                uint wBits0 = 0u, wBits1 = 0u;
+                [loop] for (uint gi = 0u; gi < 16u; ++gi)
+                {
+#if BLOCK_X == 4
+                    float tr = saturate((asfloat(g_AstcGrid[gi].x) - minT) * invSpanR);
+                    float ta = saturate(asfloat(g_AstcGrid[gi].y) * invSpanA);
+#elif BLOCK_X == 5
+                    float invCnt = 1.0 / max(asfloat(g_AstcGrid[gi].z), 1.0);
+                    float tr = saturate((asfloat(g_AstcGrid[gi].x) * invCnt - minT) * invSpanR);
+                    float ta = saturate((asfloat(g_AstcGrid[gi].y) * invCnt) * invSpanA);
+#else
+                    float tr = saturate((asfloat(g_AstcGrid[gi].x) * 0.25 - minT) * invSpanR);
+                    float ta = saturate((asfloat(g_AstcGrid[gi].y) * 0.25) * invSpanA);
 #endif
+                    uint kR = (tr < (1.0 / 3.0)) ? 0u : ((tr < (2.0 / 3.0)) ? 1u : 2u);
+                    uint kA = (ta < (1.0 / 3.0)) ? 0u : ((ta < (2.0 / 3.0)) ? 1u : 2u);
+                    uint pair = kR | (kA << 2u);
+                    if (gi < 8u) wBits0 |= (pair << (gi * 4u));
+                    else         wBits1 |= (pair << ((gi - 8u) * 4u));
+                    g_AstcGrid[gi].x = kR * 32u;
+                    g_AstcGrid[gi].y = kA * 32u;
+                }
+
+                float s1r = 0.0, s2r = 0.0, s1a = 0.0, s2a = 0.0;
+                float3 b1r = 0.0;
+                float b1a = 0.0;
+                [loop] for (uint y3 = 0u; y3 < BLOCK_Y; ++y3)
+                {
+#if BLOCK_X == 5 || BLOCK_X == 8
+                    const uint dpDs = (BLOCK_X == 5) ? 256u : 147u;
+                    uint ct = (dpDs * y3 * 3u + 32u) >> 6u;
+                    uint js = ct >> 4u, ft = ct & 15u;
+                    uint js1 = min(js + 1u, 3u);
+#endif
+                    [loop] for (uint x3 = 0u; x3 < BLOCK_X; ++x3)
+                    {
+                        float wr, wa;
+#if BLOCK_X == 4
+                        uint gi = y3 * 4u + x3;
+                        wr = (float)g_AstcGrid[gi].x * (1.0 / 64.0);
+                        wa = (float)g_AstcGrid[gi].y * (1.0 / 64.0);
+#else
+                        uint cs = (dpDs * x3 * 3u + 32u) >> 6u;
+                        uint is = cs >> 4u, fs = cs & 15u;
+                        uint is1 = min(is + 1u, 3u);
+                        uint w11 = (fs * ft + 8u) >> 4u;
+                        uint w10 = ft - w11, w01 = fs - w11, w00 = 16u - fs - ft + w11;
+                        uint r64 = (g_AstcGrid[js * 4u + is].x * w00
+                            + g_AstcGrid[js * 4u + is1].x * w01
+                            + g_AstcGrid[js1 * 4u + is].x * w10
+                            + g_AstcGrid[js1 * 4u + is1].x * w11 + 8u) >> 4u;
+                        uint a64 = (g_AstcGrid[js * 4u + is].y * w00
+                            + g_AstcGrid[js * 4u + is1].y * w01
+                            + g_AstcGrid[js1 * 4u + is].y * w10
+                            + g_AstcGrid[js1 * 4u + is1].y * w11 + 8u) >> 4u;
+                        wr = (float)r64 * (1.0 / 64.0);
+                        wa = (float)a64 * (1.0 / 64.0);
+#endif
+                        float imp;
+                        float4 p = AstcFetchWorkingPixel(baseX, baseY, x3, y3, effMode, imp);
+                        float4 dp = p - meanP;
+                        s1r += wr; s2r += wr * wr; b1r += dp.rgb * wr;
+                        s1a += wa; s2a += wa * wa; b1a += dp.a * wa;
+                    }
+                }
+
+                float4 r0 = float4(clamp(meanP.rgb + v3 * minT, 0.0, 255.0), minA);
+                float4 r1 = float4(clamp(meanP.rgb + v3 * maxT, 0.0, 255.0), maxA);
+                float a11r = s2r, a01r = s1r - s2r, a00r = fN - 2.0 * s1r + s2r;
+                float detR = a00r * a11r - a01r * a01r;
+                if (detR > 1e-4)
+                {
+                    float invR = 1.0 / detR;
+                    r0.rgb = clamp(meanP.rgb - b1r * (s1r * invR), 0.0, 255.0);
+                    r1.rgb = clamp(meanP.rgb + b1r * ((fN - s1r) * invR), 0.0, 255.0);
+                }
+                float a11a = s2a, a01a = s1a - s2a, a00a = fN - 2.0 * s1a + s2a;
+                float detA = a00a * a11a - a01a * a01a;
+                if (detA > 1e-4)
+                {
+                    float invA = 1.0 / detA;
+                    r0.a = clamp(meanP.a - b1a * (s1a * invA), 0.0, 255.0);
+                    r1.a = clamp(meanP.a + b1a * ((fN - s1a) * invA), 0.0, 255.0);
+                }
+
+                float4 uq0, uq1;
+                bool swapped;
+                AstcQuantizeEndpoints(r0, r1, effMode, ASTC_QUANT_128, 0u, uq0, uq1, swapped);
+                uint wLo = 0u, wHi = 0u;
+                uint ps0 = wBits0, ps1 = wBits1;
+                [loop] for (uint g = 0u; g < 6u; ++g)
+                {
+                    uint t0 =  ps0        & 3u;
+                    uint t1 = (ps0 >> 2u) & 3u;
+                    uint t2 = (ps0 >> 4u) & 3u;
+                    uint t3 = (ps0 >> 6u) & 3u;
+                    uint t4 = (ps0 >> 8u) & 3u;
+                    if (swapped) { t0 = 2u - t0; t1 = 2u - t1; t2 = 2u - t2; t3 = 2u - t3; t4 = 2u - t4; }
+                    uint pk = AstcPack5Trits(t0, t1, t2, t3, t4);
+                    if (g < 4u) wLo |= (pk << (g * 8u));
+                    else        wHi |= (pk << ((g - 4u) * 8u));
+                    ps0 = (ps0 >> 10u) | (ps1 << 22u);
+                    ps1 =  ps1 >> 10u;
+                }
+                uint t30 = ps0 & 3u, t31 = (ps0 >> 2u) & 3u;
+                if (swapped) { t30 = 2u - t30; t31 = 2u - t31; }
+                wHi |= ((AstcPack5Trits(t30, t31, 0u, 0u, 0u) & 0xFu) << 16u);
+                resultBlock = uint4(0u, 0u, AstcReverseBits32(wHi), AstcReverseBits32(wLo));
+                AstcWriteBits128(resultBlock, 128u - 54u, 2u, 3u);
+                AstcWriteBits128(resultBlock, 0u, 11u, 0x451u);
+                AstcWriteBits128(resultBlock, 11u, 2u, 0u);
+                AstcWriteBits128(resultBlock, 13u, 4u, ASTC_CEM_LDR_RGBA_DIRECT);
+                [loop] for (uint ei = 0u; ei < 8u; ++ei) AstcSetBiseVal(ei, ASTC_EP_CUR(ei));
+                AstcEncodeBise(resultBlock, 17u, ASTC_QUANT_128, 8u);
+                encodedDP = true;
+            }
         }
     }
 #endif // BLOCK_X == 4 || 5 || 8
@@ -2346,6 +2385,190 @@ uint4 AstcEncodeFastOtherLdr(
     resultBlock = blk;
 
 #elif BLOCK_X == 5 && BLOCK_Y == 5
+    // Conditional exact 2-Partition 5x5 Q2 (0x0E1, 25 1-bit weights, epQ 24, CEM 13/12) for high off-axis variance RGBA blocks
+    bool encoded2P = false;
+    float eig4 = dot(axis, float4(dot(covR, axis), dot(covG, axis), dot(covB, axis), dot(covA, axis)));
+    float offAxisVar = max(0.0, (c00 + c11 + c22 + (hasAlpha ? c33 : 0.0)) - eig4);
+    if (hasAlpha && !useAlphaW && offAxisVar > 500.0)
+    {
+        uint mask25 = 0u;
+        [loop] for (uint y2p = 0u; y2p < 5u; ++y2p)
+        {
+            uint rowOff = y2p * 5u;
+            [loop] for (uint x2p = 0u; x2p < 5u; ++x2p)
+            {
+                float imp;
+                float4 p = AstcFetchWorkingPixel(baseX, baseY, x2p, y2p, effMode, imp);
+                if (dot(p, axis) - mp >= 0.0) mask25 |= (1u << (rowOff + x2p));
+            }
+        }
+        uint bestIdx = 0u;
+        uint bestDiff = 99u;
+        [loop] for (uint si = 0u; si < 16u; ++si)
+        {
+            uint d = countbits((mask25 ^ kAstc5x5PartTable[si].x) & 0x1FFFFFFu);
+            d = min(d, 25u - d);
+            if (d < bestDiff) { bestDiff = d; bestIdx = si; }
+        }
+        if (bestDiff <= 5u)
+        {
+            uint pmask = kAstc5x5PartTable[bestIdx].x;
+            uint pseed = kAstc5x5PartTable[bestIdx].y;
+            float4 pSum0 = 0.0, pSum1 = 0.0;
+            float pCnt0 = 0.0, pCnt1 = 0.0;
+            [loop] for (uint y2p = 0u; y2p < 5u; ++y2p)
+            {
+                uint rowOff = y2p * 5u;
+                [loop] for (uint x2p = 0u; x2p < 5u; ++x2p)
+                {
+                    float imp;
+                    float4 p = AstcFetchWorkingPixel(baseX, baseY, x2p, y2p, effMode, imp);
+                    if (((pmask >> (rowOff + x2p)) & 1u) == 0u) { pSum0 += p; pCnt0 += 1.0; }
+                    else                                        { pSum1 += p; pCnt1 += 1.0; }
+                }
+            }
+            if (pCnt0 >= 1.0 && pCnt1 >= 1.0)
+            {
+                float4 pm0 = pSum0 * (1.0 / pCnt0);
+                float4 pm1 = pSum1 * (1.0 / pCnt1);
+                float mp0 = dot(pm0, axis);
+                float mp1 = dot(pm1, axis);
+
+                uint wBits = 0u;
+                float4 s0_0 = 0.0, s1_0 = 0.0, s0_1 = 0.0, s1_1 = 0.0;
+                float n0_0 = 0.0, n1_0 = 0.0, n0_1 = 0.0, n1_1 = 0.0;
+                [loop] for (uint y3p = 0u; y3p < 5u; ++y3p)
+                {
+                    uint rowOff = y3p * 5u;
+                    [loop] for (uint x3p = 0u; x3p < 5u; ++x3p)
+                    {
+                        uint bitIdx = rowOff + x3p;
+                        float imp;
+                        float4 p = AstcFetchWorkingPixel(baseX, baseY, x3p, y3p, effMode, imp);
+                        uint pt = (pmask >> bitIdx) & 1u;
+                        float t = dot(p, axis);
+                        if (pt == 0u)
+                        {
+                            if (t >= mp0) { wBits |= (1u << bitIdx); s1_0 += p; n1_0 += 1.0; }
+                            else          { s0_0 += p; n0_0 += 1.0; }
+                        }
+                        else
+                        {
+                            if (t >= mp1) { wBits |= (1u << bitIdx); s1_1 += p; n1_1 += 1.0; }
+                            else          { s0_1 += p; n0_1 += 1.0; }
+                        }
+                    }
+                }
+                float4 pe0_0 = (n0_0 > 0.5) ? (s0_0 * (1.0 / n0_0)) : pm0;
+                float4 pe1_0 = (n1_0 > 0.5) ? (s1_0 * (1.0 / n1_0)) : pm0;
+                float4 pe0_1 = (n0_1 > 0.5) ? (s0_1 * (1.0 / n0_1)) : pm1;
+                float4 pe1_1 = (n1_1 > 0.5) ? (s1_1 * (1.0 / n1_1)) : pm1;
+
+                if ((pe1_0.x - pe0_0.x) + (pe1_0.y - pe0_0.y) + (pe1_0.z - pe0_0.z) < 0.0)
+                {
+                    float4 tmp = pe0_0; pe0_0 = pe1_0; pe1_0 = tmp;
+                    wBits ^= (~pmask & 0x1FFFFFFu);
+                }
+                if ((pe1_1.x - pe0_1.x) + (pe1_1.y - pe0_1.y) + (pe1_1.z - pe0_1.z) < 0.0)
+                {
+                    float4 tmp = pe0_1; pe0_1 = pe1_1; pe1_1 = tmp;
+                    wBits ^= (pmask & 0x1FFFFFFu);
+                }
+
+                uint4 b0_p0 = (uint4)clamp(floor(pe0_0 + 0.5), 0.0, 255.0);
+                uint4 b1_p0 = (uint4)clamp(floor(pe1_0 + 0.5), 0.0, 255.0);
+                uint4 b0_p1 = (uint4)clamp(floor(pe0_1 + 0.5), 0.0, 255.0);
+                uint4 b1_p1 = (uint4)clamp(floor(pe1_1 + 0.5), 0.0, 255.0);
+
+                int4 d_p0 = (int4)b1_p0 - (int4)b0_p0;
+                int4 d_p1 = (int4)b1_p1 - (int4)b0_p1;
+                bool boOk = (d_p0.x + d_p0.y + d_p0.z >= 0) && (d_p1.x + d_p1.y + d_p1.z >= 0)
+                    && (d_p0.x >= -32 && d_p0.x <= 31) && (d_p0.y >= -32 && d_p0.y <= 31) && (d_p0.z >= -32 && d_p0.z <= 31) && (d_p0.w >= -32 && d_p0.w <= 31)
+                    && (d_p1.x >= -32 && d_p1.x <= 31) && (d_p1.y >= -32 && d_p1.y <= 31) && (d_p1.z >= -32 && d_p1.z <= 31) && (d_p1.w >= -32 && d_p1.w <= 31);
+
+                if (boOk)
+                {
+                    [loop] for (uint pt = 0u; pt < 2u; ++pt)
+                    {
+                        uint4 bv = (pt == 0u) ? b0_p0 : b0_p1;
+                        int4 dv = (pt == 0u) ? d_p0 : d_p1;
+                        int sdSum = 0;
+                        uint baseOff = pt * 8u;
+                        [loop] for (uint ch = 0u; ch < 4u; ++ch)
+                        {
+                            uint bc = (ch == 0u) ? bv.x : ((ch == 1u) ? bv.y : ((ch == 2u) ? bv.z : bv.w));
+                            int dc = (ch == 0u) ? dv.x : ((ch == 1u) ? dv.y : ((ch == 2u) ? dv.z : dv.w));
+                            uint raw0 = (bc & 0x7Fu) << 1u;
+                            uint raw1 = (bc & 0x80u) | ((((uint)dc) & 0x3Fu) << 1u);
+                            uint uq0_unused = 0u, uq1 = 0u;
+                            uint k0 = AstcQuantizeColor(raw0, ASTC_QUANT_24, uq0_unused);
+                            uint k1 = AstcQuantizeColor(raw1, ASTC_QUANT_24, uq1);
+                            if ((bc < 128u && uq1 >= 128u) || (bc >= 128u && uq1 < 128u))
+                            {
+                                k1 = (bc < 128u) ? 22u : 23u;
+                                uq1 = (bc < 128u) ? 121u : 134u;
+                            }
+                            AstcSetBiseVal(baseOff + ch * 2u,      k0);
+                            AstcSetBiseVal(baseOff + ch * 2u + 1u, k1);
+                            if (ch < 3u)
+                            {
+                                int sd = (int)((uq1 >> 1u) & 0x3Fu);
+                                if (sd >= 32) sd -= 64;
+                                sdSum += sd;
+                            }
+                        }
+                        if (sdSum < 0) boOk = false;
+                    }
+                }
+
+                uint cem2P = boOk ? 13u : 12u;
+                if (!boOk)
+                {
+                    [loop] for (uint pt = 0u; pt < 2u; ++pt)
+                    {
+                        uint4 q0 = (pt == 0u) ? b0_p0 : b0_p1;
+                        uint4 q1 = (pt == 0u) ? b1_p0 : b1_p1;
+                        uint u0r = 0u, u0g = 0u, u0b = 0u, u0a = 0u;
+                        uint u1r = 0u, u1g = 0u, u1b = 0u, u1a = 0u;
+                        uint k0r = AstcQuantizeColor(q0.x, ASTC_QUANT_24, u0r);
+                        uint k1r = AstcQuantizeColor(q1.x, ASTC_QUANT_24, u1r);
+                        uint k0g = AstcQuantizeColor(q0.y, ASTC_QUANT_24, u0g);
+                        uint k1g = AstcQuantizeColor(q1.y, ASTC_QUANT_24, u1g);
+                        uint k0b = AstcQuantizeColor(q0.z, ASTC_QUANT_24, u0b);
+                        uint k1b = AstcQuantizeColor(q1.z, ASTC_QUANT_24, u1b);
+                        uint k0a = AstcQuantizeColor(q0.w, ASTC_QUANT_24, u0a);
+                        uint k1a = AstcQuantizeColor(q1.w, ASTC_QUANT_24, u1a);
+                        if ((u0r + u0g + u0b) > (u1r + u1g + u1b))
+                        {
+                            uint tk;
+                            tk = k0r; k0r = k1r; k1r = tk;
+                            tk = k0g; k0g = k1g; k1g = tk;
+                            tk = k0b; k0b = k1b; k1b = tk;
+                            tk = k0a; k0a = k1a; k1a = tk;
+                            wBits ^= (pt == 0u) ? (~pmask & 0x1FFFFFFu) : (pmask & 0x1FFFFFFu);
+                        }
+                        uint baseOff = pt * 8u;
+                        AstcSetBiseVal(baseOff + 0u, k0r); AstcSetBiseVal(baseOff + 1u, k1r);
+                        AstcSetBiseVal(baseOff + 2u, k0g); AstcSetBiseVal(baseOff + 3u, k1g);
+                        AstcSetBiseVal(baseOff + 4u, k0b); AstcSetBiseVal(baseOff + 5u, k1b);
+                        AstcSetBiseVal(baseOff + 6u, k0a); AstcSetBiseVal(baseOff + 7u, k1a);
+                    }
+                }
+
+                uint4 blk2P = uint4(0u, 0u, 0u, AstcReverseBits32(wBits));
+                AstcWriteBits128(blk2P, 0u, 11u, 0x0E1u);
+                AstcWriteBits128(blk2P, 11u, 2u, 1u);
+                AstcWriteBits128(blk2P, 13u, 10u, pseed);
+                AstcWriteBits128(blk2P, 23u, 6u, cem2P << 2u);
+                AstcEncodeBise(blk2P, 29u, ASTC_QUANT_24, 16u);
+                resultBlock = blk2P;
+                encoded2P = true;
+            }
+        }
+    }
+
+    if (!encoded2P)
+    {
     // 5x5 1P: 5x5 Q4 (0x0E2, epQ 256/192) or high-span RGB 5x5 Q8 (0x0F3, epQ 64) + LS endpoints
     float minT = 1e30, maxT = -1e30;
     [loop] for (uint y2 = 0u; y2 < 5u; ++y2)
@@ -2445,6 +2668,7 @@ uint4 AstcEncodeFastOtherLdr(
     [loop] for (uint ei = 0u; ei < epCnt; ++ei) AstcSetBiseVal(ei, ASTC_EP_CUR(ei));
     AstcEncodeBise(blk, 17u, epQ, epCnt);
     resultBlock = blk;
+    }
 
 #elif BLOCK_X == 8 && BLOCK_Y == 8
     // 8x8 1P: 5x5 Q6 (RGB, 0x0E3, epQ 192) or 5x5 Q4 (RGBA, 0x0E2, epQ 192) + LS endpoints
@@ -2597,61 +2821,200 @@ uint4 AstcEncodeFastOtherLdr(
     resultBlock = blk;
 
 #elif BLOCK_X == 10 && BLOCK_Y == 10
-    // 10x10 1P: 8x8 Q2 (0x544, 64 1-bit weights, epQ 192 RGB / 48 RGBA) + nearest-cell mean-sign + LS endpoints
-    [loop] for (uint ci = 0u; ci < 32u; ++ci)
+    // 10x10 1P: 5-candidate adaptive grid selector (7x9 Q2, 9x7 Q2, 9x4 Q4, 4x9 Q4, 5x5 Q4; zero ASTC_QUANT_48)
+    // Pass 2: fetch 100 texels once, pack 1D projections as signed 16-bit fixed-point (scale 32) into g_AstcGrid[0..24].xy
+    [loop] for (uint ci0 = 0u; ci0 < 25u; ++ci0)
     {
-        g_AstcGrid[ci].x = asuint(0.0);
-        g_AstcGrid[ci].y = asuint(0.0);
+        g_AstcGrid[ci0].x = 0u;
+        g_AstcGrid[ci0].y = 0u;
     }
+    float minT = 1e30, maxT = -1e30;
     [loop] for (uint y2 = 0u; y2 < 10u; ++y2)
     {
-        uint ct = (114u * y2 * 7u + 32u) >> 6u;
-        uint js = ct >> 4u, ft = ct & 15u;
-        uint gy = js + ((ft >= 8u && js < 7u) ? 1u : 0u);
-        uint row8 = gy * 8u;
+        uint row10 = y2 * 10u;
         [loop] for (uint x2 = 0u; x2 < 10u; ++x2)
         {
-            uint cs = (114u * x2 * 7u + 32u) >> 6u;
-            uint is = cs >> 4u, fs = cs & 15u;
-            uint gx = is + ((fs >= 8u && is < 7u) ? 1u : 0u);
             float imp;
             float4 p = AstcFetchWorkingPixel(baseX, baseY, x2, y2, effMode, imp);
             float t = dot(p, axis) - mp;
-            uint idx64 = row8 + gx;
-            uint slot = idx64 >> 1u;
-            if ((idx64 & 1u) == 0u) g_AstcGrid[slot].x = asuint(asfloat(g_AstcGrid[slot].x) + t);
-            else                    g_AstcGrid[slot].y = asuint(asfloat(g_AstcGrid[slot].y) + t);
+            minT = min(minT, t);
+            maxT = max(maxT, t);
+            uint idx = row10 + x2;
+            uint slot = idx >> 2u;
+            uint q16 = ((uint)(int)clamp(floor(t * 32.0 + 0.5), -32767.0, 32767.0)) & 0xFFFFu;
+            uint shift16 = (idx & 1u) * 16u;
+            if ((idx & 2u) == 0u) g_AstcGrid[slot].x |= (q16 << shift16);
+            else                  g_AstcGrid[slot].y |= (q16 << shift16);
         }
     }
-    uint w0 = 0u, w1 = 0u;
-    [loop] for (uint gi = 0u; gi < 64u; ++gi)
+    float spanT = maxT - minT;
+    float invSpanT = (spanT > 1e-6) ? (1.0 / spanT) : 0.0;
+
+    // Score 5 verified Q2/Q4 grids in pure ALU without extra texture reads or scratch arrays:
+    // 0: 7x9 Q2 (0x724, Q64/Q256), 1: 9x7 Q2 (0x364, Q64/Q256),
+    // 2: 9x4 Q4 (0x0C6, Q24/Q80),  3: 4x9 Q4 (0x0CA, Q24/Q80), 4: 5x5 Q4 (0x0E2, Q192/Q256)
+    uint bestCi = 0u;
+    float bestSc = -1.0;
+    uint bestW0 = 0u, bestW1 = 0u, bestW2 = 0u;
+    [loop] for (uint ci = 0u; ci < 5u; ++ci)
     {
-        uint slot = gi >> 1u;
-        float val = ((gi & 1u) == 0u) ? asfloat(g_AstcGrid[slot].x) : asfloat(g_AstcGrid[slot].y);
-        if (val >= 0.0)
+        uint gw = (ci == 0u) ? 7u : ((ci == 1u || ci == 2u) ? 9u : ((ci == 3u) ? 4u : 5u));
+        uint gh = (ci == 0u || ci == 3u) ? 9u : ((ci == 1u) ? 7u : ((ci == 2u) ? 4u : 5u));
+        bool isQ4 = (ci >= 2u);
+        uint tw0 = 0u, tw1 = 0u, tw2 = 0u;
+
+        // Quantize each grid node directly from its mapped texels into scalar bitmasks tw0..tw2
+        [loop] for (uint gy = 0u; gy < gh; ++gy)
         {
-            if (gi < 32u) w0 |= (1u << gi);
-            else          w1 |= (1u << (gi - 32u));
+            uint yEst = (gy * 9u) / (gh - 1u);
+            uint yLo = (yEst > 1u) ? (yEst - 1u) : 0u;
+            uint yHi = min(yEst + 2u, 9u);
+            [loop] for (uint gx = 0u; gx < gw; ++gx)
+            {
+                uint xEst = (gx * 9u) / (gw - 1u);
+                uint xLo = (xEst > 1u) ? (xEst - 1u) : 0u;
+                uint xHi = min(xEst + 2u, 9u);
+                float nSum = 0.0, nCnt = 0.0;
+                [loop] for (uint py = yLo; py <= yHi; ++py)
+                {
+                    uint ct = (114u * py * (gh - 1u) + 32u) >> 6u;
+                    uint js = ct >> 4u, ft = ct & 15u;
+                    uint mgy = js + ((ft >= 8u && js + 1u < gh) ? 1u : 0u);
+                    if (mgy != gy) continue;
+                    uint row10 = py * 10u;
+                    [loop] for (uint px = xLo; px <= xHi; ++px)
+                    {
+                        uint cs = (114u * px * (gw - 1u) + 32u) >> 6u;
+                        uint is = cs >> 4u, fs = cs & 15u;
+                        uint mgx = is + ((fs >= 8u && is + 1u < gw) ? 1u : 0u);
+                        if (mgx != gx) continue;
+                        uint idx = row10 + px;
+                        uint slot = idx >> 2u;
+                        uint pk = ((idx & 2u) == 0u) ? g_AstcGrid[slot].x : g_AstcGrid[slot].y;
+                        uint h16 = ((idx & 1u) == 0u) ? (pk & 0xFFFFu) : (pk >> 16u);
+                        float pt = (float)((int)(h16 << 16u) >> 16) * (1.0 / 32.0);
+                        nSum += pt;
+                        nCnt += 1.0;
+                    }
+                }
+                uint gi = gy * gw + gx;
+                if (!isQ4)
+                {
+                    if (nSum >= 0.0)
+                    {
+                        if (gi < 32u) tw0 |= (1u << (gi & 31u));
+                        else          tw1 |= (1u << ((gi - 32u) & 31u));
+                    }
+                }
+                else
+                {
+                    float tNorm = saturate((nSum / max(nCnt, 1.0) - minT) * invSpanT);
+                    uint k = min((uint)floor(tNorm * 4.0), 3u);
+                    if (gi < 16u)      tw0 |= (k << ((gi & 15u) * 2u));
+                    else if (gi < 32u) tw1 |= (k << (((gi - 16u) & 15u) * 2u));
+                    else               tw2 |= (k << (((gi - 32u) & 15u) * 2u));
+                }
+            }
+        }
+
+        // Compute 1D explained variance for candidate ci
+        float cs1 = 0.0, cs2 = 0.0, cb1 = 0.0;
+        [loop] for (uint py = 0u; py < 10u; ++py)
+        {
+            uint ct = (114u * py * (gh - 1u) + 32u) >> 6u;
+            uint js = ct >> 4u, ft = ct & 15u;
+            uint js1 = min(js + 1u, gh - 1u);
+            uint row10 = py * 10u;
+            [loop] for (uint px = 0u; px < 10u; ++px)
+            {
+                uint cs = (114u * px * (gw - 1u) + 32u) >> 6u;
+                uint is = cs >> 4u, fs = cs & 15u;
+                uint is1 = min(is + 1u, gw - 1u);
+                uint w11 = (fs * ft + 8u) >> 4u;
+                uint w10 = ft - w11, w01 = fs - w11, w00 = 16u - fs - ft + w11;
+                uint i00 = js * gw + is, i01 = js * gw + is1, i10 = js1 * gw + is, i11 = js1 * gw + is1;
+                float wf;
+                if (!isQ4)
+                {
+                    uint b00 = ((i00 < 32u) ? (tw0 >> (i00 & 31u)) : (tw1 >> ((i00 - 32u) & 31u))) & 1u;
+                    uint b01 = ((i01 < 32u) ? (tw0 >> (i01 & 31u)) : (tw1 >> ((i01 - 32u) & 31u))) & 1u;
+                    uint b10 = ((i10 < 32u) ? (tw0 >> (i10 & 31u)) : (tw1 >> ((i10 - 32u) & 31u))) & 1u;
+                    uint b11 = ((i11 < 32u) ? (tw0 >> (i11 & 31u)) : (tw1 >> ((i11 - 32u) & 31u))) & 1u;
+                    wf = (float)(b00 * w00 + b01 * w01 + b10 * w10 + b11 * w11) * (1.0 / 16.0);
+                }
+                else
+                {
+                    uint k00 = ((i00 < 16u) ? (tw0 >> ((i00 & 15u) * 2u)) : ((i00 < 32u) ? (tw1 >> (((i00 - 16u) & 15u) * 2u)) : (tw2 >> (((i00 - 32u) & 15u) * 2u)))) & 3u;
+                    uint k01 = ((i01 < 16u) ? (tw0 >> ((i01 & 15u) * 2u)) : ((i01 < 32u) ? (tw1 >> (((i01 - 16u) & 15u) * 2u)) : (tw2 >> (((i01 - 32u) & 15u) * 2u)))) & 3u;
+                    uint k10 = ((i10 < 16u) ? (tw0 >> ((i10 & 15u) * 2u)) : ((i10 < 32u) ? (tw1 >> (((i10 - 16u) & 15u) * 2u)) : (tw2 >> (((i10 - 32u) & 15u) * 2u)))) & 3u;
+                    uint k11 = ((i11 < 16u) ? (tw0 >> ((i11 & 15u) * 2u)) : ((i11 < 32u) ? (tw1 >> (((i11 - 16u) & 15u) * 2u)) : (tw2 >> (((i11 - 32u) & 15u) * 2u)))) & 3u;
+                    uint u00 = (k00 == 0u) ? 0u : ((k00 == 1u) ? 21u : ((k00 == 2u) ? 43u : 64u));
+                    uint u01 = (k01 == 0u) ? 0u : ((k01 == 1u) ? 21u : ((k01 == 2u) ? 43u : 64u));
+                    uint u10 = (k10 == 0u) ? 0u : ((k10 == 1u) ? 21u : ((k10 == 2u) ? 43u : 64u));
+                    uint u11 = (k11 == 0u) ? 0u : ((k11 == 1u) ? 21u : ((k11 == 2u) ? 43u : 64u));
+                    uint w64 = (u00 * w00 + u01 * w01 + u10 * w10 + u11 * w11 + 8u) >> 4u;
+                    wf = (float)w64 * (1.0 / 64.0);
+                }
+                uint idx = row10 + px;
+                uint slot = idx >> 2u;
+                uint pk = ((idx & 2u) == 0u) ? g_AstcGrid[slot].x : g_AstcGrid[slot].y;
+                uint h16 = ((idx & 1u) == 0u) ? (pk & 0xFFFFu) : (pk >> 16u);
+                float pt = (float)((int)(h16 << 16u) >> 16) * (1.0 / 32.0);
+                cs1 += wf; cs2 += wf * wf; cb1 += pt * wf;
+            }
+        }
+        float sc = (cb1 * cb1) / max(cs2 - cs1 * cs1 * 0.01, 1e-6);
+        if (sc > bestSc)
+        {
+            bestSc = sc;
+            bestCi = ci;
+            bestW0 = tw0;
+            bestW1 = tw1;
+            bestW2 = tw2;
         }
     }
+
+    // Pass 3: closed-form LS endpoints for the winning grid candidate
+    uint bgw = (bestCi == 0u) ? 7u : ((bestCi == 1u || bestCi == 2u) ? 9u : ((bestCi == 3u) ? 4u : 5u));
+    uint bgh = (bestCi == 0u || bestCi == 3u) ? 9u : ((bestCi == 1u) ? 7u : ((bestCi == 2u) ? 4u : 5u));
+    bool bestIsQ4 = (bestCi >= 2u);
     float sumW_rgb = 0.0, s1_rgb = 0.0, s2_rgb = 0.0, s1_a = 0.0, s2_a = 0.0;
     float4 sumDp = 0.0, b1 = 0.0;
     [loop] for (uint y3 = 0u; y3 < 10u; ++y3)
     {
-        uint ct = (114u * y3 * 7u + 32u) >> 6u;
+        uint ct = (114u * y3 * (bgh - 1u) + 32u) >> 6u;
         uint js = ct >> 4u, ft = ct & 15u;
+        uint js1 = min(js + 1u, bgh - 1u);
         [loop] for (uint x3 = 0u; x3 < 10u; ++x3)
         {
-            uint cs = (114u * x3 * 7u + 32u) >> 6u;
+            uint cs = (114u * x3 * (bgw - 1u) + 32u) >> 6u;
             uint is = cs >> 4u, fs = cs & 15u;
+            uint is1 = min(is + 1u, bgw - 1u);
             uint w11 = (fs * ft + 8u) >> 4u;
             uint w10 = ft - w11, w01 = fs - w11, w00 = 16u - fs - ft + w11;
-            uint i00 = js * 8u + is;
-            uint b00 = (i00 < 32u) ? ((w0 >> i00) & 1u) : ((w1 >> (i00 - 32u)) & 1u);
-            uint b01 = (is < 7u) ? (((i00 + 1u) < 32u) ? ((w0 >> (i00 + 1u)) & 1u) : ((w1 >> (i00 + 1u - 32u)) & 1u)) : 0u;
-            uint b10 = (js < 7u) ? (((i00 + 8u) < 32u) ? ((w0 >> (i00 + 8u)) & 1u) : ((w1 >> (i00 + 8u - 32u)) & 1u)) : 0u;
-            uint b11 = (is < 7u && js < 7u) ? (((i00 + 9u) < 32u) ? ((w0 >> (i00 + 9u)) & 1u) : ((w1 >> (i00 + 9u - 32u)) & 1u)) : 0u;
-            float wf = (float)(b00 * w00 + b01 * w01 + b10 * w10 + b11 * w11) * (1.0 / 16.0);
+            uint i00 = js * bgw + is, i01 = js * bgw + is1, i10 = js1 * bgw + is, i11 = js1 * bgw + is1;
+            float wf;
+            if (!bestIsQ4)
+            {
+                uint b00 = ((i00 < 32u) ? (bestW0 >> (i00 & 31u)) : (bestW1 >> ((i00 - 32u) & 31u))) & 1u;
+                uint b01 = ((i01 < 32u) ? (bestW0 >> (i01 & 31u)) : (bestW1 >> ((i01 - 32u) & 31u))) & 1u;
+                uint b10 = ((i10 < 32u) ? (bestW0 >> (i10 & 31u)) : (bestW1 >> ((i10 - 32u) & 31u))) & 1u;
+                uint b11 = ((i11 < 32u) ? (bestW0 >> (i11 & 31u)) : (bestW1 >> ((i11 - 32u) & 31u))) & 1u;
+                wf = (float)(b00 * w00 + b01 * w01 + b10 * w10 + b11 * w11) * (1.0 / 16.0);
+            }
+            else
+            {
+                uint k00 = ((i00 < 16u) ? (bestW0 >> ((i00 & 15u) * 2u)) : ((i00 < 32u) ? (bestW1 >> (((i00 - 16u) & 15u) * 2u)) : (bestW2 >> (((i00 - 32u) & 15u) * 2u)))) & 3u;
+                uint k01 = ((i01 < 16u) ? (bestW0 >> ((i01 & 15u) * 2u)) : ((i01 < 32u) ? (bestW1 >> (((i01 - 16u) & 15u) * 2u)) : (bestW2 >> (((i01 - 32u) & 15u) * 2u)))) & 3u;
+                uint k10 = ((i10 < 16u) ? (bestW0 >> ((i10 & 15u) * 2u)) : ((i10 < 32u) ? (bestW1 >> (((i10 - 16u) & 15u) * 2u)) : (bestW2 >> (((i10 - 32u) & 15u) * 2u)))) & 3u;
+                uint k11 = ((i11 < 16u) ? (bestW0 >> ((i11 & 15u) * 2u)) : ((i11 < 32u) ? (bestW1 >> (((i11 - 16u) & 15u) * 2u)) : (bestW2 >> (((i11 - 32u) & 15u) * 2u)))) & 3u;
+                uint u00 = (k00 == 0u) ? 0u : ((k00 == 1u) ? 21u : ((k00 == 2u) ? 43u : 64u));
+                uint u01 = (k01 == 0u) ? 0u : ((k01 == 1u) ? 21u : ((k01 == 2u) ? 43u : 64u));
+                uint u10 = (k10 == 0u) ? 0u : ((k10 == 1u) ? 21u : ((k10 == 2u) ? 43u : 64u));
+                uint u11 = (k11 == 0u) ? 0u : ((k11 == 1u) ? 21u : ((k11 == 2u) ? 43u : 64u));
+                uint w64 = (u00 * w00 + u01 * w01 + u10 * w10 + u11 * w11 + 8u) >> 4u;
+                wf = (float)w64 * (1.0 / 64.0);
+            }
             float imp;
             float4 p = AstcFetchWorkingPixel(baseX, baseY, x3, y3, effMode, imp);
             float4 chImp = AstcGetChannelImp(effMode, imp);
@@ -2682,13 +3045,30 @@ uint4 AstcEncodeFastOtherLdr(
         r0.a = clamp(preMeanP.a + (a11a * b0.a - a01a * b1.a) * invDetA, 0.0, 255.0);
         r1.a = clamp(preMeanP.a + (a00a * b1.a - a01a * b0.a) * invDetA, 0.0, 255.0);
     }
-    uint epQ = hasAlpha ? ASTC_QUANT_48 : ASTC_QUANT_192;
+    uint bm = (bestCi == 0u) ? 0x724u : ((bestCi == 1u) ? 0x364u : ((bestCi == 2u) ? 0x0C6u : ((bestCi == 3u) ? 0x0CAu : 0x0E2u)));
+    uint epQ = hasAlpha
+        ? ((bestCi < 2u) ? ASTC_QUANT_64 : ((bestCi < 4u) ? ASTC_QUANT_24 : ASTC_QUANT_192))
+        : ((bestCi == 2u || bestCi == 3u) ? ASTC_QUANT_80 : ASTC_QUANT_256);
     float4 uq0, uq1;
     bool swapped;
     AstcQuantizeEndpoints(r0, r1, effMode, epQ, 0u, uq0, uq1, swapped);
-    if (swapped) { w0 ^= 0xFFFFFFFFu; w1 ^= 0xFFFFFFFFu; }
-    uint4 blk = uint4(0u, 0u, AstcReverseBits32(w1), AstcReverseBits32(w0));
-    AstcWriteBits128(blk, 0u, 11u, 0x544u);
+    uint4 blk;
+    if (bestCi < 2u)
+    {
+        if (swapped) { bestW0 ^= 0xFFFFFFFFu; bestW1 ^= 0x7FFFFFFFu; }
+        blk = uint4(0u, 0u, AstcReverseBits32(bestW1), AstcReverseBits32(bestW0));
+    }
+    else if (bestCi < 4u)
+    {
+        if (swapped) { bestW0 ^= 0xFFFFFFFFu; bestW1 ^= 0xFFFFFFFFu; bestW2 ^= 0x000000FFu; }
+        blk = uint4(0u, AstcReverseBits32(bestW2), AstcReverseBits32(bestW1), AstcReverseBits32(bestW0));
+    }
+    else
+    {
+        if (swapped) { bestW0 ^= 0xFFFFFFFFu; bestW1 ^= 0x0003FFFFu; }
+        blk = uint4(0u, 0u, AstcReverseBits32(bestW1), AstcReverseBits32(bestW0));
+    }
+    AstcWriteBits128(blk, 0u, 11u, bm);
     AstcWriteBits128(blk, 11u, 2u, 0u);
     AstcWriteBits128(blk, 13u, 4u, hasAlpha ? ASTC_CEM_LDR_RGBA_DIRECT : ASTC_CEM_LDR_RGB_DIRECT);
     uint epCnt = hasAlpha ? 8u : 6u;
