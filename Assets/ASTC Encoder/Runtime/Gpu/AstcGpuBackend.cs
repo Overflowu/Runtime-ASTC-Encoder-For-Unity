@@ -375,7 +375,10 @@ namespace Aperture.Astcenc.Runtime
 
         private static int GetDispatchGroupsY(int blockCountY, BlockSize blockSize)
         {
-            return (blockSize == AstcEnumValues.Block8x8 || blockSize == AstcEnumValues.Block10x10 || blockSize == AstcEnumValues.Block12x12)
+            return (blockSize == AstcEnumValues.Block6x6
+                || blockSize == AstcEnumValues.Block8x8
+                || blockSize == AstcEnumValues.Block10x10
+                || blockSize == AstcEnumValues.Block12x12)
                 ? (blockCountY + 3) >> 2
                 : (blockCountY + 7) >> 3;
         }
