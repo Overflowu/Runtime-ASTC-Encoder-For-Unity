@@ -1,0 +1,94 @@
+#pragma only_renderers vulkan gles3
+#pragma kernel ClassifyHdrRoute
+#pragma kernel ClassifyHdrEnvironment
+
+#if defined(SHADER_API_VULKAN) || defined(SHADER_API_GLES3)
+Texture2D<float4> _AstcSourceTex;
+uint _AstcSrcWidth;
+uint _AstcSrcHeight;
+uint _AstcMipLevel;
+uint _AstcBlockCountX;
+uint _AstcBlockCountY;
+uint _HdrRouteStripRows;
+
+RWTexture2D<uint> _CommandHdrRouteWrite;
+groupshared uint counts[64];
+
+[numthreads(8, 8, 1)]
+void ClassifyHdrRoute(uint3 thread : SV_GroupThreadID, uint index : SV_GroupIndex)
+{
+    uint2 edge = uint2(_AstcSrcWidth, _AstcSrcHeight) - 1u;
+    uint hits = 0u;
+    [unroll] for (uint part = 0u; part < 4u; ++part)
+    {
+        uint2 sampleIndex = thread.xy + 8u * uint2(part & 1u, part >> 1u);
+        uint2 position = (sampleIndex * edge + edge / 2u) / 16u;
+        float4 texel = _AstcSourceTex.Load(int3(position, _AstcMipLevel));
+        hits += texel.a >= 0.999 && texel.a <= 1.001 && max(texel.r, max(texel.g, texel.b)) >= 8.0 ? 1u : 0u;
+    }
+    counts[index] = hits;
+    GroupMemoryBarrierWithGroupSync();
+
+    if (index < 8u)
+    {
+        uint sum = 0u;
+        [unroll] for (uint row = 0u; row < 8u; ++row)
+            sum += counts[index + row * 8u];
+        counts[index] = sum;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (index == 0u)
+    {
+        uint sum = 0u;
+        [unroll] for (uint column = 0u; column < 8u; ++column)
+            sum += counts[column];
+        bool lightmap = sum >= 32u;
+        _CommandHdrRouteWrite[uint2(0u, 0u)] = (uint)lightmap;
+    }
+}
+
+uint EnvironmentHalfSpan(uint2 block)
+{
+    uint3 low = 0x7bffu, high = 0u;
+    uint2 endpoint = uint2(_AstcSrcWidth, _AstcSrcHeight) - 1u;
+    [unroll] for (uint corner = 0u; corner < 4u; ++corner)
+    {
+        uint2 texel = min(block * 4u + uint2(3u * (corner & 1u), 3u * (corner >> 1u)), endpoint);
+        float3 source = _AstcSourceTex.Load(int3(texel, _AstcMipLevel)).rgb;
+        uint3 code = f32tof16(source > 0.0 ? min(source, 65504.0) : 0.0);
+        low = min(low, code);
+        high = max(high, code);
+    }
+    uint3 span = high - low;
+    return max(span.r, max(span.g, span.b));
+}
+
+groupshared uint environmentVotes[64];
+groupshared uint environmentPartial[8];
+
+[numthreads(8, 8, 1)]
+void ClassifyHdrEnvironment(uint3 thread : SV_GroupThreadID, uint lane : SV_GroupIndex)
+{
+    uint2 blocks = uint2(_AstcBlockCountX, _AstcBlockCountY);
+    uint2 block = min((2u * thread.xy + 1u) * blocks / 16u, blocks - 1u);
+    environmentVotes[lane] = (uint)(EnvironmentHalfSpan(block) > 1200u);
+    GroupMemoryBarrierWithGroupSync();
+    if (lane < 8u)
+    {
+        uint sum = 0u;
+        [unroll] for (uint i = 0u; i < 8u; ++i)
+            sum += environmentVotes[8u * lane + i];
+        environmentPartial[lane] = sum;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (lane == 0u)
+    {
+        uint sum = 0u;
+        [unroll] for (uint i = 0u; i < 8u; ++i)
+            sum += environmentPartial[i];
+        _CommandHdrRouteWrite[uint2(1u, 0u)] = (uint)(sum >= 8u);
+    }
+}
+
+#endif

@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "size": 1024,
+  "source_orientation": "Bottom row first, rows contiguous",
+  "ldr_layout": "RGBA8, source_profile determines linear and sRGB semantics",
+  "hdr_layout": "Little-endian RGBA16F, linear in RGB",
+  "astcenc_version": "5.7.1",
+  "assets": [
+    {"id": "ui-icons", "category": "ui", "source_profile": "srgb", "channels": "RGB", "input_sha256": "b9cdf812ac4f5524cbb90c6b54aa37bf46ca1bd468b2ed380c1e2278e965a7f1"},
+    {"id": "ui-glyphs", "category": "ui", "source_profile": "srgb", "channels": "RGB", "input_sha256": "9c44d94595077ad29cc853da7165c11f1a314023cc8817867b8e2da34e0e1d58"},
+    {"id": "ui-controls", "category": "ui", "source_profile": "srgb", "channels": "RGB", "input_sha256": "640e59c4afaad8872cfbf2468a2cb5d72baa908e747398b390cdb7b7724d5095"},
+    {"id": "gradient-sky", "category": "gradient", "source_profile": "srgb", "channels": "RGB", "input_sha256": "174a065f74ea2523eb28259bead7f6f16a6a5d02d86c441b9c220d1aa0097752"},
+    {"id": "gradient-skin", "category": "gradient", "source_profile": "srgb", "channels": "RGB", "input_sha256": "36cc82df40c83166e0c4bf214cf6f037a9cb3d3bbfa4f4a3a6202ea2fdebf547"},
+    {"id": "gradient-diagonal", "category": "gradient", "source_profile": "srgb", "channels": "RGB", "input_sha256": "3e32b2c8da12e69ad631a6f11dcad8ef3ae11df155e272cab8edfa7c56084c59"},
+    {"id": "alpha-rings", "category": "alpha", "source_profile": "srgb", "channels": "RGBA", "input_sha256": "f175c9e87e78f87441baa8e6b23e31d20ec9a47f4d0253091c441daedd5b21fb"},
+    {"id": "alpha-glass", "category": "alpha", "source_profile": "srgb", "channels": "RGBA", "input_sha256": "1fc6ba66266c6f8f0d4a4ff184dced56a810d6ea058cce2e287425f54e1e7bf6"},
+    {"id": "alpha-leaves", "category": "alpha", "source_profile": "srgb", "channels": "RGBA", "input_sha256": "c2f998284650575129800c9604f794afa222f79be1f841e944a45f9a9e1c0033"},
+    {"id": "normal-bevel", "category": "normal", "source_profile": "linear", "channels": "RGB", "input_sha256": "2776e226cb38805d5576b20be5c15b87627a8981affc7317541f587527909c95"},
+    {"id": "normal-weave", "category": "normal", "source_profile": "linear", "channels": "RGB", "input_sha256": "dc373fb809e573a603dc5ed587b50a3acd1d9aac921faacb0dbc91143cb3b25f"},
+    {"id": "normal-organic", "category": "normal", "source_profile": "linear", "channels": "RGB", "input_sha256": "b76477101f2426993d012277e45d257557aa29ec015526741646417ef0da1451"},
+    {"id": "orm-plates", "category": "orm", "source_profile": "linear", "channels": "RGBA", "input_sha256": "d513b21c43f20af77393607effacb89e0e0981b7b863b26b93127383bc08b02e"},
+    {"id": "orm-weathered", "category": "orm", "source_profile": "linear", "channels": "RGBA", "input_sha256": "92617ee03b33acffbaf894bc16bfb3fe2cd47e44ed6c63508b0161fa0b4d3b4a"},
+    {"id": "orm-maskmap", "category": "orm", "source_profile": "linear", "channels": "RGBA", "input_sha256": "f214db987f564740e42532690f32b06cccbf4db14f442795625066e667f28cee"},
+    {"id": "natural-moss", "category": "natural", "source_profile": "srgb", "channels": "RGB", "path": "Small/LDR-RGB/ldr-rgb-02.png", "source_sha256": "27c1d72940f5cccc6ed449f112fd478ae9e8207ee7ef60b2637cd87259b4469a", "input_sha256": "a253e827ce1827e4db0020c9fd9b0c7770acfb0e4fac5a7f921dacf687e17ff0"},
+    {"id": "natural-wood", "category": "natural", "source_profile": "srgb", "channels": "RGB", "path": "Small/LDR-RGB/ldr-rgb-09.png", "source_sha256": "787cec51553a53d5db4f8d87885090aa0d031cc17744f77bac0be66e639220b0", "input_sha256": "c55e7c60b7fa36e8550159610cb9f4e7960eded67eb12be6328e74eaa391837d"},
+    {"id": "natural-fabric", "category": "natural", "source_profile": "srgb", "channels": "RGB", "path": "Small/LDR-RGB/ldr-rgb-05.png", "source_sha256": "369bb91f4c7777948a68ea3776731d0417ac4edd1c78755a4d8a062f8542b48a", "input_sha256": "2d97245cc2511e2cd46b1fe582e3363ec30bef6418441895ce66d6e3b87c88cf"},
+    {"id": "hdr-arboretum", "category": "hdr", "source_profile": "hdr", "channels": "RGB", "path": "HDRIHaven/HDR-RGB/hdr-rgb-arboretum.hdr", "source_sha256": "41d2b0e294077600a7590fd1407aa14f48616657dd4d51bb8c2358d5965f8b33", "input_sha256": "09da7609a16b46f17f2f5503fbf5ede311b8576f677751b9cedd0441ae515c99"},
+    {"id": "hdr-evening", "category": "hdr", "source_profile": "hdr", "channels": "RGB", "path": "HDRIHaven/HDR-RGB/hdr-rgb-eveningroad.hdr", "source_sha256": "49627ecb64a77e12567c8c3853cb63248a14013fd7553ebffb904f8fd428ffec", "input_sha256": "4ef4a4fff64c7fbbd80aafd585e4bce7ad447f78700b17d21b80f8bb1a8a7ecc"},
+    {"id": "hdr-lightmap", "category": "hdr", "source_profile": "hdr", "channels": "RGB", "input_sha256": "4d16b7cedfb3eaea999c236b90d6a98cab07254177cad9356dceecaaf5a66f16"}
+  ]
+}

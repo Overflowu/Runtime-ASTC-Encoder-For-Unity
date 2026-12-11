@@ -3,6 +3,12 @@
 
 #include "AstcGpuColor.hlsl"
 
+#if defined(SHADER_API_VULKAN) && defined(ASTC_FAST_ONLY) && !defined(ASTC_HDR_VARIANT) && (BLOCK_X == 4) && (BLOCK_Y == 4)
+#define ASTC_FAST4_LOOP [unroll]
+#else
+#define ASTC_FAST4_LOOP [loop]
+#endif
+
 #define ASTC_MODE_LDR_RGB     0u
 #define ASTC_MODE_LDR_RGBA    1u
 #define ASTC_MODE_LDR_NORMAL  2u
@@ -2079,7 +2085,7 @@ uint4 AstcEncodeFastLdr(
     uint4 resultBlock = uint4(0u, 0u, 0u, 0u);
     bool encodedDP = false;
 
-#if ((BLOCK_X == 4) && (BLOCK_Y == 4)) || ((BLOCK_X == 5) && (BLOCK_Y == 5)) || ((BLOCK_X == 8) && (BLOCK_Y == 8))
+#if ((BLOCK_X == 4) && (BLOCK_Y == 4)) || ((BLOCK_X == 5) && (BLOCK_Y == 5) && !defined(SHADER_API_GLES3)) || ((BLOCK_X == 8) && (BLOCK_Y == 8))
     encodedDP = AstcFastTryDualPlaneLdr(
         baseX, baseY, effMode, hasAlpha, useAlphaW, fN, meanP, preMinC, preMaxC,
         c00, c01, c02, c03, c11, c12, c13, c22, c23, c33, resultBlock);
@@ -2093,7 +2099,7 @@ uint4 AstcEncodeFastLdr(
         float4 covB = float4(c02, c12, c22, c23);
         float4 covA = float4(c03, c13, c23, c33);
         float4 axis = ((preMaxC - preMinC) + 1e-4) * mask;
-        [loop] for (uint pit = 0u; pit < 4u; ++pit)
+        ASTC_FAST4_LOOP for (uint pit = 0u; pit < 4u; ++pit)
         {
             float4 nv = float4(dot(covR, axis), dot(covG, axis), dot(covB, axis), dot(covA, axis));
             float nlSq = dot(nv, nv);
@@ -2105,9 +2111,9 @@ uint4 AstcEncodeFastLdr(
 #if (BLOCK_X == 4) && (BLOCK_Y == 4)
         // 4x4 1P: quantize endpoints first (Q16/Q8 have fine weights), then direct SWAR projection
         float minT = 1e30, maxT = -1e30;
-        [loop] for (uint y2 = 0u; y2 < 4u; ++y2)
+        ASTC_FAST4_LOOP for (uint y2 = 0u; y2 < 4u; ++y2)
         {
-            [loop] for (uint x2 = 0u; x2 < 4u; ++x2)
+            ASTC_FAST4_LOOP for (uint x2 = 0u; x2 < 4u; ++x2)
             {
                 float imp;
                 float4 p = AstcFetchWorkingPixel(baseX, baseY, x2, y2, effMode, imp);
@@ -2124,10 +2130,10 @@ uint4 AstcEncodeFastLdr(
         float4 dir = (uq1 - uq0) * mask;
         float invD = 1.0 / max(dot(dir, dir), 1e-6);
         uint w0 = 0u, w1 = 0u;
-        [loop] for (uint y3 = 0u; y3 < 4u; ++y3)
+        ASTC_FAST4_LOOP for (uint y3 = 0u; y3 < 4u; ++y3)
         {
             uint rowOff = y3 * 4u;
-            [loop] for (uint x3 = 0u; x3 < 4u; ++x3)
+            ASTC_FAST4_LOOP for (uint x3 = 0u; x3 < 4u; ++x3)
             {
                 float imp;
                 float4 p = AstcFetchWorkingPixel(baseX, baseY, x3, y3, effMode, imp);
@@ -2152,8 +2158,10 @@ uint4 AstcEncodeFastLdr(
         AstcPack1PHeaderAndEndpoints(resultBlock, hasAlpha ? 0x053u : 0x242u, hasAlpha, ASTC_QUANT_192);
 
 #elif (BLOCK_X == 5) && (BLOCK_Y == 5)
-        // Conditional exact 2-Partition 5x5 Q2 (0x0E1, 25 1-bit weights, epQ 24, CEM 13/12) for high off-axis variance RGBA blocks
         bool encoded2P = false;
+#if !defined(SHADER_API_GLES3)
+        // Keep GLES on the 1P path: Adreno rejects the 5x5 Fast kernel with the extra searches.
+        // Conditional 2-Partition 5x5 Q2 (0x0E1) for high off-axis variance RGBA blocks.
         float eig4 = dot(axis, float4(dot(covR, axis), dot(covG, axis), dot(covB, axis), dot(covA, axis)));
         float offAxisVar = max(0.0, (c00 + c11 + c22 + (hasAlpha ? c33 : 0.0)) - eig4);
         if (hasAlpha && !useAlphaW && offAxisVar > 500.0)
@@ -2248,6 +2256,7 @@ uint4 AstcEncodeFastLdr(
             }
         }
 
+#endif
         if (!encoded2P)
         {
             // 5x5 1P: 5x5 Q4 (0x0E2, epQ 256/192) or high-span RGB 5x5 Q8 (0x0F3, epQ 64) + LS endpoints
@@ -2328,32 +2337,13 @@ uint4 AstcEncodeFastLdr(
         }
 
 #elif (BLOCK_X == 6) && (BLOCK_Y == 6)
-        // 6x6 3-Pass LDR Fast: precompute deflated 2nd eigenvector before Pass 2 when 2P is eligible,
-        // cache dot(p, ax2) as unsigned biased uint16 in g_AstcGrid[0..17].z during Pass 2 (eliminating 2P-Pass-A texture reads).
+        // 6x6 3-Pass LDR Fast: find an exact partition before computing a second PCA axis.
         float totalVar = c00 + c11 + c22 + c33;
         float eigVal = max(0.0, dot(axis, float4(dot(covR, axis), dot(covG, axis), dot(covB, axis), dot(covA, axis))));
         float offAxisVar = max(0.0, totalVar - eigVal);
         bool try2P = hasAlpha && !useAlphaW && (offAxisVar > 600.0);
 
-        float4 ax2 = 0.0;
-        if (try2P)
-        {
-            float4 dR = covR - axis * (eigVal * axis.x);
-            float4 dG = covG - axis * (eigVal * axis.y);
-            float4 dB = covB - axis * (eigVal * axis.z);
-            float4 dA = covA - axis * (eigVal * axis.w);
-            ax2 = float4(max(dR.x, 0.0) + 1e-4, max(dG.y, 0.0) + 1e-4, max(dB.z, 0.0) + 1e-4, max(dA.w, 0.0) + 1e-4);
-            [loop] for (uint pit2 = 0u; pit2 < 2u; ++pit2)
-            {
-                float4 nv = float4(dot(dR, ax2), dot(dG, ax2), dot(dB, ax2), dot(dA, ax2));
-                float nlSq = dot(nv, nv);
-                if (nlSq > 1e-12) ax2 = nv * rsqrt(nlSq);
-            }
-            if ((ax2.x + ax2.y + ax2.z) < 0.0) ax2 = -ax2;
-            [loop] for (uint ci = 0u; ci < 18u; ++ci) g_AstcGrid[ci].z = 0u;
-        }
-
-        // Pass 2: minT, maxT along PCA axis + 36-bit signMask (+ cached ax2 projections when try2P)
+        // Pass 2: projection range along the first PCA axis and a 36-bit partition mask.
         float minT = 1e9, maxT = -1e9;
         uint signLo = 0u, signHi = 0u;
         [loop] for (uint y2 = 0u; y2 < 6u; ++y2)
@@ -2367,15 +2357,10 @@ uint4 AstcEncodeFastLdr(
                 minT = min(minT, t);
                 maxT = max(maxT, t);
                 uint idx = rowOff + x2;
-                if (t >= 0.0)
+                if (try2P && t >= 0.0)
                 {
                     if (idx < 32u) signLo |= (1u << idx);
                     else           signHi |= (1u << (idx - 32u));
-                }
-                if (try2P)
-                {
-                    uint q16 = (uint)clamp(floor(dot(p, ax2) * 32.0 + 32768.5), 0.0, 65535.0);
-                    g_AstcGrid[idx >> 1u].z |= (q16 << ((idx & 1u) * 16u));
                 }
             }
         }
@@ -2384,20 +2369,34 @@ uint4 AstcEncodeFastLdr(
         bool encoded2P = false;
         if (try2P)
         {
-            uint bestSeedIdx = 0u;
-            uint bestHam = 99u;
+            uint bestSeedIdx = 16u;
             [loop] for (uint si = 0u; si < 16u; ++si)
             {
-                uint3 pm = kAstc6x6PartTable[si];
-                uint h1 = countbits(pm.x ^ signLo) + countbits((pm.y ^ signHi) & 0xFu);
-                uint h = min(h1, 36u - h1);
-                if (h < bestHam) { bestHam = h; bestSeedIdx = si; }
+                uint2 difference = (kAstc6x6PartTable[si].xy ^ uint2(signLo, signHi)) & uint2(0xffffffffu, 0xfu);
+                if (all(difference == 0u) || all(difference == uint2(0xffffffffu, 0xfu)))
+                {
+                    bestSeedIdx = si;
+                    break;
+                }
             }
 
-            if (bestHam == 0u)
+            if (bestSeedIdx < 16u)
             {
                 uint3 pm = kAstc6x6PartTable[bestSeedIdx];
-                // Scatter 36 cached ax2 projections from g_AstcGrid[0..17].z into 25 5x5 cells in g_AstcGrid[0..24].xy (zero texture reads)
+                float4 dR = covR - axis * (eigVal * axis.x);
+                float4 dG = covG - axis * (eigVal * axis.y);
+                float4 dB = covB - axis * (eigVal * axis.z);
+                float4 dA = covA - axis * (eigVal * axis.w);
+                float4 ax2 = max(float4(dR.x, dG.y, dB.z, dA.w), 0.0) + 1e-4;
+                [unroll] for (uint pit2 = 0u; pit2 < 2u; ++pit2)
+                {
+                    float4 next = float4(dot(dR, ax2), dot(dG, ax2), dot(dB, ax2), dot(dA, ax2));
+                    float lengthSquared = dot(next, next);
+                    if (lengthSquared > 1e-12) ax2 = next * rsqrt(lengthSquared);
+                }
+                if ((ax2.x + ax2.y + ax2.z) < 0.0) ax2 = -ax2;
+
+                // Scatter the secondary projections from the existing pixel cache into the 5x5 grid.
                 [loop] for (uint ci = 0u; ci < 25u; ++ci)
                 {
                     g_AstcGrid[ci].x = asuint(0.0);
@@ -2417,9 +2416,10 @@ uint4 AstcEncodeFastLdr(
                         uint gx = is + ((fs >= 8u && is < 4u) ? 1u : 0u);
                         uint idx = rowOff + xa;
                         uint k = gy5 + gx;
-                        uint pk = g_AstcGrid[idx >> 1u].z;
-                        uint h16 = ((idx & 1u) == 0u) ? (pk & 0xFFFFu) : (pk >> 16u);
-                        float t = ((float)h16 - 32768.0) * (1.0 / 32.0);
+                        float imp;
+                        float4 pixel = AstcFetchWorkingPixel(baseX, baseY, xa, ya, effMode, imp);
+                        float quantized = clamp(floor(dot(pixel, ax2) * 32.0 + 32768.5), 0.0, 65535.0);
+                        float t = (quantized - 32768.0) * (1.0 / 32.0);
                         g_AstcGrid[k].x = asuint(asfloat(g_AstcGrid[k].x) + t);
                         uint pt = (idx < 32u) ? ((pm.x >> idx) & 1u) : ((pm.y >> (idx - 32u)) & 1u);
                         if (pt == 0u) { p0Sum += t; n0 += 1.0; g_AstcGrid[k].y += 1u; }
@@ -3245,6 +3245,12 @@ uint AstcSelectBestSeed2P(uint baseX, uint baseY, uint effMode)
 
 #endif // !ASTC_FAST_ONLY
 
+#if defined(ASTC_EXACT_NARROW_RGB) && defined(SHADER_API_GLES3)
+#include "AstcGpuExactRgb.hlsl"
+#endif
+
+#include "AstcGpuExactGrayAlpha.hlsl"
+
 // Main per-block ASTC encoder entrypoint.
 uint4 AstcEncodeBlock(uint blockXIdx, uint blockYIdx)
 {
@@ -3280,11 +3286,11 @@ uint4 AstcEncodeBlock(uint blockXIdx, uint blockYIdx)
     float2 cov2 = 0.0;
 #endif
 
-    [loop] for (uint y = 0u; y < BLOCK_Y; ++y)
+    ASTC_FAST4_LOOP for (uint y = 0u; y < BLOCK_Y; ++y)
     {
         uint py = min(baseY + y, _AstcSrcHeight - 1u);
         uint rowOff = y * BLOCK_X;
-        [loop] for (uint x = 0u; x < BLOCK_X; ++x)
+        ASTC_FAST4_LOOP for (uint x = 0u; x < BLOCK_X; ++x)
         {
             uint px = min(baseX + x, _AstcSrcWidth - 1u);
             float4 raw = _AstcSourceTex.Load(int3(px, py, _AstcMipLevel));
@@ -3357,6 +3363,24 @@ uint4 AstcEncodeBlock(uint blockXIdx, uint blockYIdx)
         }
     }
 
+#if defined(ASTC_EXACT_NARROW_RGB) && defined(SHADER_API_GLES3)
+    // A block that reproduces every 8-bit input texel needs no further search.
+    if (!isVoid && effMode == ASTC_EFF_LDR_RGB && _AstcIsSRGB == 0u)
+    {
+        uint4 exactBlock;
+        if (AstcTryExactNarrowRgb(min8.rgb, max8.rgb, exactBlock))
+            return exactBlock;
+    }
+#endif
+#if BLOCK_X == 4 && BLOCK_Y == 4
+    if (effMode == ASTC_EFF_LDR_RGBA && !isVoid && _AstcIsSRGB == 0u &&
+        all(min8.rgb == max8.rgb) && min8.r == min8.g && min8.g == min8.b)
+    {
+        uint4 exactAlpha;
+        if (AstcTryExactGrayAlpha(min8.r, min8.a, max8.a, g_AstcPackedBlock, exactAlpha))
+            return exactAlpha;
+    }
+#endif
     if (!isVoid)
     {
         preMeanP = sumP / max(sumW, 1e-6);
@@ -3647,7 +3671,9 @@ uint4 AstcEncodeBlock(uint blockXIdx, uint blockYIdx)
                     }
                     else
                     {
-#if BLOCK_X >= 6
+#if (BLOCK_X == 6) && (BLOCK_Y == 6) && !defined(ASTC_HDR_VARIANT)
+                        candCount = 10u;
+#elif BLOCK_X >= 6
                         candCount = 8u;
 #elif BLOCK_X >= 5
                         candCount = 5u;
@@ -3787,7 +3813,13 @@ uint4 AstcEncodeBlock(uint blockXIdx, uint blockYIdx)
 #if BLOCK_X >= 6
                         else if (ci == 4u) { bm = 0x0F2u; gw = 5u; gh = 5u; wQ = ASTC_QUANT_5;  epQ = ASTC_QUANT_80;  }
                         else if (ci == 5u) { bm = 0x114u; gw = 6u; gh = 6u; wQ = ASTC_QUANT_3;  epQ = ASTC_QUANT_96;  }
+#if (BLOCK_X == 6) && (BLOCK_Y == 6) && !defined(ASTC_HDR_VARIANT)
+                        else if (ci == 6u) { bm = 0x108u; gw = 6u; gh = 6u; wQ = ASTC_QUANT_4;  epQ = ASTC_QUANT_24; }
+                        else if (ci == 7u) { bm = 0x118u; gw = 6u; gh = 6u; wQ = ASTC_QUANT_5;  epQ = ASTC_QUANT_10; }
+                        else if (ci == 8u) { bm = 0x142u; gw = 6u; gh = 4u; wQ = ASTC_QUANT_4;  epQ = ASTC_QUANT_192; }
+#else
                         else if (ci == 6u) { bm = 0x142u; gw = 6u; gh = 4u; wQ = ASTC_QUANT_4;  epQ = ASTC_QUANT_192; }
+#endif
                         else               { bm = 0x04Eu; gw = 4u; gh = 6u; wQ = ASTC_QUANT_4;  epQ = ASTC_QUANT_192; }
 #else
                         else               { bm = 0x0F2u; gw = 5u; gh = 5u; wQ = ASTC_QUANT_5;  epQ = ASTC_QUANT_80;  }
@@ -3843,6 +3875,10 @@ uint4 AstcEncodeBlock(uint blockXIdx, uint blockYIdx)
                     bm = cfg.x; gw = cfg.y; gh = cfg.y; wQ = cfg.z; epQ = cfg.w;
                 }
 #endif
+
+                // ASTC weight grids must fit the block footprint and the per-thread grid array.
+                if (gw > BLOCK_X || gh > BLOCK_Y || gw * gh > ASTC_MAX_GRID)
+                    continue;
 
                 if (gw != cachedGW || gh != cachedGH)
                 {
@@ -3909,5 +3945,7 @@ uint4 AstcEncodeBlock(uint blockXIdx, uint blockYIdx)
     }
     return resultBlock;
 }
+
+#undef ASTC_FAST4_LOOP
 
 #endif // ASTC_GPU_CORE_HLSL

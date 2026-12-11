@@ -298,14 +298,51 @@ uint AstcUnquantizeWeight(uint v, uint q)
     return T;
 }
 
+#if defined(ASTC_DIRECT_ENDPOINT_RANK)
+// Each bit encodes nearestRank(c) - round(c * (range-1) / 255) for a lower-half input c.
+// Upper-half codes toggle bit zero and their decoded bytes are complemented. Both
+// operations preserve the original nearest-candidate tie break.
+static const uint4 kAstcEndpointRankCorrection[15] =
+{
+    uint4(0u, 0u, 0u, 0u),                                 // Q6
+    uint4(0u, 0u, 0u, 0u),                                 // Q8 (unused)
+    uint4(0u, 0u, 0u, 0x00000008u),                       // Q10
+    uint4(0u, 0u, 0x00020000u, 0u),                       // Q12
+    uint4(0u, 0u, 0u, 0u),                                 // Q16 (unused)
+    uint4(0u, 0u, 0u, 0u),                                 // Q20
+    uint4(0u, 0u, 0x40080100u, 0x00100200u),              // Q24
+    uint4(0u, 0u, 0u, 0u),                                 // Q32 (unused)
+    uint4(0u, 0x40020000u, 0x01000800u, 0x00040020u),     // Q40
+    uint4(0u, 0x00004000u, 0x00100000u, 0x04008000u),     // Q48
+    uint4(0u, 0u, 0u, 0u),                                 // Q64 (unused)
+    uint4(0x01000100u, 0x00240020u, 0x80048004u, 0x12009000u), // Q80
+    uint4(0x10101010u, 0x80800000u, 0u, 0x04040400u),     // Q96
+    uint4(0u, 0u, 0u, 0u),                                 // Q128 (unused)
+    uint4(0x10101010u, 0x10101010u, 0x12101010u, 0x12121212u)  // Q160
+};
+#endif
+
 // Quantizes an 8-bit endpoint value c8 in [0, 255] to the exact nearest BISE code for quant mode q.
 // When min128 is true, constrains the unquantized value to >= 128 (HDR modeval/majcomp == 3 direct endpoints).
 uint AstcQuantizeColorRange(uint c8, uint q, bool min128, out uint unquantOut)
 {
+    if (min128) c8 = max(c8, 128u);
+    if (q == ASTC_QUANT_192)
+    {
+        // The lower half contains 4*m + {0, 1, 2}. Fold the upper half
+        // and round the missing value down to match the general path's ties.
+        uint upper = c8 >> 7u;
+        uint mirror = upper * 255u;
+        uint lower = c8 ^ mirror;
+        uint group = lower >> 2u;
+        uint trit = min(lower & 3u, 2u);
+        unquantOut = ((group << 2u) | trit) ^ mirror;
+        return (trit << 6u) | (group << 1u) | upper;
+    }
+
     unquantOut = 0u;
     uint rangeVal, b, t, qu;
     AstcGetQuantParams(q, rangeVal, b, t, qu);
-    if (min128) c8 = max(c8, 128u);
 
     uint resultCode;
     if (q == ASTC_QUANT_256)
@@ -334,6 +371,20 @@ uint AstcQuantizeColorRange(uint c8, uint q, bool min128, out uint unquantOut)
         }
         else
         {
+#if defined(ASTC_DIRECT_ENDPOINT_RANK)
+            if (q >= ASTC_QUANT_6 && q <= ASTC_QUANT_160)
+            {
+                uint upper = c8 >> 7u;
+                uint folded = c8 ^ (upper * 255u);
+                uint scaled = folded * (rangeVal - 1u) + 127u;
+                uint rank = (scaled + 1u + (scaled >> 8u)) >> 8u;
+                uint mask = kAstcEndpointRankCorrection[q - ASTC_QUANT_6][folded >> 5u];
+                rank += (mask >> (folded & 31u)) & 1u;
+                uint code = AstcLinearToCode(rank, q) | upper;
+                unquantOut = AstcUnquantizeColor(code, q);
+                return code;
+            }
+#endif
             uint bestCode = 0u;
             uint bestUq = 0u;
             int bestErr = 10000;
@@ -462,14 +513,16 @@ uint AstcQuantizeWeight(float w01, uint q, out uint unquantOut)
 // Writes up to 24 bits into a 128-bit block (little-endian uint4), branchless.
 void AstcWriteBits128(inout uint4 blk, uint bitPos, uint numBits, uint val)
 {
-    uint mask = (numBits == 0u) ? 0u : ((numBits >= 32u) ? 0xFFFFFFFFu : ((1u << numBits) - 1u));
+    uint mask = (numBits >= 32u) ? 0xFFFFFFFFu : ((1u << (numBits & 31u)) - 1u);
     val &= mask;
 
     uint wordIdx = bitPos >> 5u;
     uint bitOff = bitPos & 31u;
 
     uint lo = val << bitOff;
-    uint hi = (bitOff > 0u && (bitOff + numBits > 32u)) ? (val >> (32u - bitOff)) : 0u;
+    // Shader translators can evaluate shifts on both sides of the select.
+    uint carryShift = (32u - bitOff) & 31u;
+    uint hi = (bitOff > 0u && (bitOff + numBits > 32u)) ? (val >> carryShift) : 0u;
 
     blk.x |= (wordIdx == 0u) ? lo : 0u;
     blk.y |= ((wordIdx == 1u) ? lo : 0u) | ((wordIdx == 0u) ? hi : 0u);

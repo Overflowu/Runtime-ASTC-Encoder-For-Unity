@@ -1,0 +1,785 @@
+#pragma kernel EncodeFast
+#pragma kernel EncodeFastQ5 ASTC_NORMAL_FAST_Q5
+#pragma kernel EncodeMed ASTC_NORMAL_MEDIUM
+#pragma kernel EncodeFull ASTC_NORMAL_THOROUGH
+#pragma kernel EncodeMedAligned ASTC_NORMAL_MEDIUM ASTC_NORMAL_COVER_Q5 ASTC_NORMAL_BOUNDED_FIRST
+#pragma kernel EncodeMedGather ASTC_NORMAL_MEDIUM ASTC_NORMAL_COVER_Q5 ASTC_NORMAL_BOUNDED_FIRST ASTC_NORMAL_GATHER
+#pragma kernel EncodeFullAligned ASTC_NORMAL_THOROUGH ASTC_NORMAL_COVER_Q5
+#pragma kernel EncodeFullAlignedMoments ASTC_NORMAL_THOROUGH ASTC_NORMAL_COVER_Q5 ASTC_NORMAL_ALIGNED_MOMENTS
+#pragma kernel EncodeFullGenerated ASTC_NORMAL_THOROUGH ASTC_NORMAL_GENERATED_AFFINE
+#pragma kernel EncodeFullGeneratedAligned ASTC_NORMAL_THOROUGH ASTC_NORMAL_COVER_Q5 ASTC_NORMAL_GENERATED_AFFINE
+
+#define BLOCK_X 4
+#define BLOCK_Y 4
+
+Texture2D<float4> _AstcSourceTex;
+#if defined(ASTC_NORMAL_GATHER) && defined(SHADER_API_VULKAN)
+SamplerState sampler_PointClamp;
+float4 _NormalGatherInvSize;
+#endif
+RWTexture2D<uint4> _AstcDestTex;
+uint _AstcSrcWidth;
+uint _AstcSrcHeight;
+uint _AstcMipLevel;
+uint _AstcBlockCountX;
+uint _AstcBlockCountY;
+
+#include "../Gpu/Shaders/AstcGpuBise.hlsl"
+
+uint2 AstcNormalRanks(float2 pixels, float2 low, float2 scale, float2 bias, uint limit)
+{
+    return (uint2)clamp((pixels - low + bias) * scale + 0.5, 0.0, (float)limit);
+}
+
+uint2 AstcNormalQ6Codes(uint2 ranks)
+{
+    uint2 reflected = min(ranks, 5u - ranks);
+    return (reflected << 1u) | (uint2)(ranks != reflected);
+}
+
+uint4 AstcNormalPackQ5(uint codes[32])
+{
+    uint4 weights = 0u;
+    [unroll] for (uint group = 0u; group < 10u; ++group)
+    {
+        uint i = 3u * group;
+        uint packed = AstcPack3Quints(codes[i], codes[i+1u], codes[i+2u]);
+        AstcWriteBits128(weights, 7u * group, 7u, packed);
+    }
+
+    uint tail = AstcPack3Quints(codes[30], codes[31], 0u);
+    AstcWriteBits128(weights, 70u, 5u, tail);
+    return AstcReverse128(weights);
+}
+
+uint4 AstcNormalPackFullGridQ5(uint2 low, uint2 high, uint codes[32])
+{
+    // CEM 4 stores G as luminance and R in the alpha plane.
+    uint4 result = AstcNormalPackQ5(codes);
+    result.x |= 0x8452u | (low.x << 17u) | (high.x << 25u);
+    result.y |= (high.x >> 7u) | (low.y << 1u) | (high.y << 9u) | (3u << 19u);
+    return result;
+}
+
+uint4 AstcNormalPackQ6(uint codes[32])
+{
+    uint4 weights = 0u;
+    [unroll] for (uint group = 0u; group < 6u; ++group)
+    {
+        uint i = 5u * group;
+        uint a = codes[i], b = codes[i+1u], c = codes[i+2u], d = codes[i+3u], e = codes[i+4u];
+        uint trits = AstcPack5Trits(a >> 1u, b >> 1u, c >> 1u, d >> 1u, e >> 1u);
+        uint packed = (a & 1u) | ((trits & 3u) << 1u)
+                    | ((b & 1u) << 3u) | (((trits >> 2u) & 3u) << 4u)
+                    | ((c & 1u) << 6u) | (((trits >> 4u) & 1u) << 7u)
+                    | ((d & 1u) << 8u) | (((trits >> 5u) & 3u) << 9u)
+                    | ((e & 1u) << 11u) | ((trits >> 7u) << 12u);
+        AstcWriteBits128(weights, 13u * group, 13u, packed);
+    }
+
+    uint a = codes[30], b = codes[31];
+    uint trits = AstcPack5Trits(a >> 1u, b >> 1u, 0u, 0u, 0u);
+    uint tail = (a & 1u) | ((trits & 3u) << 1u)
+              | ((b & 1u) << 3u) | (((trits >> 2u) & 3u) << 4u);
+    AstcWriteBits128(weights, 78u, 6u, tail);
+    return AstcReverse128(weights);
+}
+
+float2 AstcNormalQ64Decoded(uint2 code)
+{
+    return (float2)((code << 2u) | (code >> 4u));
+}
+
+uint2 AstcNormalQ64Code(float2 value)
+{
+    return (uint2)floor(saturate(value / 255.0) * 63.0 + 0.5);
+}
+
+uint2 AstcNormalWeightBytes(uint2 ranks, bool q6)
+{
+    if (!q6)
+        return ranks << 4u;
+    uint2 reflected = min(ranks, 5u - ranks);
+    uint2 weights = (reflected * 50u) >> 2u;
+    return (ranks == reflected) ? weights : 64u - weights;
+}
+
+uint2 AstcNormalDecode(uint2 lo, uint2 hi, uint2 ranks, bool q6)
+{
+    uint2 w = AstcNormalWeightBytes(ranks, q6);
+    return ((lo * (64u - w) + hi * w) * 257u + 32u) >> 14u;
+}
+
+uint2 AstcNormalSquaredError(uint2 value, uint2 decoded)
+{
+    int2 delta = (int2)value - (int2)decoded;
+    return (uint2)(delta * delta);
+}
+
+uint4 AstcNormalEncodeFullGrid(float2 pixels[16], uint2 extent, float2 low, float2 high,
+                              float2 bias, float2 sum, bool useQ6, out uint2 error)
+{
+    uint limit = useQ6 ? 5u : 4u;
+#if !defined(ASTC_NORMAL_FAST_Q5)
+    float2 scale = float(limit) / max(high - low, 1.0);
+    float2 weightSum = 0.0;
+    float2 squaredWeightSum = 0.0;
+    float2 weightedPixels = 0.0;
+    [loop] for (uint i = 0u; i < 16u; ++i)
+    {
+        uint2 ranks = AstcNormalRanks(pixels[i], low, scale, bias, limit);
+        float2 weight = float2(AstcNormalWeightBytes(ranks, useQ6)) / 64.0;
+        weightSum += weight;
+        squaredWeightSum += weight * weight;
+        weightedPixels += weight * pixels[i];
+    }
+
+    float2 determinant = 16.0 * squaredWeightSum - weightSum * weightSum;
+    float2 direction = (16.0 * weightedPixels - weightSum * sum) / max(determinant, 1e-5);
+    low = (sum - direction * weightSum) / 16.0;
+    high = low + direction;
+#endif
+
+    uint2 storedLow, storedHigh, decodedLow, decodedHigh;
+    if (useQ6)
+    {
+        storedLow = AstcNormalQ64Code(low);
+        storedHigh = AstcNormalQ64Code(high);
+        decodedLow = (uint2)AstcNormalQ64Decoded(storedLow);
+        decodedHigh = (uint2)AstcNormalQ64Decoded(storedHigh);
+    }
+    else
+    {
+        storedLow = (uint2)floor(clamp(low, 0.0, 255.0) + 0.5);
+        storedHigh = (uint2)floor(clamp(high, 0.0, 255.0) + 0.5);
+        decodedLow = storedLow;
+        decodedHigh = storedHigh;
+    }
+
+    float2 rankScale = float(limit) / max(float2(decodedHigh) - float2(decodedLow), 1.0);
+    uint weightCodes[32];
+    error = 0u;
+    [unroll] for (uint i = 0u; i < 16u; ++i)
+    {
+        uint2 ranks = AstcNormalRanks(pixels[i], float2(decodedLow), rankScale, bias, limit);
+        uint2 codes = useQ6 ? AstcNormalQ6Codes(ranks) : ranks;
+        weightCodes[2u * i] = codes.x;
+        weightCodes[2u * i + 1u] = codes.y;
+#if defined(ASTC_NORMAL_MEDIUM) || defined(ASTC_NORMAL_THOROUGH)
+        if ((i & 3u) < extent.x && (i >> 2u) < extent.y)
+        {
+            uint2 decoded = AstcNormalDecode(decodedLow, decodedHigh, ranks, useQ6);
+            error += AstcNormalSquaredError((uint2)pixels[i], decoded);
+        }
+#endif
+    }
+
+    if (!useQ6)
+        return AstcNormalPackFullGridQ5(storedLow, storedHigh, weightCodes);
+
+    uint4 result = AstcNormalPackQ6(weightCodes);
+    result.x |= 0x8443u | (storedLow.x << 17u) | (storedHigh.x << 23u) | (storedLow.y << 29u);
+    result.y |= (storedLow.y >> 3u) | (storedHigh.y << 3u) | (3u << 10u);
+    return result;
+}
+
+#if defined(ASTC_NORMAL_COVER_Q5)
+uint AstcNormalBoundedQ5Error(float2 pixels[16], uint2 low, uint2 high, float2 scale, float2 bias, uint limit)
+{
+    // With Q5 weights, the exact byte decoder reduces to one integer multiply-add and shift.
+    uint2 origin = low * (4u * 257u) + 2u;
+    uint2 step = (high - low) * 257u;
+    uint error = 0u;
+    [unroll] for (uint section = 0u; section < 2u; ++section)
+    {
+        [unroll] for (uint offset = 0u; offset < 8u; ++offset)
+        {
+            uint index = section * 8u + offset;
+            uint2 rank = AstcNormalRanks(pixels[index], (float2)low, scale, bias, 4u);
+            uint2 squared = AstcNormalSquaredError((uint2)pixels[index], (origin + step * rank) >> 10u);
+            error += squared.x + squared.y;
+        }
+        if (error >= limit)
+            return error;
+    }
+    return error;
+}
+
+void AstcNormalTryBoundedQ5(float2 pixels[16], float2 low, float2 high, float2 bias,
+                           inout uint bestTotal, inout uint4 result)
+{
+    uint2 lowBytes = (uint2)low;
+    uint2 highBytes = (uint2)high;
+    float2 scale = 4.0 / max(high - low, 1.0);
+    uint error = AstcNormalBoundedQ5Error(pixels, lowBytes, highBytes, scale, bias, bestTotal);
+    if (error >= bestTotal)
+        return;
+
+    uint codes[32];
+    [unroll] for (uint index = 0u; index < 16u; ++index)
+    {
+        uint2 rank = AstcNormalRanks(pixels[index], low, scale, bias, 4u);
+        codes[index * 2u] = rank.x;
+        codes[index * 2u + 1u] = rank.y;
+    }
+    result = AstcNormalPackFullGridQ5(lowBytes, highBytes, codes);
+    bestTotal = error;
+}
+#endif
+
+void AstcNormalBuild3x3(float2 pixels[16], out float2 grid[9], out float2 low, out float2 high)
+{
+    // Pseudoinverse of the 1D infill with texel coordinates 0, 11, 21, 32.
+    const float4 fit0 = float4(537, 80, -80, 25) / 562.0;
+    const float4 fit1 = float4(-5, 16, 16, -5) / 22.0;
+    const float4 fit2 = fit0.wzyx;
+    float2 rows[12];
+    [unroll] for (uint y = 0u; y < 4u; ++y)
+    {
+        float2 a = pixels[4u*y], b = pixels[4u*y+1u];
+        float2 c = pixels[4u*y+2u], d = pixels[4u*y+3u];
+        rows[3u*y] = fit0.x*a + fit0.y*b + fit0.z*c + fit0.w*d;
+        rows[3u*y+1u] = fit1.x*a + fit1.y*b + fit1.z*c + fit1.w*d;
+        rows[3u*y+2u] = fit2.x*a + fit2.y*b + fit2.z*c + fit2.w*d;
+    }
+    low = 255.0;
+    high = 0.0;
+    [unroll] for (uint x = 0u; x < 3u; ++x)
+    {
+        float2 a = rows[x], b = rows[x+3u], c = rows[x+6u], d = rows[x+9u];
+        grid[x] = clamp(fit0.x*a + fit0.y*b + fit0.z*c + fit0.w*d, 0.0, 255.0);
+        grid[x+3u] = clamp(fit1.x*a + fit1.y*b + fit1.z*c + fit1.w*d, 0.0, 255.0);
+        grid[x+6u] = clamp(fit2.x*a + fit2.y*b + fit2.z*c + fit2.w*d, 0.0, 255.0);
+        low = min(low, min(grid[x], min(grid[x+3u], grid[x+6u])));
+        high = max(high, max(grid[x], max(grid[x+3u], grid[x+6u])));
+    }
+}
+
+uint2 AstcNormalCodeQ192(float2 color, out uint2 decoded)
+{
+    uint2 value = (uint2)floor(clamp(color, 0.0, 255.0) + 0.5);
+    uint2 sign = value >> 7u;
+    uint2 mirror = sign * 255u;
+    uint2 folded = value ^ mirror;
+    uint2 trit = min(folded & 3u, 2u);
+    decoded = ((folded & ~3u) | trit) ^ mirror;
+    return (trit << 6u) | ((folded >> 2u) << 1u) | sign;
+}
+
+uint2 AstcNormal3x3Weight(uint2 grid[9], uint k)
+{
+    uint2 tc = uint2(k & 3u, k >> 2u);
+    uint2 scaled = (682u * tc + 32u) >> 6u;
+    uint2 coord = scaled >> 4u;
+    uint2 f = scaled & 15u;
+    uint w11 = (f.x*f.y + 8u) >> 4u;
+    uint w10 = f.y - w11;
+    uint w01 = f.x - w11;
+    uint w00 = 16u - f.x - f.y + w11;
+    uint x1 = min(coord.x + 1u, 2u);
+    uint y1 = min(coord.y + 1u, 2u);
+    uint2 weighted = grid[3u*coord.y + coord.x] * w00 + grid[3u*coord.y + x1] * w01
+                   + grid[3u*y1 + coord.x] * w10 + grid[3u*y1 + x1] * w11;
+    return (weighted + 8u) >> 4u;
+}
+
+#if defined(ASTC_NORMAL_BOUNDED_FIRST) || (defined(SHADER_API_GLES3) && defined(ASTC_NORMAL_COVER_Q5) && defined(ASTC_NORMAL_THOROUGH))
+#define ASTC_NORMAL_STATIC_SPARSE
+uint2 AstcNormalQ20Quantize(float2 weight, out uint2 decoded)
+{
+    float2 target = weight * 64.0;
+    bool2 upper = target >= 32.0;
+    float2 folded = min(target, 64.0 - target);
+    // The generic estimate favors the outside endpoint on every midpoint tie.
+    bool2 high = folded > 14.5;
+    bool2 pair = folded > (high ? 21.0 : 4.5);
+    float2 first = high ? (pair ? 24.5 : 17.5) : (pair ? 7.5 : 1.5);
+    float2 second = high ? (pair ? 27.5 : 32.0) : (pair ? 11.0 : 32.0);
+    uint2 rank = uint2(high) * 5u + uint2(pair) * 2u + uint2(folded > first) + uint2(folded > second);
+    uint2 uq = 3u * rank + uint2(rank >= 4u) + uint2(rank >= 7u);
+    decoded = upper ? 64u - uq : uq;
+    return ((rank << 2u) - 18u * uint2(rank >= 5u)) | uint2(upper);
+}
+
+uint2 AstcNormalQ16Quantize(float2 weight, out uint2 decoded)
+{
+    float2 target = weight * 64.0;
+    bool2 upper = target >= 32.0;
+    float2 folded = min(target, 64.0 - target);
+    bool2 highGroup = folded > 14.5;
+    float2 middle = lerp(6.0, 23.0, float2(highGroup));
+    bool2 highPair = folded > middle;
+    float2 edge = middle - 4.0 + 8.0 * float2(highPair);
+    uint2 rank = (uint2(highGroup) << 2u) | (uint2(highPair) << 1u) | uint2(folded > edge);
+    rank ^= uint2(upper) * 15u;
+    decoded = (rank << 2u) | (rank >> 2u);
+    decoded += uint2(decoded > 32u);
+    return rank;
+}
+
+uint AstcNormalPackWeightQuints(uint a, uint b, uint c)
+{
+    uint quint = AstcPack3Quints(a >> 2u, b >> 2u, c >> 2u);
+    return (a & 3u) | ((quint & 7u) << 2u) | ((b & 3u) << 5u) |
+        ((quint & 24u) << 4u) | ((c & 3u) << 9u) | ((quint & 96u) << 6u);
+}
+
+uint4 AstcNormalPackSparseQ20(uint2 codes[9], uint2 low, uint2 high)
+{
+    uint4 weights = 0u;
+    [unroll] for (uint group = 0u; group < 3u; ++group)
+    {
+        uint index = group * 3u;
+        uint p = AstcNormalPackWeightQuints(codes[index].x, codes[index].y, codes[index + 1u].x);
+        uint q = AstcNormalPackWeightQuints(codes[index + 1u].y, codes[index + 2u].x, codes[index + 2u].y);
+        AstcWriteBits128(weights, group * 26u, 13u, p);
+        AstcWriteBits128(weights, group * 26u + 13u, 13u, q);
+    }
+    uint4 block = uint4(0u, reversebits(weights.z), reversebits(weights.y), reversebits(weights.x));
+    uint trits = AstcPack5Trits(low.x >> 6u, high.x >> 6u, low.y >> 6u, high.y >> 6u, 0u);
+    block.x = 0x87BEu | ((low.x & 63u) << 17u) | ((trits & 3u) << 23u) |
+        ((high.x & 63u) << 25u) | ((trits & 4u) << 29u);
+    block.y |= ((trits & 8u) >> 3u) | ((low.y & 63u) << 1u) | ((trits & 16u) << 3u) |
+        ((high.y & 63u) << 8u) | ((trits & 96u) << 9u) | (3u << 16u);
+    return block;
+}
+
+uint4 AstcNormalPackSparseQ16(uint2 codes[9], uint2 low, uint2 high)
+{
+    uint3 weights = 0u;
+    [unroll] for (uint index = 0u; index < 9u; ++index)
+        weights[index >> 2u] |= (codes[index].x | (codes[index].y << 4u)) << (8u * (index & 3u));
+    return uint4(0x87AEu | (low.x << 17u) | (high.x << 25u),
+        reversebits(weights.z) | (high.x >> 7u) | (low.y << 1u) | (high.y << 9u) | (3u << 22u),
+        reversebits(weights.y), reversebits(weights.x));
+}
+
+#endif
+
+uint4 AstcNormal3x3(float2 pixels[16], float2 grid[9], uint2 extent, float2 low, float2 high,
+                    float2 bias, float2 sum, bool useQ20, uint bestTotal, out uint2 total)
+{
+    uint2 lo, hi;
+    uint2 codesLo, codesHi;
+    if (useQ20)
+    {
+        codesLo = AstcNormalCodeQ192(low, lo);
+        codesHi = AstcNormalCodeQ192(high, hi);
+    }
+    else
+    {
+        lo = (uint2)floor(low + 0.5);
+        hi = (uint2)floor(high + 0.5);
+        codesLo = lo;
+        codesHi = hi;
+    }
+
+#if defined(ASTC_NORMAL_STATIC_SPARSE)
+    float2 invSpan = rcp(max(float2(hi) - float2(lo), 1.0));
+    uint2 gridWeights[9], gridCodes[9];
+    [unroll] for (uint n = 0u; n < 9u; ++n)
+    {
+        float2 wp = saturate((grid[n] - float2(lo) + bias) * invSpan);
+        if (useQ20)
+            gridCodes[n] = AstcNormalQ20Quantize(wp, gridWeights[n]);
+        else
+            gridCodes[n] = AstcNormalQ16Quantize(wp, gridWeights[n]);
+    }
+#else
+    uint quant = useQ20 ? ASTC_QUANT_20 : ASTC_QUANT_16;
+    float2 invSpan = rcp(max(float2(hi) - float2(lo), 1.0));
+    uint2 gridWeights[9];
+    [unroll] for (uint n = 0u; n < 9u; ++n)
+    {
+        float2 wp = saturate((grid[n] - float2(lo) + bias) * invSpan);
+        uint wx, wy;
+        uint qx = AstcQuantizeWeight(wp.x, quant, wx);
+        uint qy = AstcQuantizeWeight(wp.y, quant, wy);
+        gridWeights[n] = uint2(wx, wy);
+        ASTC_BISE_WORD(n) = qx | (qy << 8u);
+    }
+#endif
+
+#if defined(SHADER_API_GLES3) && defined(ASTC_NORMAL_ALIGNED_MOMENTS)
+    uint2 weightSum = 0u, squaredWeightSum = 0u, weightedPixels = 0u;
+    [unroll] for (uint n = 0u; n < 16u; ++n)
+    {
+        uint2 weight = AstcNormal3x3Weight(gridWeights, n);
+        weightSum += weight;
+        squaredWeightSum += weight * weight;
+        weightedPixels += weight * (uint2)pixels[n];
+    }
+    float2 sw = float2(weightSum) * (1.0 / 64.0);
+    float2 sw2 = float2(squaredWeightSum) * (1.0 / 4096.0);
+    float2 swp = float2(weightedPixels) * (1.0 / 64.0);
+#else
+    float2 sw = 0.0, sw2 = 0.0, swp = 0.0;
+    [unroll] for (uint n = 0u; n < 16u; ++n)
+    {
+        float2 w = float2(AstcNormal3x3Weight(gridWeights, n)) / 64.0;
+        sw += w;
+        sw2 += w*w;
+        swp += w*pixels[n];
+    }
+#endif
+    float2 d = (16.0*swp - sw*sum) / max(16.0*sw2 - sw*sw, 1e-5);
+    float2 fittedLow = (sum - d*sw) / 16.0;
+    float2 fittedHigh = fittedLow + d;
+    uint2 fitLo, fitHi;
+    uint2 fitCodesLo, fitCodesHi;
+    if (useQ20)
+    {
+        fitCodesLo = AstcNormalCodeQ192(fittedLow, fitLo);
+        fitCodesHi = AstcNormalCodeQ192(fittedHigh, fitHi);
+    }
+    else
+    {
+        fitLo = (uint2)floor(clamp(fittedLow, 0.0, 255.0) + 0.5);
+        fitHi = (uint2)floor(clamp(fittedHigh, 0.0, 255.0) + 0.5);
+        fitCodesLo = fitLo;
+        fitCodesHi = fitHi;
+    }
+#if defined(SHADER_API_GLES3) && defined(ASTC_NORMAL_GENERATED_AFFINE)
+    // Interpolation stays within byte endpoints. Unsigned wrap in a negative step
+    // cancels with the origin before the final logical shift.
+    uint2 originalOrigin = lo * (64u * 257u) + 32u;
+    uint2 originalStep = (hi - lo) * 257u;
+    uint2 fittedOrigin = fitLo * (64u * 257u) + 32u;
+    uint2 fittedStep = (fitHi - fitLo) * 257u;
+#endif
+    uint2 fitTotal = 0u;
+    total = 0u;
+    [unroll] for (uint n = 0u; n < 16u; ++n)
+    {
+#if !(defined(SHADER_API_GLES3) && defined(ASTC_NORMAL_ALIGNED_MOMENTS))
+        if ((n & 3u) >= extent.x || (n >> 2u) >= extent.y)
+            continue;
+#endif
+        uint2 w = AstcNormal3x3Weight(gridWeights, n);
+#if defined(SHADER_API_GLES3) && defined(ASTC_NORMAL_GENERATED_AFFINE)
+        uint2 original = (originalOrigin + originalStep * w) >> 14u;
+        uint2 fitted = (fittedOrigin + fittedStep * w) >> 14u;
+#else
+        uint2 original = ((lo * (64u-w) + hi*w) * 257u + 32u) >> 14u;
+        uint2 fitted = ((fitLo * (64u-w) + fitHi*w) * 257u + 32u) >> 14u;
+#endif
+        total += AstcNormalSquaredError((uint2)pixels[n], original);
+        fitTotal += AstcNormalSquaredError((uint2)pixels[n], fitted);
+    }
+    codesLo = (fitTotal < total) ? fitCodesLo : codesLo;
+    codesHi = (fitTotal < total) ? fitCodesHi : codesHi;
+    total = min(total, fitTotal);
+
+#if defined(ASTC_NORMAL_STATIC_SPARSE)
+    if (total.x + total.y >= bestTotal)
+        return 0u;
+    if (useQ20)
+        return AstcNormalPackSparseQ20(gridCodes, codesLo, codesHi);
+    return AstcNormalPackSparseQ16(gridCodes, codesLo, codesHi);
+#else
+    uint4 weightStream = 0u;
+    AstcEncodeBise(weightStream, 0u, quant, 18u);
+    uint4 result = AstcReverse128(weightStream);
+    result.x |= useQ20 ? 0x87BEu : 0x87AEu;
+    if (useQ20)
+    {
+        ASTC_BISE_WORD(0u) = codesLo.x | (codesHi.x << 8u);
+        ASTC_BISE_WORD(1u) = codesLo.y | (codesHi.y << 8u);
+        AstcEncodeBise(result, 17u, ASTC_QUANT_192, 4u);
+        result.y |= 3u << 16u;
+    }
+    else
+    {
+        result.x |= (codesLo.x << 17u) | (codesHi.x << 25u);
+        result.y |= (codesHi.x >> 7u) | (codesLo.y << 1u) | (codesHi.y << 9u) | (3u << 22u);
+    }
+    return result;
+#endif
+}
+
+#if !defined(ASTC_NORMAL_MEDIUM) && !defined(ASTC_NORMAL_THOROUGH)
+#if defined(SHADER_API_GLES3)
+// Q16 uses decoded weights 0, 4, 8, 12, 17, 21, 25, 29 and their mirrors.
+uint2 AstcNormalQ16Ranks(float2 weight)
+{
+    float2 target = weight * 64.0;
+    bool2 upper = target >= 32.0;
+    float2 folded = min(target, 64.0 - target);
+    bool2 highGroup = folded > 14.5;
+    float2 middle = lerp(6.0, 23.0, float2(highGroup));
+    bool2 highPair = folded > middle;
+    float2 edge = middle - 4.0 + 8.0 * float2(highPair);
+    uint2 rank = (uint2(highGroup) << 2u) | (uint2(highPair) << 1u) | uint2(folded > edge);
+    // Midpoint ties use the lower folded rank. The center maps to rank 8.
+    return rank ^ (uint2(upper) * 15u);
+}
+
+#endif
+
+uint4 AstcNormalPack3x3Q16(float2 grid[9], float2 low, float2 high, float2 bias)
+{
+    uint2 lo = (uint2)floor(low + 0.5);
+    uint2 hi = (uint2)floor(high + 0.5);
+    float2 invSpan = rcp(max(float2(hi) - float2(lo), 1.0));
+#if defined(SHADER_API_GLES3)
+    uint3 weightWords = 0u;
+    [unroll] for (uint row = 0u; row < 3u; ++row)
+    {
+        [unroll] for (uint column = 0u; column < 3u; ++column)
+        {
+            uint i = row * 3u + column;
+            float2 weight = saturate((grid[i] - float2(lo) + bias) * invSpan);
+            uint2 rank = AstcNormalQ16Ranks(weight);
+            uint code = rank.x | (rank.y << 4u);
+            weightWords[i >> 2u] |= code << ((i & 3u) * 8u);
+        }
+    }
+
+    // The final byte holds the ninth dual-plane weight pair.
+    uint4 result = uint4(0u, reversebits(weightWords.z), reversebits(weightWords.y), reversebits(weightWords.x));
+#else
+    uint4 weightStream = 0u;
+    [unroll] for (uint i = 0u; i < 9u; ++i)
+    {
+        float2 weight = saturate((grid[i] - float2(lo) + bias) * invSpan);
+        uint unusedLuminance, unusedAlpha;
+        uint luminance = AstcQuantizePow2Weight(weight.x, 15u, 4u, unusedLuminance);
+        uint alpha = AstcQuantizePow2Weight(weight.y, 15u, 4u, unusedAlpha);
+        AstcWriteBits128(weightStream, 8u * i, 8u, luminance | (alpha << 4u));
+    }
+
+    uint4 result = AstcReverse128(weightStream);
+#endif
+    result.x |= 0x87AEu | (lo.x << 17u) | (hi.x << 25u);
+    result.y |= (hi.x >> 7u) | (lo.y << 1u) | (hi.y << 9u) | (3u << 22u);
+    return result;
+}
+#endif
+
+void AstcEncodeNormal4x4(uint2 block)
+{
+    if (block.x >= _AstcBlockCountX || block.y >= _AstcBlockCountY)
+        return;
+
+#if defined(ASTC_NORMAL_GATHER) && defined(SHADER_API_VULKAN)
+    float2 pixels[16];
+    float4 minimumR = 1.0, minimumG = 1.0, maximumR = 0.0, maximumG = 0.0;
+    uint2 first = block * 4u;
+
+    [unroll] for (uint quad = 0u; quad < 4u; ++quad)
+    {
+        uint2 offset = 2u * uint2(quad & 1u, quad >> 1u);
+        float2 uv = float2(first + offset + 1u) * _NormalGatherInvSize.xy;
+        float4 red = saturate(_AstcSourceTex.GatherRed(sampler_PointClamp, uv));
+        float4 green = saturate(_AstcSourceTex.GatherGreen(sampler_PointClamp, uv));
+        uint index = offset.x + 4u * offset.y;
+        pixels[index] = float2(green.w, red.w);
+        pixels[index + 1u] = float2(green.z, red.z);
+        pixels[index + 4u] = float2(green.x, red.x);
+        pixels[index + 5u] = float2(green.y, red.y);
+        minimumR = min(minimumR, red);
+        minimumG = min(minimumG, green);
+        maximumR = max(maximumR, red);
+        maximumG = max(maximumG, green);
+    }
+    float2 minR = min(minimumR.xy, minimumR.zw), minG = min(minimumG.xy, minimumG.zw);
+    float2 maxR = max(maximumR.xy, maximumR.zw), maxG = max(maximumG.xy, maximumG.zw);
+    float2 rawLow = float2(min(minG.x, minG.y), min(minR.x, minR.y));
+    float2 rawHigh = float2(max(maxG.x, maxG.y), max(maxR.x, maxR.y));
+    float2 low = floor(rawLow * 255.0 + 0.5);
+    float2 high = floor(rawHigh * 255.0 + 0.5);
+    if (all(low == high))
+    {
+        _AstcDestTex[block] = AstcEncodeVoidExtentLDR((uint4)low.xxxy * 257u);
+        return;
+    }
+    float2 sum = 0.0;
+    [unroll] for (uint index = 0u; index < 16u; ++index)
+    {
+        pixels[index] = floor(pixels[index] * 255.0 + 0.5);
+        sum += pixels[index];
+    }
+#else
+    float2 pixels[16];
+    float2 low = 255.0, high = 0.0, sum = 0.0;
+    uint2 last = uint2(_AstcSrcWidth, _AstcSrcHeight) - 1u;
+    uint2 first = block * 4u;
+    [unroll] for (uint i = 0u; i < 16u; ++i)
+    {
+        uint2 pos = first + uint2(i & 3u, i >> 2u);
+#if !defined(ASTC_NORMAL_FAST_Q5) && !defined(ASTC_NORMAL_COVER_Q5)
+        pos = min(pos, last);
+#endif
+        float2 pixel = floor(saturate(_AstcSourceTex.Load(int3(pos, _AstcMipLevel)).gr) * 255.0 + 0.5);
+        pixels[i] = pixel;
+        low = min(low, pixel);
+        high = max(high, pixel);
+        sum += pixel;
+    }
+
+    if (all(low == high))
+    {
+        _AstcDestTex[block] = AstcEncodeVoidExtentLDR((uint4)low.xxxy * 257u);
+        return;
+    }
+
+#endif
+    float2 span = high - low;
+    float2 bias = 0.49805 - sum / (16.0 * 257.0);
+#if !defined(ASTC_NORMAL_MEDIUM) && !defined(ASTC_NORMAL_THOROUGH)
+    // Each 1D interpolation column of the 3x3 grid is orthogonal to (-5, 16, -16, 5).
+    // Scale the residual limit by the channel spans. A factor of 6 selects the Q16
+    // grid for smooth variations while keeping sharp transitions on the full grid.
+    float residual = 0.0;
+    [unroll] for (uint i = 0u; i < 4u; ++i)
+    {
+        uint row = 4u * i;
+        float2 horizontal = 16.0 * (pixels[row + 1u] - pixels[row + 2u]) +
+                             5.0 * (pixels[row + 3u] - pixels[row]);
+        float2 vertical = 16.0 * (pixels[i + 4u] - pixels[i + 8u]) +
+                           5.0 * (pixels[i + 12u] - pixels[i]);
+        residual += dot(horizontal, horizontal) + dot(vertical, vertical);
+    }
+    if (residual <= 6.0 * dot(span, span))
+    {
+        float2 grid[9], gridLow, gridHigh;
+        AstcNormalBuild3x3(pixels, grid, gridLow, gridHigh);
+        _AstcDestTex[block] = AstcNormalPack3x3Q16(grid, gridLow, gridHigh, bias);
+        return;
+    }
+#endif
+#if defined(ASTC_NORMAL_BOUNDED_FIRST)
+    uint2 lo = (uint2)low;
+    uint2 hi = (uint2)high;
+    float2 scale = 4.0 / max(high - low, 1.0);
+    uint bestTotal = AstcNormalBoundedQ5Error(pixels, lo, hi, scale, bias, 0xffffffffu);
+    uint4 sparseWinner = 0u;
+    if (bestTotal != 0u)
+    {
+        float2 grid[9], gridLow, gridHigh;
+        AstcNormalBuild3x3(pixels, grid, gridLow, gridHigh);
+        uint2 sparseError;
+        uint4 sparse = AstcNormal3x3(pixels, grid, 4u, gridLow, gridHigh, bias, sum, false, bestTotal, sparseError);
+        if (sparseError.x + sparseError.y < bestTotal)
+        {
+            sparseWinner = sparse;
+            bestTotal = sparseError.x + sparseError.y;
+        }
+    }
+    // Refine full-grid endpoints only for blocks with substantial remaining RG error.
+    if (bestTotal > 256u)
+    {
+        // Reuse the prior sparse result and evaluate only the omitted full-grid fit.
+        float2 lowError = AstcNormalQ64Decoded(AstcNormalQ64Code(low)) - low;
+        float2 highError = AstcNormalQ64Decoded(AstcNormalQ64Code(high)) - high;
+        float endpointError = (dot(lowError, lowError) + dot(lowError, highError) + dot(highError, highError)) / 3.0;
+        bool useQ6 = dot(span, span) * 0.001875 > endpointError + 1.0;
+        if (useQ6)
+        {
+            bool hasIntermediate = false;
+            [unroll] for (uint j = 0u; j < 16u; ++j)
+                hasIntermediate = hasIntermediate || any((pixels[j] > low) && (pixels[j] < high));
+            useQ6 = hasIntermediate;
+        }
+        uint2 denseError;
+        uint4 dense = AstcNormalEncodeFullGrid(pixels, 4u, low, high, bias, sum, useQ6, denseError);
+        if (denseError.x + denseError.y <= bestTotal)
+        {
+            _AstcDestTex[block] = dense;
+            return;
+        }
+    }
+    if (sparseWinner.x != 0u)
+    {
+        _AstcDestTex[block] = sparseWinner;
+        return;
+    }
+    uint codes[32];
+    [unroll] for (uint index = 0u; index < 16u; ++index)
+    {
+        uint2 rank = AstcNormalRanks(pixels[index], low, scale, bias, 4u);
+        codes[index * 2u] = rank.x;
+        codes[index * 2u + 1u] = rank.y;
+    }
+    _AstcDestTex[block] = AstcNormalPackFullGridQ5(lo, hi, codes);
+#else
+#if defined(ASTC_NORMAL_FAST_Q5)
+    // Keep Q16 for smooth blocks. On the full grid, byte bounds avoid a
+    // second rank and endpoint fit and use the full precision of Q5 endpoints.
+    const bool useQ6 = false;
+#else
+    float2 lowError = AstcNormalQ64Decoded(AstcNormalQ64Code(low)) - low;
+    float2 highError = AstcNormalQ64Decoded(AstcNormalQ64Code(high)) - high;
+    float endpointError = (dot(lowError, lowError) + dot(lowError, highError) + dot(highError, highError)) / 3.0;
+    bool useQ6 = dot(span, span) * 0.001875 > endpointError + 1.0;
+    if (useQ6)
+    {
+        bool hasIntermediate = false;
+        [unroll] for (uint j = 0u; j < 16u; ++j)
+            hasIntermediate = hasIntermediate || any((pixels[j] > low) && (pixels[j] < high));
+        useQ6 = hasIntermediate;
+    }
+#endif
+
+    uint2 extent = min(4u, last + 1u - first);
+    uint2 bestError;
+    uint4 result = AstcNormalEncodeFullGrid(pixels, extent, low, high, bias, sum, useQ6, bestError);
+
+#if defined(ASTC_NORMAL_MEDIUM) || defined(ASTC_NORMAL_THOROUGH)
+    // The full grid and both Q16 endpoint fits cover the Fast choices.
+    uint bestTotal = bestError.x + bestError.y;
+#if defined(ASTC_NORMAL_COVER_Q5)
+    if (bestTotal != 0u)
+        AstcNormalTryBoundedQ5(pixels, low, high, bias, bestTotal, result);
+#endif
+    if (bestTotal != 0u)
+    {
+        float2 grid[9], gridLow, gridHigh;
+        AstcNormalBuild3x3(pixels, grid, gridLow, gridHigh);
+        uint2 sparseError;
+        uint4 sparse = AstcNormal3x3(pixels, grid, extent, gridLow, gridHigh, bias, sum, false, bestTotal, sparseError);
+        uint sparseTotal = sparseError.x + sparseError.y;
+        if (sparseTotal < bestTotal)
+        {
+            result = sparse;
+            bestTotal = sparseTotal;
+        }
+#if defined(ASTC_NORMAL_THOROUGH)
+        if (bestTotal != 0u)
+        {
+            sparse = AstcNormal3x3(pixels, grid, extent, gridLow, gridHigh, bias, sum, true, bestTotal, sparseError);
+            if (sparseError.x + sparseError.y < bestTotal)
+                result = sparse;
+        }
+#endif
+    }
+#endif
+    _AstcDestTex[block] = result;
+#endif
+}
+
+[numthreads(8,8,1)]
+void EncodeFast(uint3 id : SV_DispatchThreadID) { AstcEncodeNormal4x4(id.xy); }
+[numthreads(8,8,1)]
+void EncodeFastQ5(uint3 id : SV_DispatchThreadID) { AstcEncodeNormal4x4(id.xy); }
+[numthreads(8,8,1)]
+void EncodeMed(uint3 id : SV_DispatchThreadID) { AstcEncodeNormal4x4(id.xy); }
+[numthreads(8,8,1)]
+void EncodeFull(uint3 id : SV_DispatchThreadID) { AstcEncodeNormal4x4(id.xy); }
+[numthreads(8,8,1)]
+void EncodeMedAligned(uint3 id : SV_DispatchThreadID) { AstcEncodeNormal4x4(id.xy); }
+[numthreads(8,8,1)]
+void EncodeFullAligned(uint3 id : SV_DispatchThreadID) { AstcEncodeNormal4x4(id.xy); }
+
+[numthreads(8,8,1)]
+void EncodeFullAlignedMoments(uint3 id : SV_DispatchThreadID) { AstcEncodeNormal4x4(id.xy); }
+
+[numthreads(8,8,1)]
+void EncodeMedGather(uint3 id : SV_DispatchThreadID) { AstcEncodeNormal4x4(id.xy); }
+
+#if defined(ASTC_NORMAL_GENERATED_AFFINE)
+[numthreads(8,8,1)]
+void EncodeFullGenerated(uint3 id : SV_DispatchThreadID) { AstcEncodeNormal4x4(id.xy); }
+[numthreads(8,8,1)]
+void EncodeFullGeneratedAligned(uint3 id : SV_DispatchThreadID) { AstcEncodeNormal4x4(id.xy); }
+#endif

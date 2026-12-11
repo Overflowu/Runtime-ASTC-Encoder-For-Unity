@@ -20,6 +20,7 @@ namespace Aperture.Astcenc.Editor
     {
         private const string k_EncoderShaderPrefix = "AstcGpuEncoder_";
         private const string k_HdrSuffix = "_Hdr";
+        private const string k_OrmWeatheredShaderPrefix = "AstcGpuOrmWeathered";
 
         internal static readonly string[] AllStripDefines =
         {
@@ -48,8 +49,40 @@ namespace Aperture.Astcenc.Editor
                 : EditorUserBuildSettings.selectedBuildTargetGroup;
 
             s_ActiveStripDefines = GetActiveStripDefines(group);
+            if (group == BuildTargetGroup.Android)
+                AddAcceptanceBlockStripping(s_ActiveStripDefines, Environment.GetCommandLineArgs());
             s_StrippedVariantCount = 0;
             s_KeptVariantCount = 0;
+        }
+
+        private static void AddAcceptanceBlockStripping(HashSet<string> defines, string[] args)
+        {
+            if (Array.IndexOf(args, "-astcAcceptance") < 0)
+                return;
+            int index = Array.IndexOf(args, "-astcAcceptanceBlock");
+            if (index < 0)
+                return;
+
+            string block = index + 1 < args.Length ? args[index + 1] : string.Empty;
+            string keep = "ASTC_STRIP_" + block.ToUpperInvariant();
+            var blockDefines = new[]
+            {
+                AstcStripConfig.DefineStrip4x4,
+                AstcStripConfig.DefineStrip5x5,
+                AstcStripConfig.DefineStrip6x6,
+                AstcStripConfig.DefineStrip8x8,
+                AstcStripConfig.DefineStrip10x10,
+                AstcStripConfig.DefineStrip12x12,
+            };
+            if (Array.IndexOf(blockDefines, keep) < 0)
+                throw new BuildFailedException($"Unsupported acceptance ASTC block size '{block}'.");
+            if (defines.Contains(keep))
+                throw new BuildFailedException($"The Android project disables the requested acceptance block size {block}.");
+            foreach (string define in blockDefines)
+            {
+                if (define != keep)
+                    defines.Add(define);
+            }
         }
 
         public void OnProcessComputeShader(ComputeShader shader, string kernelName, IList<ShaderCompilerData> data)
@@ -58,7 +91,10 @@ namespace Aperture.Astcenc.Editor
                 return;
 
             string shaderName = shader.name;
-            if (string.IsNullOrEmpty(shaderName) || !shaderName.StartsWith(k_EncoderShaderPrefix, StringComparison.Ordinal))
+            if (string.IsNullOrEmpty(shaderName) || (!shaderName.StartsWith(k_EncoderShaderPrefix, StringComparison.Ordinal) &&
+                !IsHdrFourTiersShader(shaderName) && !IsGradientFourShader(shaderName) &&
+                !IsLdrFastMipAtlasShader(shaderName) && !IsUiPaletteThoroughShader(shaderName) &&
+                !shaderName.StartsWith(k_OrmWeatheredShaderPrefix, StringComparison.Ordinal)))
                 return;
 
             HashSet<string> defines = s_ActiveStripDefines ?? GetActiveStripDefines(EditorUserBuildSettings.selectedBuildTargetGroup);
@@ -97,8 +133,171 @@ namespace Aperture.Astcenc.Editor
             if (activeDefines == null || activeDefines.Count == 0)
                 return false;
 
-            if (string.IsNullOrEmpty(shaderName) || !shaderName.StartsWith(k_EncoderShaderPrefix, StringComparison.Ordinal))
+            if (string.IsNullOrEmpty(shaderName) || (!shaderName.StartsWith(k_EncoderShaderPrefix, StringComparison.Ordinal) &&
+                !IsHdrFourTiersShader(shaderName) && !IsGradientFourShader(shaderName) &&
+                !IsLdrFastMipAtlasShader(shaderName) && !IsUiPaletteThoroughShader(shaderName) &&
+                !shaderName.StartsWith(k_OrmWeatheredShaderPrefix, StringComparison.Ordinal)))
                 return false;
+
+            if (shaderName == "AstcGpuEncoder_LdrMediumSuffix4x4")
+                return activeDefines.Contains(AstcStripConfig.DefineStrip4x4) ||
+                    activeDefines.Contains(AstcStripConfig.DefineStripMed);
+
+            if (IsLdrFastMipAtlasShader(shaderName))
+                return activeDefines.Contains(AstcStripConfig.DefineStrip4x4) ||
+                    activeDefines.Contains(AstcStripConfig.DefineStripFast);
+
+            if (shaderName == "AstcGpuEncoder_FastGradient4x4")
+                return activeDefines.Contains(AstcStripConfig.DefineStrip4x4) ||
+                    activeDefines.Contains(AstcStripConfig.DefineStripFast);
+
+            if (shaderName.StartsWith(k_OrmWeatheredShaderPrefix, StringComparison.Ordinal))
+            {
+                if (activeDefines.Contains(AstcStripConfig.DefineStrip4x4))
+                    return true;
+
+                bool stripMedium = activeDefines.Contains(AstcStripConfig.DefineStripMed);
+                bool stripThorough = activeDefines.Contains(AstcStripConfig.DefineStripFull);
+                return shaderName switch
+                {
+                    "AstcGpuOrmWeatheredMedium4x4" or "AstcGpuOrmWeatheredNarrow4x4" => stripMedium && stripThorough,
+                    "AstcGpuOrmWeatheredThorough4x4" => stripThorough,
+                    _ => activeDefines.Contains(AstcStripConfig.DefineStripFast) && stripMedium && stripThorough
+                };
+            }
+
+            if (IsGradientFourShader(shaderName))
+                return activeDefines.Contains(AstcStripConfig.DefineStrip4x4) ||
+                    (activeDefines.Contains(AstcStripConfig.DefineStripMed) &&
+                     activeDefines.Contains(AstcStripConfig.DefineStripFull));
+
+            if (shaderName.StartsWith("AstcHdrFastAtlas", StringComparison.Ordinal))
+                return activeDefines.Contains(AstcStripConfig.DefineStripHdr) ||
+                    activeDefines.Contains(AstcStripConfig.DefineStrip4x4) || activeDefines.Contains(AstcStripConfig.DefineStripFast);
+
+            if (shaderName == "AstcHdrTerminal")
+                return activeDefines.Contains(AstcStripConfig.DefineStripHdr) ||
+                    activeDefines.Contains(AstcStripConfig.DefineStrip4x4) ||
+                    (activeDefines.Contains(AstcStripConfig.DefineStripFast) && kernelName == "EncodeTerminalFast") ||
+                    (activeDefines.Contains(AstcStripConfig.DefineStripMed) &&
+                        (kernelName == "EncodeTerminalMedium" || kernelName == "ResolveTerminalMedium"));
+
+            if (shaderName.StartsWith("AstcHdrFastCaller", StringComparison.Ordinal))
+                return activeDefines.Contains(AstcStripConfig.DefineStripHdr) ||
+                    activeDefines.Contains(AstcStripConfig.DefineStrip4x4) || activeDefines.Contains(AstcStripConfig.DefineStripFast);
+
+            if (shaderName == "AstcHdr4FixedThoroughTrials" || shaderName == "AstcHdrCommandThoroughTrials")
+                return activeDefines.Contains(AstcStripConfig.DefineStripHdr) ||
+                    activeDefines.Contains(AstcStripConfig.DefineStrip4x4) || activeDefines.Contains(AstcStripConfig.DefineStripFull);
+
+            if (shaderName == "AstcHdrMediumStripReset")
+                return activeDefines.Contains(AstcStripConfig.DefineStripHdr) ||
+                    activeDefines.Contains(AstcStripConfig.DefineStrip4x4) || activeDefines.Contains(AstcStripConfig.DefineStripMed);
+
+            if (shaderName.StartsWith("AstcHdrMediumAtlas", StringComparison.Ordinal))
+                return activeDefines.Contains(AstcStripConfig.DefineStripHdr) ||
+                    activeDefines.Contains(AstcStripConfig.DefineStrip4x4) ||
+                    activeDefines.Contains(AstcStripConfig.DefineStripMed);
+
+            if (IsHdrFourTiersShader(shaderName))
+            {
+                if (activeDefines.Contains(AstcStripConfig.DefineStripHdr) ||
+                    activeDefines.Contains(AstcStripConfig.DefineStrip4x4))
+                    return true;
+                if (IsHdrCommandLocalShader(shaderName))
+                {
+                    if (shaderName == "AstcHdrCommandRoute" && kernelName == "ClassifyHdrRoute")
+                        return activeDefines.Contains(AstcStripConfig.DefineStripFull) &&
+                            activeDefines.Contains(AstcStripConfig.DefineStripMed);
+                    if (shaderName == "AstcHdrCommandFast" || shaderName == "AstcHdrCommandMedium" ||
+                        shaderName == "AstcHdrCommandMediumBounded" || shaderName == "AstcHdrCommandMediumDeliver" ||
+                        shaderName == "AstcHdrCommandMediumGuardedQ16" || shaderName == "AstcHdrCommandMediumStatic" ||
+                        shaderName == "AstcHdrCommandMediumFixedQ4")
+                        return activeDefines.Contains(AstcStripConfig.DefineStripMed);
+                    return activeDefines.Contains(AstcStripConfig.DefineStripFull);
+                }
+                if (IsHdrFastPhasesShader(shaderName))
+                    return activeDefines.Contains(AstcStripConfig.DefineStripFast) ||
+                        (shaderName == "AstcHdrFastLightmapClassify" && kernelName != "ClassifyAnalyticHdrFastRoute");
+                return kernelName switch
+                {
+                    "ClassifyHdrRoute" => activeDefines.Contains(AstcStripConfig.DefineStripFull) &&
+                        activeDefines.Contains(AstcStripConfig.DefineStripFast),
+                    "EncodeSparseMetadataTail" or "EncodeSparseMetadataQ12" or "RefineSparseQ32" or
+                        "RefineLightmapBlockDecode" or "ClassifyHdrEnvironment" or
+                        "RefitThoroughEnvironmentFast" or "RefitThoroughLightmapStable" or
+                        "RefitHdrLightmapThorough" or "CopyRefinedHdrLightmap" =>
+                        activeDefines.Contains(AstcStripConfig.DefineStripFull),
+                    "EncodeOpaqueFast" or "ResolveAlphaFast" or "ClassifyFastLightmap" or
+                        "EncodeFastLightmap" or "ResolveFastLightmap" =>
+                        activeDefines.Contains(AstcStripConfig.DefineStripFast),
+                    "EncodeHdrFastQueue" or "ApplyHdrFastDual" or "ResetHdrFastQueue" =>
+                        activeDefines.Contains(AstcStripConfig.DefineStripFast) && activeDefines.Contains(AstcStripConfig.DefineStripMed),
+                    "EncodeAlphaMedium" or "EncodeFixedWeightMedium" or "RefineSelectiveAlphaMedium" or
+                        "SelectHdrRoute" or "SelectHdrEnvironment" or "RefitHdrLightmap" or "EncodeSelectiveRefinement" =>
+                        activeDefines.Contains(AstcStripConfig.DefineStripMed),
+                    "EncodeAlphaThorough" => activeDefines.Contains(AstcStripConfig.DefineStripFull),
+                    "EncodeTextureBrightTail" or "ApplyTextureBrightTail" =>
+                        activeDefines.Contains(AstcStripConfig.DefineStripFull),
+                    "ResetTextureBrightTail" or "ApplyDirectBrightTail" =>
+                        activeDefines.Contains(AstcStripConfig.DefineStripFull) && activeDefines.Contains(AstcStripConfig.DefineStripMed),
+                    "EncodeBoundedMedium" => activeDefines.Contains(AstcStripConfig.DefineStripMed) &&
+                        activeDefines.Contains(AstcStripConfig.DefineStripFull),
+                    _ => false
+                };
+            }
+
+            if (shaderName == "AstcGpuEncoder_FullGridWeights")
+                return activeDefines.Contains(AstcStripConfig.DefineStripFull) ||
+                       (kernelName == "RefineFive" && activeDefines.Contains(AstcStripConfig.DefineStrip5x5)) ||
+                       (kernelName == "RefineSix" && activeDefines.Contains(AstcStripConfig.DefineStrip6x6));
+
+            if (shaderName == "AstcGpuEncoder_GridCandidates")
+            {
+                if (activeDefines.Contains(AstcStripConfig.DefineStripMed) && activeDefines.Contains(AstcStripConfig.DefineStripFull))
+                    return true;
+                string footprintDefine = kernelName switch
+                {
+                    "EncodeSmallGrid5" => AstcStripConfig.DefineStrip5x5,
+                    "EncodeSmallGrid6" => AstcStripConfig.DefineStrip6x6,
+                    "EncodeSmallGrid8" or "EncodeBinaryGrid8" => AstcStripConfig.DefineStrip8x8,
+                    "EncodeSmallGrid10" => AstcStripConfig.DefineStrip10x10,
+                    "EncodeSmallGrid12" => AstcStripConfig.DefineStrip12x12,
+                    _ => null
+                };
+                return footprintDefine != null && activeDefines.Contains(footprintDefine);
+            }
+
+            if (shaderName == "AstcGpuEncoder_Directional5" || shaderName == "AstcGpuEncoder_Directional6")
+            {
+                string footprint = shaderName == "AstcGpuEncoder_Directional5"
+                    ? AstcStripConfig.DefineStrip5x5 : AstcStripConfig.DefineStrip6x6;
+                return activeDefines.Contains(footprint) ||
+                    (activeDefines.Contains(AstcStripConfig.DefineStripMed) && activeDefines.Contains(AstcStripConfig.DefineStripFull));
+            }
+            if (shaderName == "AstcGpuEncoder_BlockSelection")
+                return activeDefines.Contains(AstcStripConfig.DefineStrip5x5) &&
+                       activeDefines.Contains(AstcStripConfig.DefineStrip6x6) &&
+                       activeDefines.Contains(AstcStripConfig.DefineStrip8x8) &&
+                       activeDefines.Contains(AstcStripConfig.DefineStrip10x10) &&
+                       activeDefines.Contains(AstcStripConfig.DefineStrip12x12);
+
+            string specializedFastBlock = shaderName switch
+            {
+                "AstcGpuEncoder_ShortFullGrid" => kernelName switch
+                {
+                    "EncodeFixedPacked5" or "EncodeFixedRefit5" => AstcStripConfig.DefineStrip5x5,
+                    "EncodeFixedPacked6" or "EncodeFixedRefit6" => AstcStripConfig.DefineStrip6x6,
+                    _ => null
+                },
+                "AstcGpuEncoder_SampledEight" => AstcStripConfig.DefineStrip8x8,
+                "AstcGpuEncoder_Trial10packed" => AstcStripConfig.DefineStrip10x10,
+                "AstcGpuEncoder_Trial12packed" => AstcStripConfig.DefineStrip12x12,
+                _ => null
+            };
+            if (specializedFastBlock != null)
+                return activeDefines.Contains(specializedFastBlock) ||
+                    activeDefines.Contains(AstcStripConfig.DefineStripFast);
 
             bool isHdr = shaderName.EndsWith(k_HdrSuffix, StringComparison.Ordinal);
             if (isHdr && activeDefines.Contains(AstcStripConfig.DefineStripHdr))
@@ -113,6 +312,7 @@ namespace Aperture.Astcenc.Editor
             string blockDefine = blockTag switch
             {
                 "4x4" => AstcStripConfig.DefineStrip4x4,
+                "4x4Ldr" or "4x4Normal" or "4x4NormalTerminal" or "4x4NormalFusedLoads" or "Natural4x4" or "NaturalThorough4x4" => AstcStripConfig.DefineStrip4x4,
                 "5x5" => AstcStripConfig.DefineStrip5x5,
                 "6x6" => AstcStripConfig.DefineStrip6x6,
                 "8x8" => AstcStripConfig.DefineStrip8x8,
@@ -124,16 +324,120 @@ namespace Aperture.Astcenc.Editor
             if (blockDefine != null && activeDefines.Contains(blockDefine))
                 return true;
 
+            if (shaderName is "AstcGpuEncoder_NaturalGeneratedRoute4x4" or "AstcGpuEncoder_NaturalGeneratedFit4x4")
+                return activeDefines.Contains(AstcStripConfig.DefineStrip4x4) ||
+                    activeDefines.Contains(AstcStripConfig.DefineStripMed);
+
+            if (shaderName == "AstcGpuEncoder_NaturalThorough4x4")
+                return activeDefines.Contains(AstcStripConfig.DefineStripFull);
+
+            if (shaderName == "AstcGpuEncoder_Orm4x4")
+            {
+                if (activeDefines.Contains(AstcStripConfig.DefineStrip4x4))
+                    return true;
+                bool stripMedium = activeDefines.Contains(AstcStripConfig.DefineStripMed);
+                bool stripFull = activeDefines.Contains(AstcStripConfig.DefineStripFull);
+                return kernelName switch
+                {
+                    "RouteThoroughTexture" or "CompleteThoroughTexture" or "EncodeDenseThorough" or
+                    "RouteThoroughTextureStrip" or "CompleteThoroughTextureStrip" or "EncodeDenseThoroughStrip" or
+                    "RouteNarrowOrmThorough" or "RouteNarrowOrmThoroughStrip" => stripFull,
+                    "ClearWorkCounter" => stripMedium && stripFull,
+                    _ => stripMedium,
+                };
+            }
+
+            if (IsUiPaletteThoroughShader(shaderName))
+            {
+                if (activeDefines.Contains(AstcStripConfig.DefineStrip4x4))
+                    return true;
+                bool stripMedium = activeDefines.Contains(AstcStripConfig.DefineStripMed);
+                bool stripFull = activeDefines.Contains(AstcStripConfig.DefineStripFull);
+                return kernelName switch
+                {
+                    "FinishPaletteLocalMed" => stripMedium,
+                    "SelectAlphaUiPaletteLocal" or "EncodePaletteLocal" => stripMedium && stripFull,
+                    _ => stripFull,
+                };
+            }
+
+            if (shaderName == "AstcGpuEncoder_AlphaEndpoint4x4")
+                return activeDefines.Contains(AstcStripConfig.DefineStrip4x4) ||
+                    activeDefines.Contains(AstcStripConfig.DefineStripFull);
+
+            if (shaderName == "AstcGpuEncoder_Alpha4x4")
+            {
+                if (activeDefines.Contains(AstcStripConfig.DefineStrip4x4))
+                    return true;
+                bool stripMedium = activeDefines.Contains(AstcStripConfig.DefineStripMed);
+                bool stripFull = activeDefines.Contains(AstcStripConfig.DefineStripFull);
+                return kernelName switch
+                {
+                    "CompleteScalarMed" or "ResolveAlphaGradientMed" or "ResolveAlphaUiPaletteMed" or "CompleteAlphaCompactMed" or
+                        "ResolveAlphaGradientMedStrip" or "CompleteAlphaCompactMedStrip" or
+                        "ResetAlphaMediumIndirectStrip" or "RouteScalarIndirectStrip" or "RouteSeparableIndirectStrip" or
+                        "CompleteAlphaMediumIndirect" or "CompleteAlphaMediumIndirectStrip" => stripMedium,
+                    "SelectAlphaMediumAndGenerated" => stripMedium,
+                    "SelectAlphaMediumIndirect" or "RouteScalarIndirect" or "RouteSeparableIndirect" =>
+                        stripMedium && stripFull,
+                    "SelectAlphaUiPalette" or "SelectAlphaUiPaletteIndirect" or "ResolveAlphaUiPaletteFull" or
+                    "CompleteScalarFull" or "ResolveAlphaGradientFull" or "CompleteAlphaCompactFull" or
+                        "ResolveAlphaGradientFullStrip" or "CompleteAlphaCompactFullStrip" or "CompleteAlphaThoroughIndirect" => stripFull,
+                    _ => stripMedium && stripFull,
+                };
+            }
+
             string qualityDefine = kernelName switch
             {
-                "EncodeFast" => AstcStripConfig.DefineStripFast,
-                "EncodeMed" => AstcStripConfig.DefineStripMed,
-                "EncodeFull" => AstcStripConfig.DefineStripFull,
+                "EncodeFast" or "EncodeFastSrgb" or "EncodeFastLinear" or "EncodeFastLinearStrip" or "EncodeFastQ5" or "EncodeTerminalNormal" or "EncodeAndDownsampleFastNormal" => AstcStripConfig.DefineStripFast,
+                "EncodeMed" or "EncodeMedAligned" or "EncodeMedGather" or "EncodeMedGradient" or
+                    "EncodeNaturalMedium" or "ResolveNaturalMedium" or "EncodeNaturalMediumStrip" or
+                    "ResolveNaturalMediumStrip" => AstcStripConfig.DefineStripMed,
+                "EncodeFull" or "EncodeFullStrip" or "EncodeFullAligned" or "EncodeFullGradient" or
+                    "EncodeFullGenerated" or "EncodeFullGeneratedAligned" or "EncodeFullAlignedMoments" => AstcStripConfig.DefineStripFull,
                 _ => null,
             };
 
             return qualityDefine != null && activeDefines.Contains(qualityDefine);
         }
+
+        private static bool IsUiPaletteThoroughShader(string shaderName) =>
+            shaderName is "AstcGpuUiPaletteThorough" or "AstcGpuUiPaletteSelectLocal" or "AstcGpuUiPaletteThoroughLocal";
+
+        private static bool IsLdrFastMipAtlasShader(string shaderName) =>
+            shaderName is "AstcLdrFastMipAtlasGenerate" or "AstcLdrFastMipAtlasEncode" or
+                "AstcR400TileGenerate" or "AstcR400TileEncode" or
+                "AstcCompactMip4Large" or "AstcCompactMip4Small" or "AstcCompactMip4Encode" or "AstcOrmFastJoinedAtlas" or "AstcOrmFastJoinedAtlasByte";
+
+        private static bool IsHdrFourTiersShader(string shaderName) =>
+            shaderName.StartsWith("AstcHdrFastAtlas", StringComparison.Ordinal) ||
+            shaderName == "AstcHdrTerminal" ||
+            shaderName.StartsWith("AstcHdrFastCaller", StringComparison.Ordinal) ||
+            shaderName == "AstcHdrMediumStripReset" ||
+            shaderName == "AstcHdr4FixedThoroughTrials" || shaderName == "AstcHdrCommandThoroughTrials" ||
+            IsHdrCommandLocalShader(shaderName) ||
+                shaderName.StartsWith("AstcHdrMediumAtlas", StringComparison.Ordinal) ||
+                IsHdrFastPhasesShader(shaderName) ||
+                shaderName == "AstcHdr4TexturePrimary" || shaderName == "AstcHdr4TextureFallback" ||
+                shaderName == "AstcHdr4TextureFast" || shaderName == "AstcHdr4LightmapRoute" ||
+                shaderName == "AstcHdr4LightmapSparse" || shaderName == "AstcHdr4LightmapTail" ||
+                shaderName == "AstcHdr4FastQueue" || shaderName == "AstcHdr4SelectiveMedium" ||
+                shaderName == "AstcHdr4FastLightmap" || shaderName == "AstcHdr4ThoroughRefit";
+
+        private static bool IsHdrCommandLocalShader(string shaderName) =>
+            shaderName == "AstcHdrCommandRoute" || shaderName == "AstcHdrCommandPrimary" ||
+                shaderName == "AstcHdrCommandSparse" || shaderName == "AstcHdrCommandTail" ||
+                shaderName == "AstcHdrCommandRefit" || shaderName == "AstcHdrCommandFast" ||
+                shaderName == "AstcHdrCommandMedium" || shaderName == "AstcHdrCommandMediumBounded" ||
+                shaderName == "AstcHdrCommandMediumDeliver" || shaderName == "AstcHdrCommandMediumGuardedQ16" ||
+                shaderName == "AstcHdrCommandMediumStatic" || shaderName == "AstcHdrCommandMediumFixedQ4";
+
+        private static bool IsHdrFastPhasesShader(string shaderName) =>
+            shaderName == "AstcHdrFastLightmapClassify" || shaderName == "AstcHdrFastPhaseSplit" ||
+                shaderName == "AstcHdrFastPhaseDual" || shaderName == "AstcHdrFastPhaseAlpha";
+
+        private static bool IsGradientFourShader(string shaderName) =>
+            shaderName == "AstcLdr4GradientGate" || shaderName == "AstcLdr4GradientLean";
 
         internal static HashSet<string> GetActiveStripDefines(BuildTargetGroup group)
         {

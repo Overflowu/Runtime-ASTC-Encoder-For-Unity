@@ -1,0 +1,71 @@
+#pragma only_renderers gles3
+#pragma kernel EncodeOpaqueMip ASTC_OPAQUE_GENERATED
+#pragma kernel CompleteTranslucentMip
+
+#define BLOCK_X 4
+#define BLOCK_Y 4
+#define ASTC_FIT_SRGB_SOURCE
+#define ASTC_FIT_TIERS
+#define ASTC_FIT_NARROW_PLANES
+#define ASTC_FIT_COMPACT_PREFIX
+#define ASTC_FIT_MEDIUM
+#define ASTC_FIT_CENTER_PREFIX
+
+Texture2D<float4> _AstcSourceTex;
+RWTexture2D<uint4> _AstcDestTex;
+uint _AstcSrcWidth, _AstcSrcHeight, _AstcMipLevel;
+uint _AstcBlockCountX, _AstcBlockCountY, _AstcMode, _AstcIsSRGB;
+
+#if defined(ASTC_OPAQUE_GENERATED)
+#define ASTC_FIT_ALWAYS_SRGB
+RWByteAddressBuffer _NaturalFallback;
+#endif
+
+#include "../Gpu/Shaders/AstcGpuFit4x4.hlsl"
+#include "../Gpu/Shaders/AstcGpuFitTiers4x4.hlsl"
+
+#if defined(ASTC_OPAQUE_GENERATED)
+#include "../Gpu/Shaders/AstcGpuNaturalThoroughRgb4x4.hlsl"
+#include "../Gpu/Shaders/AstcGpuNaturalGeneratedOpaqueMip.hlsl"
+
+[numthreads(8, 8, 1)]
+void EncodeOpaqueMip(uint2 tile : SV_DispatchThreadID)
+{
+    float4 pixels[16], low, high, sum;
+    uint4 block;
+    if (AstcLoadFit4x4(tile, true, pixels, low, high, sum, block))
+    {
+        _AstcDestTex[tile] = block;
+        return;
+    }
+    if (low.a != 255.0)
+    {
+        uint slot;
+        _NaturalFallback.InterlockedAdd(12u, 1u, slot);
+        _NaturalFallback.Store(16u + slot * 4u, tile.x + _AstcBlockCountX * tile.y);
+        if ((slot & 31u) == 0u)
+        {
+            uint previous;
+            _NaturalFallback.InterlockedMax(0u, 1u + (slot >> 5u), previous);
+        }
+        return;
+    }
+    _AstcDestTex[tile] = FitOpaqueGenerated(pixels, low, high, sum);
+}
+#else
+ByteAddressBuffer _NaturalFallbackRead;
+
+[numthreads(32, 1, 1)]
+void CompleteTranslucentMip(uint index : SV_DispatchThreadID)
+{
+    if (index >= _NaturalFallbackRead.Load(12u))
+        return;
+    uint blockIndex = _NaturalFallbackRead.Load(16u + 4u * index);
+    uint2 tile = uint2(blockIndex % _AstcBlockCountX, blockIndex / _AstcBlockCountX);
+    float4 pixels[16], low, high, sum;
+    uint4 block;
+    if (!AstcLoadFit4x4(tile, true, pixels, low, high, sum, block))
+        block = AstcFitTier4x4(pixels, low, high, sum, 4u, false);
+    _AstcDestTex[tile] = block;
+}
+#endif

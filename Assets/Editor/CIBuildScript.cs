@@ -35,8 +35,9 @@ namespace Aperture.Astcenc.Editor
             string scriptingBackendArg = GetArg(args, "scriptingBackend", string.Empty);
             bool enableE2ESmoke = HasFlag(args, "enableE2ESmoke");
             bool isDevelopment = HasFlag(args, "development");
+            bool astcAcceptance = HasFlag(args, "astcAcceptance");
 
-            ExecuteBuild(buildTarget, outputPath, buildName, scriptingBackendArg, enableE2ESmoke, isDevelopment);
+            ExecuteBuild(buildTarget, outputPath, buildName, scriptingBackendArg, enableE2ESmoke, isDevelopment, astcAcceptance);
         }
 
         [MenuItem("Build/CI/Android (ARM64 IL2CPP)")]
@@ -75,8 +76,15 @@ namespace Aperture.Astcenc.Editor
             string buildName,
             string scriptingBackendArg,
             bool enableE2ESmoke,
-            bool isDevelopment)
+            bool isDevelopment,
+            bool astcAcceptance = false)
         {
+            if (astcAcceptance && buildTarget != BuildTarget.Android)
+            {
+                Fail("GPU ASTC acceptance requires an Android Player.");
+                return;
+            }
+
             BuildTargetGroup targetGroup = BuildPipeline.GetBuildTargetGroup(buildTarget);
             string[] scenes = EditorBuildSettings.scenes
                 .Where(s => s.enabled && !string.IsNullOrEmpty(s.path))
@@ -109,6 +117,7 @@ namespace Aperture.Astcenc.Editor
                 target = buildTarget,
                 targetGroup = targetGroup,
                 options = isDevelopment ? BuildOptions.Development : BuildOptions.None,
+                extraScriptingDefines = astcAcceptance ? new[] { "ASTC_GPU_ACCEPTANCE" } : Array.Empty<string>(),
             };
 
             try

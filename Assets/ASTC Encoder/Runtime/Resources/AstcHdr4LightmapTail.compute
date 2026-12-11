@@ -1,0 +1,272 @@
+#pragma only_renderers vulkan gles3
+#pragma kernel RefineLightmapBlockDecode
+
+#define BLOCK_X 4
+#define BLOCK_Y 4
+#define ASTC_FAST_ONLY
+#define ASTC_HDR_VARIANT
+#include "../Gpu/Shaders/AstcGpuColor.hlsl"
+#include "../Gpu/Shaders/AstcGpuHdrScaleEndpoints4x4.hlsl"
+
+Texture2D<float4> _AstcSourceTex;
+Texture2D<uint4> _AstcSpanBlocks;
+Texture2D<uint4> _AstcSparseMetadataInput;
+RWTexture2D<uint4> _AstcDestTex;
+uint _AstcBlockCountX;
+uint _AstcBlockCountY;
+
+static const uint kVerticalQ32 = 0x233u;
+static const uint kHorizontalQ32 = 0x3dfu;
+
+uint ReadBits(uint4 block, uint offset, uint count)
+{
+    uint shift = offset & 31u;
+    uint index = offset >> 5u;
+    uint value = block[index] >> shift;
+    if (shift + count > 32u)
+        value |= block[index + 1u] << (32u - shift);
+    return value & ((1u << count) - 1u);
+}
+
+float3 DecodeLns(uint3 value)
+{
+    uint3 mantissa = value & 2047u;
+    mantissa = mantissa < 512u ? mantissa * 3u :
+        (mantissa < 1536u ? mantissa * 4u - 512u : mantissa * 5u - 2048u);
+    return f16tof32(min(((value >> 11u) << 10u) | (mantissa >> 3u), 0x7bffu));
+}
+
+float3 DecodeTexel(float3 low, float3 high, uint weight)
+{
+    return DecodeLns(((uint3)low * (64u - weight) + (uint3)high * weight + 32u) >> 6u);
+}
+
+float3 ExposureWeightSquared(float3 value)
+{
+    float3 bright = max(value, 1.0);
+    return rcp(max(value, 0.015625) * bright * bright);
+}
+
+uint4 QuantizeQ192Scale(uint4 raw)
+{
+    uint4 mirror = raw >> 7u;
+    uint4 folded = raw ^ (mirror * 255u);
+    [unroll] for (uint k = 0u; k < 4u; ++k)
+    {
+        if ((folded[k] & 3u) == 3u)
+        {
+            uint upper = folded[k] + 1u;
+            bool chooseUpper = mirror[k] != 0u && upper < 128u && (k == 3u || ((upper ^ folded[k]) & 64u) == 0u);
+            folded[k] = chooseUpper ? upper : folded[k] - 1u;
+        }
+    }
+    return ((folded & 3u) << 6u) | ((folded >> 2u) << 1u) | mirror;
+}
+
+void DecodeCem7(uint4 v, out float3 low, out float3 high)
+{
+    uint selector = (v.x >> 6u) | ((v.y >> 7u) << 2u) | ((v.z >> 7u) << 3u);
+    uint mode = selector < 12u ? selector & 3u : (selector < 15u ? 4u : 5u);
+    uint major = selector < 12u ? selector >> 2u : (selector < 15u ? selector & 3u : 0u);
+    uint flags = 1u << mode;
+    uint b0 = (v.y >> 6u) & 1u, b1 = (v.y >> 5u) & 1u;
+    uint b2 = (v.z >> 6u) & 1u, b3 = (v.z >> 5u) & 1u;
+    uint b4 = (v.w >> 7u) & 1u, b5 = (v.w >> 6u) & 1u, b6 = (v.w >> 5u) & 1u;
+    uint r = (v.x & 63u) | ((flags & 0x3bu) != 0u ? b4 << 6u : b3 << 6u);
+    r |= ((flags & 0x10u) != 0u ? b5 << 7u : 0u) | ((flags & 0x0fu) != 0u ? b2 << 7u : 0u);
+    r |= ((flags & 0x05u) != 0u ? b1 << 8u : 0u) | ((flags & 0x0au) != 0u ? b0 << 8u : 0u);
+    r |= ((flags & 0x05u) != 0u ? b0 << 9u : 0u) | ((flags & 0x02u) != 0u ? b6 << 9u : 0u);
+    r |= ((flags & 0x01u) != 0u ? b3 << 10u : 0u) | ((flags & 0x02u) != 0u ? b5 << 10u : 0u);
+    uint g = (v.y & 31u) | ((flags & 0x30u) != 0u ? b0 << 6u : 0u) | ((flags & 0x3au) != 0u ? b1 << 5u : 0u);
+    uint b = (v.z & 31u) | ((flags & 0x30u) != 0u ? b2 << 6u : 0u) | ((flags & 0x3au) != 0u ? b3 << 5u : 0u);
+    uint scale = (v.w & 31u) | ((flags & 0x3du) != 0u ? b6 << 5u : 0u) |
+        ((flags & 0x2du) != 0u ? b5 << 6u : 0u) | ((flags & 0x04u) != 0u ? b4 << 7u : 0u);
+    int3 rgb = int3(r, mode == 5u ? g : (int)r - (int)g, mode == 5u ? b : (int)r - (int)b);
+    rgb = major == 0u ? rgb : (major == 1u ? rgb.grb : rgb.bgr);
+    uint step = 32u << (mode > 1u ? mode - 1u : 0u);
+    low = (float3)clamp(rgb - (int)scale, 0, 65535 / (int)step) * step;
+    high = (float3)clamp(rgb, 0, 65535 / (int)step) * step;
+}
+
+uint4 PackScaleQ32(uint4 weights, uint4 endpoints)
+{
+    uint4 packed = AstcReverse128(weights);
+    packed.x |= 0xe253u;
+    [unroll] for (uint e = 0u; e < 4u; ++e)
+        AstcSetBiseVal(e, endpoints[e]);
+    AstcEncodeBise(packed, 17u, ASTC_QUANT_192, 4u);
+    return packed;
+}
+
+uint4 TryScaleQ32(float3 sourceLinear[16], float3 lns[16], float3 mean, inout float2 incumbentError, uint4 incumbent)
+{
+    float lower = 1e9, upper = -1e9;
+    [unroll] for (uint i = 0u; i < 16u; ++i)
+    {
+        float p = dot(lns[i] - mean, 1.0 / 3.0);
+        lower = min(lower, p);
+        upper = max(upper, p);
+    }
+    float3 fitLow = mean + lower, fitHigh = mean + upper;
+    uint4 symbols = 0u, endpoints;
+    float3 decodedLow, decodedHigh;
+    [loop] for (uint round = 0u; round < 3u; ++round)
+    {
+        uint4 raw;
+        TailScaleEndpoints(fitLow, fitHigh, raw, decodedLow, decodedHigh);
+        endpoints = QuantizeQ192Scale(raw);
+        [unroll] for (uint e = 0u; e < 4u; ++e)
+            raw[e] = AstcUnquantizeColor(endpoints[e], ASTC_QUANT_192);
+        DecodeCem7(raw, decodedLow, decodedHigh);
+        float3 delta = decodedHigh - decodedLow;
+        float3 direction = delta / max(dot(delta, delta), 1e-6);
+        float sumW = 0.0, sumW2 = 0.0;
+        float3 sumLnsW = 0.0;
+        float2 error = 0.0;
+        [unroll] for (uint texel = 0u; texel < 16u; ++texel)
+        {
+            uint weight;
+            float projection = saturate(dot(lns[texel] - decodedLow, direction));
+            uint symbol = AstcQuantizePow2Weight(projection, 31u, 5u, weight);
+            if (round < 2u)
+            {
+                float w = float(weight) * (1.0 / 64.0);
+                sumW += w;
+                sumW2 += w * w;
+                sumLnsW += lns[texel] * w;
+            }
+            else
+            {
+                AstcWriteBits128(symbols, texel * 5u, 5u, symbol);
+                float3 d = sourceLinear[texel] - DecodeTexel(decodedLow, decodedHigh, weight);
+                error += float2(dot(d, d), dot(d * d, ExposureWeightSquared(sourceLinear[texel])));
+            }
+        }
+        if (round == 2u)
+        {
+            if (error.x < incumbentError.x && error.y <= incumbentError.y * 1.3)
+            {
+                incumbentError = error;
+                return PackScaleQ32(symbols, endpoints);
+            }
+            break;
+        }
+        float determinant = 16.0 * sumW2 - sumW * sumW;
+        float3 slope = 16.0 * (sumLnsW - mean * sumW) / max(determinant, 1e-12);
+        float width = max(dot(slope, 1.0 / 3.0), 0.0);
+        fitLow = determinant > 1e-12 ? mean - width * (sumW / 16.0) : decodedLow;
+        fitHigh = determinant > 1e-12 ? fitLow + width : decodedHigh;
+    }
+    return incumbent;
+}
+
+uint FitLine(float4 target)
+{
+    float a = dot(target, float4(0.95551601, 0.14234875, -0.14234875, 0.04448399));
+    float b = dot(target, float4(-0.22727273, 0.72727273, 0.72727273, -0.22727273));
+    float c = dot(target, float4(0.04448399, -0.14234875, 0.14234875, 0.95551601));
+    uint unused;
+    return AstcQuantizePow2Weight(saturate(a), 31u, 5u, unused) |
+        (AstcQuantizePow2Weight(saturate(b), 31u, 5u, unused) << 5u) |
+        (AstcQuantizePow2Weight(saturate(c), 31u, 5u, unused) << 10u);
+}
+
+uint Infill(uint packed, uint index)
+{
+    uint a = AstcUnquantizePow2Weight(packed & 31u, 5u);
+    uint b = AstcUnquantizePow2Weight((packed >> 5u) & 31u, 5u);
+    uint c = AstcUnquantizePow2Weight((packed >> 10u) & 31u, 5u);
+    return index == 0u ? a : (index == 3u ? c : (11u * b + 5u * (index == 1u ? a : c) + 8u) >> 4u);
+}
+
+#include "../Gpu/Shaders/AstcGpuHdrLightmapDecode4x4.hlsl"
+
+uint4 TryLinearWeights(uint4 span, float3 sourceLinear[16], float2 incumbentError, uint4 incumbent)
+{
+    uint mode = span.x & 2047u;
+    bool vertical = mode == kVerticalQ32;
+    if (!vertical && mode != kHorizontalQ32)
+        return incumbent;
+    [unroll] for (uint e = 0u; e < 6u; ++e)
+        g_AstcHdrWork[e].w = ReadBits(span, 17u + 8u * e, 8u);
+    float3 low, high;
+    AstcUnpackHdrRgb(low, high);
+    float3 rawLow = DecodeLns((uint3)low), rawHigh = DecodeLns((uint3)high);
+    float3 delta = rawHigh - rawLow;
+    float3 direction = delta / max(dot(delta, delta), 1e-24);
+    float4 projection[4];
+    [unroll] for (uint i = 0u; i < 16u; ++i)
+        projection[i >> 2u][i & 3u] = saturate(dot(sourceLinear[i] - rawLow, direction));
+    uint4 grid;
+    [unroll] for (uint lineIndex = 0u; lineIndex < 4u; ++lineIndex)
+    {
+        float4 target = vertical ? float4(projection[0][lineIndex], projection[1][lineIndex], projection[2][lineIndex], projection[3][lineIndex]) : projection[lineIndex];
+        grid[lineIndex] = FitLine(target);
+    }
+    float2 error = 0.0;
+    [unroll] for (uint texel = 0u; texel < 16u; ++texel)
+    {
+        uint x = texel & 3u, y = texel >> 2u;
+        uint weight = vertical ? Infill(grid[x], y) : Infill(grid[y], x);
+        float3 d = sourceLinear[texel] - DecodeTexel(low, high, weight);
+        error += float2(dot(d, d), dot(d * d, ExposureWeightSquared(sourceLinear[texel])));
+    }
+    if (error.x >= incumbentError.x || error.y > incumbentError.y * 4.0)
+        return incumbent;
+    uint4 packed = 0u;
+    [unroll] for (uint k = 0u; k < 12u; ++k)
+    {
+        uint lineIndex = vertical ? k & 3u : k / 3u;
+        uint coordinate = vertical ? k >> 2u : k % 3u;
+        AstcWriteBits128(packed, 5u * k, 5u, (grid[lineIndex] >> (5u * coordinate)) & 31u);
+    }
+    packed = AstcReverse128(packed);
+    return uint4(span.xy, (span.z & 15u) | packed.z, packed.w);
+}
+
+[numthreads(8, 8, 1)]
+void RefineLightmapBlockDecode(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _AstcBlockCountX || id.y >= _AstcBlockCountY)
+        return;
+    uint2 pos = id.xy;
+    uint4 incumbent = _AstcSpanBlocks.Load(int3(pos, 0));
+    uint2 metadata = pos * uint2(2u, 1u);
+    if (_AstcSparseMetadataInput.Load(int3(metadata, 0)).w == 0u ||
+        _AstcSparseMetadataInput.Load(int3(metadata + uint2(1u, 0u), 0)).w == 0u)
+    {
+        _AstcDestTex[pos] = incumbent;
+        return;
+    }
+    float3 incumbentLow, incumbentHigh;
+    uint4 incumbentWeights;
+    if (!DecodeTailIncumbent(incumbent, incumbentLow, incumbentHigh, incumbentWeights))
+    {
+        _AstcDestTex[pos] = incumbent;
+        return;
+    }
+    float3 sourceLinear[16], lns[16];
+    float3 mean = 0.0;
+    float2 error = 0.0;
+    [unroll] for (uint i = 0u; i < 16u; ++i)
+    {
+        uint2 pixel = pos * 4u + uint2(i & 3u, i >> 2u);
+        sourceLinear[i] = clamp(_AstcSourceTex.Load(int3(pixel, 0)).rgb, 0.0, 65504.0);
+        uint weight = (incumbentWeights[i >> 2u] >> (8u * (i & 3u))) & 255u;
+        float3 d = sourceLinear[i] - DecodeTexel(incumbentLow, incumbentHigh, weight);
+        error += float2(dot(d, d), dot(d * d, ExposureWeightSquared(sourceLinear[i])));
+    }
+    uint4 packed = incumbent;
+    if (error.x > 0.16)
+    {
+        [unroll] for (uint j = 0u; j < 16u; ++j)
+        {
+            lns[j] = AstcFloatToLns4(float4(sourceLinear[j], 1.0)).rgb;
+            mean += lns[j];
+        }
+        packed = TryScaleQ32(sourceLinear, lns, mean * (1.0 / 16.0), error, packed);
+        if (error.x > 0.2)
+            packed = TryLinearWeights(incumbent, sourceLinear, error, packed);
+    }
+    _AstcDestTex[pos] = packed;
+}

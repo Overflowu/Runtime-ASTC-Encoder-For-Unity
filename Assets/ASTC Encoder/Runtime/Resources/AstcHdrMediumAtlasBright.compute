@@ -1,0 +1,15 @@
+#pragma only_renderers vulkan gles3
+#pragma kernel Bright
+#define BLOCK_X 4
+#define BLOCK_Y 4
+#define ASTC_THREADS_Y 8
+#define ATLAS_BRIGHT
+#define ASTC_HDR_VARIANT
+#define SCHEDULE_READ_ONLY
+#define ASTC_FAST_ONLY
+#define ASTC_DIRECT_ENDPOINT_RANK
+#define ASTC_HDR_BRIGHT_TAIL_DIRECT
+#include "../Gpu/MediumAtlasAb/MipEntry.hlsl"
+#include "../Gpu/MediumAtlasAb/Fit.hlsl"
+#include "../Gpu/MediumAtlasAb/Bright.hlsl"
+#include "../Gpu/MediumAtlasAb/Kernels.hlsl"

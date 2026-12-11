@@ -1,0 +1,10 @@
+#pragma kernel WriteBlock
+
+RWTexture2D<uint4> _AstcMipProbeTarget;
+int4 _AstcMipProbeData;
+
+[numthreads(1, 1, 1)]
+void WriteBlock()
+{
+    _AstcMipProbeTarget[uint2(0u, 0u)] = asuint(_AstcMipProbeData);
+}

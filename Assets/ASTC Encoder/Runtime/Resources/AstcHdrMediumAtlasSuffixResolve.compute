@@ -1,0 +1,60 @@
+#pragma only_renderers gles3
+#pragma kernel ResolveSuffixAlpha
+#define BLOCK_X 4
+#define BLOCK_Y 4
+#define ASTC_THREADS_Y 8
+#define ASTC_HDR_VARIANT
+#define ASTC_NO_2P
+
+Texture2D<uint4> _SuffixPixelsRead;
+Texture2D<uint4> _SuffixSeedsRead;
+RWTexture2D<uint4> _SuffixBlocks;
+#if defined(ASTC_SUFFIX_DESKTOP)
+RWTexture2D<uint4> _SuffixTiny;
+#else
+RWStructuredBuffer<uint4> _SuffixTiny;
+#endif
+uint _AstcMode, _AstcQuality, _AstcIsSRGB, _AstcUseAlphaWeight;
+static uint g_TerminalSide, g_TerminalOffset;
+static const uint k_PixelOffset[6] = {0u, 1024u, 1280u, 1344u, 1360u, 1364u};
+static const uint k_BlockOffset[7] = {0u, 64u, 80u, 84u, 85u, 86u, 87u};
+
+float4 ReadTerminalPixel(uint2 p)
+{
+    uint index = g_TerminalOffset + p.y * g_TerminalSide + p.x;
+    uint pair = index >> 1u;
+    uint4 both = _SuffixPixelsRead.Load(int3(pair & 63u, pair >> 6u, 0));
+    uint2 packed = (index & 1u) != 0u ? both.zw : both.xy;
+    return f16tof32(uint4(packed.x & 65535u, packed.x >> 16u, packed.y & 65535u, packed.y >> 16u));
+}
+
+#include "../Gpu/HdrTerminal/AstcGpuCore.hlsl"
+
+[numthreads(128, 1, 1)]
+void ResolveSuffixAlpha(uint lane : SV_GroupIndex)
+{
+    if (lane >= k_BlockOffset[6])
+        return;
+    uint mip = lane < 64u ? 0u : lane < 80u ? 1u : lane < 84u ? 2u : lane - 81u;
+    uint columns = max(1u, 8u >> mip);
+    uint local = lane - k_BlockOffset[mip];
+    uint2 pos = uint2(local % columns, local / columns);
+    g_TerminalSide = 32u >> mip;
+    g_TerminalOffset = k_PixelOffset[mip];
+    uint4 block = _SuffixSeedsRead.Load(int3(lane, 0u, 0));
+    if (block.x == 0u)
+        block = AstcEncodeBlock(pos.x, pos.y);
+    if (mip < 4u)
+    {
+        const uint row[4] = {0u, 8u, 12u, 14u};
+        _SuffixBlocks[pos + uint2(0u, row[mip])] = block;
+    }
+    else
+    {
+#if defined(ASTC_SUFFIX_DESKTOP)
+        _SuffixTiny[uint2(mip - 4u, 0u)] = block;
+#else
+        _SuffixTiny[mip - 4u] = block;
+#endif
+    }
+}

@@ -1,0 +1,81 @@
+#pragma only_renderers gles3 vulkan
+#pragma kernel ClearNarrowRequests
+
+
+#define BLOCK_X 4
+#define BLOCK_Y 4
+#define ASTC_FIT_SRGB_SOURCE
+
+Texture2D<float4> _AstcSourceTex;
+RWTexture2D<uint4> _AstcDestTex;
+RWByteAddressBuffer _OrmNarrowRequests;
+uint _AstcSrcWidth;
+uint _AstcSrcHeight;
+uint _AstcMipLevel;
+uint _AstcBlockCountX;
+uint _AstcBlockCountY;
+uint _AstcMode;
+uint _AstcIsSRGB;
+#if defined(ASTC_FIT_STRIP)
+uint _AstcSrcYOffset;
+#endif
+
+#include "../Gpu/Shaders/AstcGpuFitOrmNarrow4x4.hlsl"
+
+#if defined(ASTC_FIT_TIERS)
+#include "E:/Projects/Engine/Runtime-ASTC-Encoder-For-Unity/Assets/ASTC Encoder/Runtime/Gpu/Shaders/AstcGpuFitTiers4x4.hlsl"
+#endif
+
+#if defined(ASTC_FIT_GRADIENT_RESOLVE)
+#include "E:/Projects/Engine/Runtime-ASTC-Encoder-For-Unity/Assets/ASTC Encoder/Runtime/Gpu/Shaders/AstcGpuGradientGate4x4.hlsl"
+Texture2D<uint4> _GradientLeanBlocks;
+#endif
+
+
+#pragma kernel EncodeNarrowOrm ASTC_FIT_STATIC_LINEAR
+#pragma kernel EncodeNarrowOrmStrip ASTC_FIT_STATIC_LINEAR ASTC_FIT_STRIP
+
+[numthreads(1, 1, 1)]
+void ClearNarrowRequests(uint3 id : SV_DispatchThreadID)
+{
+    _OrmNarrowRequests.Store4(0u, uint4(0u, 1u, 1u, 0u));
+}
+
+
+[numthreads(8, 8, 1)]
+#if defined(ASTC_FIT_STRIP)
+void EncodeNarrowOrmStrip(uint3 id : SV_DispatchThreadID)
+#else
+void EncodeNarrowOrm(uint3 id : SV_DispatchThreadID)
+#endif
+{
+    if (id.x >= _AstcBlockCountX || id.y >= _AstcBlockCountY)
+        return;
+    if (any(id.xy * 4u + 3u >= uint2(_AstcSrcWidth, _AstcSrcHeight)))
+        return;
+    float4 pixels[16], low, high, sum;
+    uint4 exactBlock;
+    if (AstcLoadFit4x4(id.xy, true, pixels, low, high, sum, exactBlock))
+    {
+        _AstcDestTex[id.xy] = exactBlock;
+        return;
+    }
+    if (TryOrmPlatesExact(pixels, low, high, exactBlock))
+    {
+        _AstcDestTex[id.xy] = exactBlock;
+        return;
+    }
+    if (low.a < 255.0 && TryScalarQ6(pixels, low, high, sum, exactBlock))
+    {
+        _AstcDestTex[id.xy] = exactBlock;
+        return;
+    }
+    uint index;
+    _OrmNarrowRequests.InterlockedAdd(12u, 1u, index);
+    _OrmNarrowRequests.Store(16u + 4u * index, id.x + _AstcBlockCountX * id.y);
+    if ((index & 63u) == 0u)
+    {
+        uint previous;
+        _OrmNarrowRequests.InterlockedMax(0u, 1u + (index >> 6u), previous);
+    }
+}

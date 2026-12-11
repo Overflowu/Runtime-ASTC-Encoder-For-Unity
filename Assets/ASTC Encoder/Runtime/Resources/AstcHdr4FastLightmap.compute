@@ -1,0 +1,111 @@
+#pragma only_renderers vulkan gles3
+#pragma kernel ClassifyFastLightmap ASTC_HDR_VARIANT ASTC_FAST_ONLY ASTC_HDR_FAST_LIGHTMAP_CLASSIFY
+#pragma kernel EncodeFastLightmap ASTC_HDR_VARIANT ASTC_FAST_ONLY ASTC_DUAL_FIXED_PACK ASTC_HDR_FAST_LIGHTMAP
+#pragma kernel ResolveFastLightmap ASTC_HDR_VARIANT ASTC_FAST_ONLY ASTC_DUAL_QUEUE_PRIMARY ASTC_DUAL_FIXED_PACK ASTC_DUAL_DIRECT_RANK ASTC_HDR_REUSE_RAW_BOUNDS ASTC_HDR_LNS_HINGES ASTC_HDR_INTEGER_MANTISSA ASTC_HDR_PAIRED_SWEEPS
+
+#define BLOCK_X 4
+#define BLOCK_Y 4
+#define ASTC_THREADS_Y 8
+#define ASTC_CUSTOM_FAST_ENTRY
+#include "../Gpu/Shaders/AstcGpuEntry.hlsl"
+#include "../Gpu/Shaders/AstcGpuHdrFastQueue4x4.hlsl"
+
+#if defined(ASTC_HDR_FAST_LIGHTMAP_CLASSIFY)
+RWByteAddressBuffer _HdrRouteArgs;
+RWByteAddressBuffer _HdrFastQueue;
+RWByteAddressBuffer _HdrFastLightmapRejected;
+groupshared uint lightmapVotes[64];
+
+[numthreads(8, 8, 1)]
+void ClassifyFastLightmap(uint3 thread : SV_GroupThreadID, uint index : SV_GroupIndex)
+{
+    uint2 edge = uint2(_AstcSrcWidth, _AstcSrcHeight) - 1u;
+    uint hits = 0u;
+    [unroll] for (uint part = 0u; part < 4u; ++part)
+    {
+        uint2 tap = thread.xy + 8u * uint2(part & 1u, part >> 1u);
+        uint2 pixel = (tap * edge + edge / 2u) / 16u;
+        float4 texel = _AstcSourceTex.Load(int3(pixel, _AstcMipLevel));
+        hits += texel.a >= 0.999 && texel.a <= 1.001 && max(texel.r, max(texel.g, texel.b)) >= 8.0 ? 1u : 0u;
+    }
+    lightmapVotes[index] = hits;
+    GroupMemoryBarrierWithGroupSync();
+    if (index < 8u)
+    {
+        uint sum = 0u;
+        [unroll] for (uint row = 0u; row < 8u; ++row)
+            sum += lightmapVotes[index + row * 8u];
+        lightmapVotes[index] = sum;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (index == 0u)
+    {
+        uint sum = 0u;
+        [unroll] for (uint column = 0u; column < 8u; ++column)
+            sum += lightmapVotes[column];
+        bool lightmap = sum >= 32u;
+        uint3 dense = uint3((uint2(_AstcBlockCountX, _AstcBlockCountY) + 7u) >> 3u, 1u);
+        uint3 skip = uint3(0u, 1u, 1u);
+        _HdrRouteArgs.Store3(0u, lightmap ? skip : dense);
+        _HdrRouteArgs.Store3(12u, lightmap ? dense : skip);
+        _HdrFastQueue.Store4(0u, uint4(0u, 1u, 1u, 0u));
+        _HdrFastLightmapRejected.Store4(0u, uint4(0u, 1u, 1u, 0u));
+    }
+}
+#elif defined(ASTC_HDR_FAST_LIGHTMAP)
+#include "../Gpu/Shaders/AstcGpuHdrFastLightmap4x4.hlsl"
+
+RWByteAddressBuffer _HdrFastLightmapRejected;
+
+[numthreads(8, 8, 1)]
+void EncodeFastLightmap(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _AstcBlockCountX || id.y >= _AstcBlockCountY)
+        return;
+
+    uint4 block = AstcEncodeHdrFastLightmap(id.xy * 4u);
+    if (block.x != 0u)
+    {
+        _AstcDestTex[id.xy] = block;
+        return;
+    }
+
+    uint slot;
+    _HdrFastLightmapRejected.InterlockedAdd(12u, 1u, slot);
+    _HdrFastLightmapRejected.Store(16u + slot * 4u, id.y * _AstcBlockCountX + id.x);
+    if ((slot & 63u) == 0u)
+    {
+        uint previous;
+        _HdrFastLightmapRejected.InterlockedMax(0u, (slot >> 6u) + 1u, previous);
+    }
+}
+#else
+ByteAddressBuffer _HdrFastLightmapRejected;
+RWByteAddressBuffer _HdrFastQueue;
+
+[numthreads(64, 1, 1)]
+void ResolveFastLightmap(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _HdrFastLightmapRejected.Load(12u))
+        return;
+
+    uint index = _HdrFastLightmapRejected.Load(16u + id.x * 4u);
+    uint2 pos = uint2(index % _AstcBlockCountX, index / _AstcBlockCountX);
+    g_AstcDualChannel = 0u;
+    uint4 block = AstcEncodeHdrFast4x4(pos * 4u);
+    if (g_AstcDualChannel == 0u)
+    {
+        _AstcDestTex[pos] = block;
+        return;
+    }
+
+    uint slot;
+    _HdrFastQueue.InterlockedAdd(12u, 1u, slot);
+    _HdrFastQueue.Store(16u + slot * 4u, index * 4u + g_AstcDualChannel - 1u);
+    if ((slot & 63u) == 0u)
+    {
+        uint previous;
+        _HdrFastQueue.InterlockedMax(0u, (slot >> 6u) + 1u, previous);
+    }
+}
+#endif

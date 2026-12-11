@@ -1,0 +1,618 @@
+#pragma only_renderers vulkan gles3
+#pragma kernel SelectAlphaUiPaletteLocal ASTC_GRADIENT_JOINT ASTC_UI_PALETTE_SELECT
+
+#define BLOCK_X 4
+#define BLOCK_Y 4
+#define ASTC_FIT_SRGB_SOURCE
+
+Texture2D<float4> _AstcSourceTex;
+RWTexture2D<uint4> _AstcDestTex;
+uint _AstcSrcWidth;
+uint _AstcSrcHeight;
+uint _AstcMipLevel;
+uint _AstcBlockCountX;
+uint _AstcBlockCountY;
+uint _AstcMode;
+uint _AstcIsSRGB;
+uint _AstcEnableSeparableAlpha;
+uint _AstcEnableNaturalMedium;
+#if defined(ASTC_FIT_STRIP)
+uint _AstcSrcYOffset;
+#endif
+
+#include "../Gpu/Shaders/AstcGpuFit4x4.hlsl"
+#include "../Gpu/Shaders/AstcGpuGradientGate4x4.hlsl"
+#include "../Gpu/Shaders/AstcAlphaSeparable4x4.hlsl"
+static const uint kAstcLdrRouteSeparable = 3u;
+
+#if defined(ASTC_FIT_TIERS)
+#include "../Gpu/Shaders/AstcGpuFitTiers4x4.hlsl"
+#endif
+
+uint AstcAlphaPaletteRank(uint sample, uint4 limits, uint lastLimit)
+{
+    uint twice = sample * 2u;
+    return (uint)(twice > limits.x) + (uint)(twice > limits.y) + (uint)(twice > limits.z) +
+        (uint)(twice > limits.w) + (uint)(twice > lastLimit);
+}
+
+uint AstcAlphaPaletteQ6Trial(float4 pixels[16], uint low, uint high)
+{
+    uint range = high - low;
+    uint4 middle = low + ((range * uint4(12u, 25u, 39u, 52u) + 32u) >> 6u);
+    uint4 limits = uint4(low, middle.xyz) + middle;
+    uint lastLimit = middle.w + high;
+
+    uint error = 0u;
+    [unroll] for (uint index = 0u; index < 16u; ++index)
+    {
+        uint alpha = (uint)pixels[index].a;
+        uint twice = alpha * 2u;
+        uint lower = twice > limits.y ? middle.y : (twice > limits.x ? middle.x : low);
+        uint upper = twice > limits.w ? (twice > lastLimit ? high : middle.w) : middle.z;
+        uint closest = twice > limits.z ? upper : lower;
+        int residual = (int)alpha - (int)closest;
+        error += (uint)(residual * residual);
+    }
+    return error;
+}
+
+bool AstcTryConstantAlphaQ2(float4 pixels[16], float4 low, float4 high, uint2 extent, out uint4 block)
+{
+    block = 0u;
+    float4 span = high - low;
+    if (!all(extent == 4u) || span.a != 0.0 || any(span.rgb > 2.0) ||
+        dot(uint3(span.rgb > 0.0), 1u.xxx) != 2u)
+        return false;
+
+    uint primary = span.r > 0.0 ? 0u : 1u;
+    uint secondary = span.b > 0.0 ? 2u : 1u;
+    uint2 first = uint2(low[primary], low[secondary]);
+    uint2 last = uint2(high[primary], high[secondary]);
+    uint2 lowCount = 0u, highCount = 0u;
+    [unroll] for (uint index = 0u; index < 16u; ++index)
+    {
+        uint2 pixel = uint2(pixels[index][primary], pixels[index][secondary]);
+        lowCount += uint2(pixel == first);
+        highCount += uint2(pixel == last);
+    }
+    uint2 midCount = 16u - lowCount - highCount;
+    // A three-code input is best represented by omitting its least frequent code.
+    first += uint2(lowCount < midCount && lowCount <= highCount);
+    last -= uint2(highCount < midCount && highCount < lowCount);
+
+    uint weights = 0u;
+    uint2 mid = first + last;
+    [unroll] for (uint index = 0u; index < 16u; ++index)
+    {
+        uint2 pixel = uint2(pixels[index][primary], pixels[index][secondary]);
+        uint2 bits = uint2(pixel * 2u > mid);
+        weights |= (bits.x | (bits.y << 1u)) << (2u * index);
+    }
+
+    const uint4 channels = uint4(0u, 1u, 2u, 3u);
+    uint4 lo = channels == primary ? first.x : (channels == secondary ? first.y : (uint4)low);
+    uint4 hi = channels == primary ? last.x : (channels == secondary ? last.y : (uint4)high);
+    block = AstcFitPackLiteralQ256(lo, hi, true);
+    block.x = (block.x & ~2047u) | 0x441u;
+    block.z |= secondary << 30u;
+    block.w = reversebits(weights);
+    return true;
+}
+
+uint AstcAlphaPaletteQ6Code(uint rank)
+{
+    uint folded = min(rank, 5u - rank);
+    return (folded << 1u) | (uint)(folded != rank);
+}
+
+uint AstcAlphaPalettePackFive(uint a, uint b, uint c, uint d, uint e)
+{
+    uint trits = AstcPack5Trits(a >> 1u, b >> 1u, c >> 1u, d >> 1u, e >> 1u);
+    return (a & 1u) | ((trits & 3u) << 1u) | ((b & 1u) << 3u) | ((trits & 12u) << 2u) |
+        ((c & 1u) << 6u) | ((trits & 16u) << 3u) | ((d & 1u) << 8u) |
+        ((trits & 96u) << 4u) | ((e & 1u) << 11u) | ((trits & 128u) << 5u);
+}
+
+uint4 AstcAlphaPalettePackQ6(float4 pixels[16], uint3 rgb, uint low, uint high)
+{
+    uint range = high - low;
+    uint4 middle = low + ((range * uint4(12u, 25u, 39u, 52u) + 32u) >> 6u);
+    uint4 limits = uint4(low, middle.xyz) + middle;
+    uint lastLimit = middle.w + high;
+    uint codes[16];
+    [unroll] for (uint i = 0u; i < 16u; ++i)
+        codes[i] = AstcAlphaPaletteQ6Code(AstcAlphaPaletteRank((uint)pixels[i].a, limits, lastLimit));
+
+    uint first = AstcAlphaPalettePackFive(codes[0], codes[1], codes[2], codes[3], codes[4]);
+    uint second = AstcAlphaPalettePackFive(codes[5], codes[6], codes[7], codes[8], codes[9]);
+    uint third = AstcAlphaPalettePackFive(codes[10], codes[11], codes[12], codes[13], codes[14]);
+    uint tail = AstcAlphaPalettePackFive(codes[15], 0u, 0u, 0u, 0u) & 7u;
+    uint endpoints0 = rgb.r * 257u | (rgb.g * 257u << 16u);
+    uint endpoints1 = rgb.b * 257u | (low << 16u) | (high << 24u);
+    return uint4(0x18043u | (endpoints0 << 17u), (endpoints0 >> 15u) | (endpoints1 << 17u),
+        (endpoints1 >> 15u) | reversebits((third >> 6u) | (tail << 7u)),
+        reversebits(first | (second << 13u) | (third << 26u)));
+}
+
+bool AstcTryScalarAlpha(float4 pixels[16], float4 low, float4 high, float4 sum, uint2 extent, out uint4 block)
+{
+    block = 0u;
+    if (!all(extent == 4u) || any(high.rgb - low.rgb > 2.0) || high.a == low.a)
+        return false;
+    uint3 rgb = ((uint3)sum.rgb + 8u) >> 4u;
+    uint rgbError = 0u;
+    [unroll] for (uint i = 0u; i < 16u; ++i)
+    {
+        int3 residual = (int3)pixels[i].rgb - (int3)rgb;
+        rgbError += (uint)dot(residual, residual);
+    }
+    // For 16 RGBA texels, an SSE of 36 is an RMSE of 0.75 byte values.
+    if (rgbError > 36u)
+        return false;
+
+    uint budget = 36u - rgbError;
+    uint first = (uint)low.a, last = (uint)high.a;
+    if (AstcAlphaPaletteQ6Trial(pixels, first, last) > budget)
+    {
+        // Expanding one range gives a four-step ramp two additional palette entries.
+        uint stretch = (2u * (last - first) + 1u) / 3u;
+        if (last + stretch <= 255u)
+            last += stretch;
+        else
+            first -= min(stretch, first);
+        if (AstcAlphaPaletteQ6Trial(pixels, first, last) > budget)
+            return false;
+    }
+    block = AstcAlphaPalettePackQ6(pixels, rgb, first, last);
+    return true;
+}
+
+RWTexture2D<uint> _ScalarCounter;
+Texture2D<uint> _ScalarCounterInput;
+RWTexture2D<uint4> _ScalarWork;
+Texture2D<uint4> _ScalarWorkInput;
+
+#if defined(ASTC_ALPHA_MEDIUM_INDIRECT)
+// Dispatch arguments and rejected-block indices must use different buffers
+// when the producer is itself dispatched indirectly.
+RWByteAddressBuffer _AlphaRouteWork;
+RWByteAddressBuffer _AlphaWork;
+ByteAddressBuffer _AlphaWorkInput;
+uint _AlphaDispatchRows;
+
+void ResetAlphaMediumIndirect(uint route)
+{
+    uint rows = _AlphaDispatchRows == 0u ? _AstcBlockCountY : _AlphaDispatchRows;
+    uint2 grid = (uint2(_AstcBlockCountX, rows) + 7u) >> 3u;
+    bool scalar = route == kAstcLdrRouteAlpha;
+    bool separable = route == kAstcLdrRouteSeparable;
+    bool natural = route == kAstcLdrRouteNatural;
+#if defined(ASTC_UI_PALETTE_SELECT)
+    bool palette = route == 6u;
+    _AlphaRouteWork.Store3(72u, uint3(palette ? grid : uint2(0u, 1u), 1u));
+    _AlphaRouteWork.Store3(0u, uint3(scalar || separable || natural || palette ? 0u : grid, 1u));
+#else
+    _AlphaRouteWork.Store3(0u, uint3(scalar || separable || natural ? 0u : grid, 1u));
+#endif
+    _AlphaRouteWork.Store3(12u, uint3(route == kAstcLdrRouteGradient ? grid : 0u, 1u));
+    _AlphaRouteWork.Store3(24u, uint3(scalar ? grid : 0u, 1u));
+    _AlphaRouteWork.Store3(36u, uint3(separable ? grid : 0u, 1u));
+    _AlphaRouteWork.Store3(48u, uint3(natural ? grid : 0u, 1u));
+    _AlphaRouteWork.Store3(60u, uint3(natural ? (_AstcBlockCountX * rows + 63u) / 64u : 0u, 1u, 1u));
+    _AlphaWork.Store4(0u, uint4(0u, 1u, 1u, 0u));
+}
+#endif
+
+void AppendAlphaFourWork(uint2 block)
+{
+    uint slot;
+#if defined(ASTC_ALPHA_MEDIUM_INDIRECT)
+    _AlphaWork.InterlockedAdd(12u, 1u, slot);
+    _AlphaWork.Store(16u + 4u * slot, block.x + block.y * _AstcBlockCountX);
+    if ((slot & 63u) == 0u)
+    {
+        uint previous;
+        _AlphaWork.InterlockedMax(0u, 1u + (slot >> 6u), previous);
+    }
+#else
+    InterlockedAdd(_ScalarCounter[uint2(0u, 0u)], 1u, slot);
+    _ScalarWork[uint2(slot % _AstcBlockCountX, slot / _AstcBlockCountX)] = uint4(block, 0u, 0u);
+#endif
+}
+
+#if defined(ASTC_UI_PALETTE_SELECT)
+RWByteAddressBuffer _UiQueue;
+RWByteAddressBuffer _UiDispatch;
+#if !defined(ASTC_ALPHA_MEDIUM_INDIRECT)
+RWByteAddressBuffer _UiProducerDispatch;
+#endif
+groupshared uint uiSolidKey[64];
+groupshared uint uiSolid[64];
+#endif
+groupshared uint scalarHits[64];
+#if defined(ASTC_GRADIENT_JOINT)
+groupshared uint naturalHits[64];
+#endif
+
+[numthreads(8, 8, 1)]
+#if defined(ASTC_UI_PALETTE_SELECT) && defined(ASTC_ALPHA_MEDIUM_INDIRECT)
+void SelectAlphaUiPaletteIndirect(uint3 thread : SV_GroupThreadID, uint index : SV_GroupIndex)
+#elif defined(ASTC_GRADIENT_JOINT) && defined(ASTC_ALPHA_MEDIUM_INDIRECT)
+void SelectAlphaMediumIndirect(uint3 thread : SV_GroupThreadID, uint index : SV_GroupIndex)
+#elif defined(ASTC_UI_PALETTE_SELECT)
+void SelectAlphaUiPaletteLocal(uint3 thread : SV_GroupThreadID, uint index : SV_GroupIndex)
+#elif defined(ASTC_GRADIENT_JOINT)
+void SelectAlphaGradientPipeline(uint3 thread : SV_GroupThreadID, uint index : SV_GroupIndex)
+#else
+void SelectScalarPipeline(uint3 thread : SV_GroupThreadID, uint index : SV_GroupIndex)
+#endif
+{
+    uint2 blockExtent = uint2(_AstcBlockCountX, _AstcBlockCountY);
+    uint2 block = ((2u * thread.xy + 1u) * blockExtent) / 16u;
+    uint2 lastTexel = uint2(_AstcSrcWidth, _AstcSrcHeight) - 1u;
+    float4 low = 1.0, high = 0.0;
+#if defined(ASTC_GRADIENT_JOINT)
+    float4 pixels[16];
+#endif
+    [unroll] for (uint pixel = 0u; pixel < 16u; ++pixel)
+    {
+        uint2 pos = min(4u * block + uint2(pixel & 3u, pixel >> 2u), lastTexel);
+        float4 sampleColor = saturate(_AstcSourceTex.Load(int3(pos, _AstcMipLevel)));
+#if defined(ASTC_GRADIENT_JOINT)
+        pixels[pixel] = sampleColor;
+#endif
+        low = min(low, sampleColor);
+        high = max(high, sampleColor);
+    }
+    uint4 range = (uint4)AstcFitSourceToBytes(high) - (uint4)AstcFitSourceToBytes(low);
+    uint3 changing = uint3(range.rgb > 0u);
+    uint changingChannels = changing.r + changing.g + changing.b;
+    bool potential = all(range.rgb <= 2u) && (range.a > 0u || changingChannels == 2u);
+    uint counts = (uint)potential;
+#if defined(ASTC_GRADIENT_JOINT)
+    if (low.a == 1.0 && all(range.rgb <= 2u) && all(high.rgb - low.rgb <= 0.018))
+    {
+        float3 first = pixels[0].rgb;
+        float3 second = first == low.rgb ? high.rgb : low.rgb;
+        bool binary = true;
+        [unroll] for (uint pixel = 1u; pixel < 16u; ++pixel)
+            binary = binary && (all(pixels[pixel].rgb == first) || all(pixels[pixel].rgb == second));
+        // Each count is at most 64, so reduction can sum all three together.
+        counts |= 256u | ((uint)!binary << 16u);
+    }
+    if (_AstcEnableSeparableAlpha != 0u && range.a == 0u && all(range.rgb <= 3u) && changingChannels == 2u)
+    {
+        uint4 encoded;
+        if (AstcTrySeparableAlpha4x4(pixels, low, high, encoded))
+            counts |= 1u << 24u;
+    }
+    uint natural = 0u;
+    if (_AstcEnableNaturalMedium != 0u && low.a == 1.0 && max(range.r, max(range.g, range.b)) >= 16u)
+    {
+        // Curvature rejects smooth ramps. Using four outer rows and
+        // columns samples both spatial directions without another fetch.
+        float3 curvature = 0.0;
+        [unroll] for (uint i = 0u; i < 2u; ++i)
+        {
+            uint row = 12u * i;
+            uint column = 3u * i;
+            curvature = max(curvature, abs(pixels[row].rgb - 2.0 * pixels[row + 1u].rgb + pixels[row + 2u].rgb));
+            curvature = max(curvature, abs(pixels[row + 1u].rgb - 2.0 * pixels[row + 2u].rgb + pixels[row + 3u].rgb));
+            curvature = max(curvature, abs(pixels[column].rgb - 2.0 * pixels[column + 4u].rgb + pixels[column + 8u].rgb));
+            curvature = max(curvature, abs(pixels[column + 4u].rgb - 2.0 * pixels[column + 8u].rgb + pixels[column + 12u].rgb));
+        }
+        float3 span = high.rgb - low.rgb;
+        natural = max(curvature.r, max(curvature.g, curvature.b)) > 0.28 * max(span.r, max(span.g, span.b));
+    }
+    // The low byte counts detailed tiles. The next byte counts opaque tiles.
+    naturalHits[index] = natural | ((uint)(low.a == 1.0) << 8u);
+#endif
+#if defined(ASTC_UI_PALETTE_SELECT)
+    uiSolid[index] = (uint)(low.a == 1.0 && all(low == high));
+    uint3 rgb = (uint3)AstcFitSourceToBytes(low).rgb;
+    // Store an integer ordering of opaque sampled sRGB8 colors.
+    uiSolidKey[index] = rgb.r | (rgb.g << 8u) | (rgb.b << 16u);
+#endif
+    scalarHits[index] = counts;
+    GroupMemoryBarrierWithGroupSync();
+
+    if (index < 8u)
+    {
+        uint total = 0u;
+        [unroll] for (uint row = 0u; row < 8u; ++row)
+            total += scalarHits[8u * row + index];
+        scalarHits[index] = total;
+#if defined(ASTC_GRADIENT_JOINT)
+        uint detailTotal = 0u;
+        [unroll] for (uint row = 0u; row < 8u; ++row)
+            detailTotal += naturalHits[8u * row + index];
+        naturalHits[index] = detailTotal;
+#endif
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (index == 0u)
+    {
+        uint total = 0u;
+        [unroll] for (uint column = 0u; column < 8u; ++column)
+            total += scalarHits[column];
+        uint route = kAstcLdrRouteStock;
+        if ((total & 255u) >= 48u)
+            route = kAstcLdrRouteAlpha;
+#if defined(ASTC_GRADIENT_JOINT)
+        else if (AstcGradientCoverageEnough((total >> 8u) & 255u, (total >> 16u) & 255u))
+            route = kAstcLdrRouteGradient;
+        else if ((total >> 24u) >= 32u)
+            route = kAstcLdrRouteSeparable;
+        else if (_AstcEnableNaturalMedium != 0u)
+        {
+            uint detailTotal = 0u;
+            [unroll] for (uint column = 0u; column < 8u; ++column)
+                detailTotal += naturalHits[column];
+            if ((detailTotal & 255u) >= 36u && (detailTotal >> 8u) >= 60u)
+                route = kAstcLdrRouteNatural;
+        }
+#endif
+#if defined(ASTC_UI_PALETTE_SELECT)
+        if (route == kAstcLdrRouteStock)
+        {
+            uint solidCount = 0u;
+            uint minKey = 0xFFFFFFFFu, maxKey = 0u;
+            [loop] for (uint i = 0u; i < 64u; ++i)
+            {
+                uint isSolid = uiSolid[i];
+                uint key = uiSolidKey[i];
+                solidCount += isSolid;
+                minKey = min(minKey, isSolid != 0u ? key : 0xFFFFFFFFu);
+                maxKey = max(maxKey, isSolid != 0u ? key : 0u);
+            }
+            if (solidCount >= 56u && minKey < maxKey)
+            {
+                uint interiorCount = 0u;
+                [loop] for (uint j = 0u; j < 64u; ++j)
+                {
+                    uint key = uiSolidKey[j];
+                    interiorCount += uiSolid[j] & (uint)(key > minKey) & (uint)(key < maxKey);
+                }
+                if (interiorCount != 0u)
+                    route = 6u;
+            }
+        }
+#endif
+        _ScalarCounter[uint2(1u, 0u)] = route;
+        _ScalarCounter[uint2(0, 0)] = 0u;
+#if defined(ASTC_ALPHA_MEDIUM_INDIRECT)
+        ResetAlphaMediumIndirect(route);
+#endif
+    }
+}
+
+[numthreads(1, 1, 1)]
+void ResetScalarStripCount()
+{
+    _ScalarCounter[uint2(0u, 0u)] = 0u;
+}
+
+#if defined(ASTC_ALPHA_MEDIUM_INDIRECT)
+[numthreads(1, 1, 1)]
+void ResetAlphaMediumIndirectStrip()
+{
+    uint route = _ScalarCounter[uint2(1u, 0u)];
+    _ScalarCounter[uint2(0u, 0u)] = 0u;
+    ResetAlphaMediumIndirect(route);
+}
+#endif
+
+[numthreads(8, 8, 1)]
+#if defined(ASTC_ALPHA_MEDIUM_INDIRECT) && defined(ASTC_FIT_STRIP)
+void RouteScalarIndirectStrip(uint3 id : SV_DispatchThreadID)
+#elif defined(ASTC_ALPHA_MEDIUM_INDIRECT)
+void RouteScalarIndirect(uint3 id : SV_DispatchThreadID)
+#elif defined(ASTC_FIT_STRIP)
+void RouteScalarBlocksStrip(uint3 id : SV_DispatchThreadID)
+#else
+void RouteScalarBlocks(uint3 id : SV_DispatchThreadID)
+#endif
+{
+    [branch] if (_ScalarCounter[uint2(1u, 0u)] != kAstcLdrRouteAlpha)
+        return;
+    if (id.x >= _AstcBlockCountX || id.y >= _AstcBlockCountY)
+        return;
+    float4 pixels[16], low, high, sum;
+    uint4 block;
+    uint2 extent = min(4u, uint2(_AstcSrcWidth, _AstcSrcHeight) - id.xy * 4u);
+    if (AstcLoadFit4x4(id.xy, _AstcMode != 0u, pixels, low, high, sum, block))
+    {
+        _AstcDestTex[id.xy] = block;
+        return;
+    }
+    if (_AstcMode != 0u && AstcFitUsesSrgbSource())
+    {
+        if (AstcTryScalarAlpha(pixels, low, high, sum, extent, block))
+        {
+            _AstcDestTex[id.xy] = block;
+            return;
+        }
+        if (AstcTryConstantAlphaQ2(pixels, low, high, extent, block))
+        {
+            _AstcDestTex[id.xy] = block;
+            return;
+        }
+    }
+    AppendAlphaFourWork(id.xy);
+}
+
+[numthreads(8, 8, 1)]
+#if defined(ASTC_ALPHA_MEDIUM_INDIRECT) && defined(ASTC_FIT_STRIP)
+void RouteSeparableIndirectStrip(uint3 id : SV_DispatchThreadID)
+#elif defined(ASTC_ALPHA_MEDIUM_INDIRECT)
+void RouteSeparableIndirect(uint3 id : SV_DispatchThreadID)
+#elif defined(ASTC_FIT_STRIP)
+void RouteSeparableBlocksStrip(uint3 id : SV_DispatchThreadID)
+#else
+void RouteSeparableBlocks(uint3 id : SV_DispatchThreadID)
+#endif
+{
+    [branch] if (_ScalarCounter[uint2(1u, 0u)] != kAstcLdrRouteSeparable)
+        return;
+    if (id.x >= _AstcBlockCountX || id.y >= _AstcBlockCountY)
+        return;
+
+    uint2 origin = 4u * id.xy;
+#if defined(ASTC_FIT_STRIP)
+    origin.y += _AstcSrcYOffset;
+#endif
+    float4 pixels[16];
+    float4 low = 1.0, high = 0.0;
+    [unroll] for (uint i = 0u; i < 16u; ++i)
+    {
+        float4 color = saturate(_AstcSourceTex.Load(int3(origin + uint2(i & 3u, i >> 2u), _AstcMipLevel)));
+        pixels[i] = color;
+        low = min(low, color);
+        high = max(high, color);
+    }
+
+    uint4 block;
+    if (AstcTrySeparableAlpha4x4(pixels, low, high, block))
+    {
+        _AstcDestTex[id.xy] = block;
+        return;
+    }
+    AppendAlphaFourWork(id.xy);
+}
+
+#if defined(ASTC_FIT_TIERS)
+#if defined(ASTC_GRADIENT_JOINT)
+Texture2D<uint4> _GradientLeanBlocks;
+#endif
+
+#if defined(ASTC_FIT_MEDIUM)
+static const bool kScalarThorough = false;
+#else
+static const bool kScalarThorough = true;
+#endif
+
+void EncodeScalarFallback(uint2 block)
+{
+    if (block.x >= _AstcBlockCountX || block.y >= _AstcBlockCountY)
+        return;
+    float4 pixels[16], low, high, sum;
+    uint4 best;
+    if (AstcLoadFit4x4(block, _AstcMode != 0u, pixels, low, high, sum, best))
+    {
+        _AstcDestTex[block] = best;
+        return;
+    }
+    uint2 extent = min(4u, uint2(_AstcSrcWidth, _AstcSrcHeight) - block * 4u);
+    _AstcDestTex[block] = AstcFitTier4x4(pixels, low, high, sum, extent, kScalarThorough);
+}
+
+#if defined(ASTC_ALPHA_COMPACT)
+[numthreads(64, 1, 1)]
+#if defined(ASTC_ALPHA_MEDIUM_INDIRECT) && defined(ASTC_FIT_STRIP)
+void CompleteAlphaMediumIndirectStrip(uint3 id : SV_DispatchThreadID)
+#elif defined(ASTC_ALPHA_THOROUGH_INDIRECT)
+void CompleteAlphaThoroughIndirect(uint3 id : SV_DispatchThreadID)
+#elif defined(ASTC_ALPHA_MEDIUM_INDIRECT)
+void CompleteAlphaMediumIndirect(uint3 id : SV_DispatchThreadID)
+#elif defined(ASTC_FIT_STRIP) && defined(ASTC_FIT_MEDIUM)
+void CompleteAlphaCompactMedStrip(uint3 id : SV_DispatchThreadID)
+#elif defined(ASTC_FIT_STRIP)
+void CompleteAlphaCompactFullStrip(uint3 id : SV_DispatchThreadID)
+#elif defined(ASTC_FIT_MEDIUM)
+void CompleteAlphaCompactMed(uint3 id : SV_DispatchThreadID)
+#else
+void CompleteAlphaCompactFull(uint3 id : SV_DispatchThreadID)
+#endif
+{
+#if defined(SHADER_API_GLES3)
+#if defined(ASTC_ALPHA_MEDIUM_INDIRECT)
+    if (id.x >= _AlphaWorkInput.Load(12u))
+        return;
+    uint block = _AlphaWorkInput.Load(16u + 4u * id.x);
+    EncodeScalarFallback(uint2(block % _AstcBlockCountX, block / _AstcBlockCountX));
+#else
+    uint route = _ScalarCounterInput.Load(int3(1, 0, 0));
+    [branch] if (route != kAstcLdrRouteAlpha && route != kAstcLdrRouteSeparable && route != kAstcLdrRouteNatural)
+        return;
+    if (id.x >= _ScalarCounterInput.Load(int3(0, 0, 0)))
+        return;
+    uint3 item = _ScalarWorkInput.Load(int3(id.x % _AstcBlockCountX, id.x / _AstcBlockCountX, 0)).xyz;
+    if (route != kAstcLdrRouteNatural || item.z == 0u)
+        EncodeScalarFallback(item.xy);
+#endif
+#endif
+}
+#else
+#if defined(ASTC_FIT_STRIP) && !defined(ASTC_FIT_MEDIUM) && defined(SHADER_API_VULKAN)
+#define ASTC_ALPHA_RESOLVE_THREADS_X 32
+#define ASTC_ALPHA_RESOLVE_THREADS_Y 2
+#else
+#define ASTC_ALPHA_RESOLVE_THREADS_X 8
+#define ASTC_ALPHA_RESOLVE_THREADS_Y 8
+#endif
+[numthreads(ASTC_ALPHA_RESOLVE_THREADS_X, ASTC_ALPHA_RESOLVE_THREADS_Y, 1)]
+#if defined(ASTC_FIT_STRIP) && defined(ASTC_FIT_MEDIUM)
+void ResolveAlphaGradientMedStrip(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+#elif defined(ASTC_FIT_STRIP)
+void ResolveAlphaGradientFullStrip(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+#elif defined(ASTC_GRADIENT_JOINT) && defined(ASTC_FIT_MEDIUM)
+void ResolveAlphaGradientMed(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+#elif defined(ASTC_UI_PALETTE_RESOLVE)
+void ResolveAlphaUiPaletteFull(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+#elif defined(ASTC_GRADIENT_JOINT)
+void ResolveAlphaGradientFull(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+#elif defined(ASTC_FIT_MEDIUM)
+void CompleteScalarMed(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+#else
+void CompleteScalarFull(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+#endif
+{
+#if defined(SHADER_API_VULKAN) || defined(ASTC_GRADIENT_JOINT)
+    uint2 block = id.xy;
+    uint route = _ScalarCounterInput.Load(int3(1, 0, 0));
+#if defined(ASTC_UI_PALETTE_RESOLVE)
+    [branch] if (route == 6u)
+        return;
+#endif
+#if !defined(ASTC_FIT_MEDIUM) && defined(ASTC_GRADIENT_JOINT)
+    static const uint kNaturalThoroughRoute = 5u;
+    [branch] if (route == kNaturalThoroughRoute)
+        return;
+#endif
+#if defined(ASTC_GRADIENT_JOINT)
+    [branch] if (route == kAstcLdrRouteGradient)
+    {
+        if (block.x >= _AstcBlockCountX || block.y >= _AstcBlockCountY)
+            return;
+        uint4 ready = _GradientLeanBlocks.Load(int3(block, 0));
+        if (ready.x != 0u)
+        {
+            _AstcDestTex[block] = ready;
+            return;
+        }
+    }
+#endif
+    [branch] if (route == kAstcLdrRouteAlpha || route == kAstcLdrRouteSeparable || route == kAstcLdrRouteNatural)
+    {
+#if defined(SHADER_API_GLES3)
+        return;
+#else
+        uint groupsX = (_AstcBlockCountX + ASTC_ALPHA_RESOLVE_THREADS_X - 1u) / ASTC_ALPHA_RESOLVE_THREADS_X;
+        uint workIndex = (group.x + group.y * groupsX) * (ASTC_ALPHA_RESOLVE_THREADS_X * ASTC_ALPHA_RESOLVE_THREADS_Y) + lane;
+        if (workIndex >= _ScalarCounterInput.Load(int3(0, 0, 0)))
+            return;
+        uint3 item = _ScalarWorkInput.Load(int3(workIndex % _AstcBlockCountX, workIndex / _AstcBlockCountX, 0)).xyz;
+        if (route == kAstcLdrRouteNatural && item.z != 0u)
+            return;
+        block = item.xy;
+#endif
+    }
+    EncodeScalarFallback(block);
+#endif
+}
+#endif
+
+#endif
+

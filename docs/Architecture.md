@@ -38,7 +38,7 @@ Located under `Assets/ASTC Encoder/Runtime/Gpu/` and `Runtime/Resources/`:
   - Isotropic and anisotropic weight grids (`6x4`/`4x6`/`8x4`/`4x8`), dynamic-CCS Dual-Plane for both RGB (ORM/MRAO) and RGBA, post-quantization ideal endpoint refit, dedicated `CEM 4` + tangent-space angular-error Dual-Plane for Normal maps, and HDR `CEM 11/14/15` high-precision delta modes.
 - **Zero-Readback Mipmap + CopyTexture Pipeline (`AstcGpuMipGenerator.compute` / `AstcGpuBackend.cs`)**:
   - Generates the full mipmap chain (handling odd-NPOT edge texels and tangent-space normal renormalization) and encodes every mip into ASTC inside a single `CommandBuffer`.
-  - Uses `CommandBuffer.CopyTexture` on block coordinates (`ceil(mipW / bx) × ceil(mipH / by)`) for zero-CPU-readback uploads across both aligned and non-multiple dimensions, including full mipmap tails.
+  - Uses `CommandBuffer.CopyTexture` on block coordinates (`ceil(mipW / bx) × ceil(mipH / by)`) when eligible. Android rejects a rounded copy extent larger than the logical mip, so 2D output with any non-aligned mip uses the GPU readback and upload path.
   - When CPU access is requested (`CompressTextureAsync` / `EncodeToASTCAsync` / `EncodeToKTXAsync`), uses LOH-free `AsyncGPUReadback`.
 
 ---

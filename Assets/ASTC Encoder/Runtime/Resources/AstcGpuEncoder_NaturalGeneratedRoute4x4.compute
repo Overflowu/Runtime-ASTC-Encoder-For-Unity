@@ -1,0 +1,91 @@
+#pragma only_renderers gles3
+#pragma kernel SelectNaturalGenerated
+#pragma kernel CaptureNaturalGenerated ASTC_NATURAL_CAPTURE
+
+#if defined(ASTC_NATURAL_CAPTURE)
+ByteAddressBuffer _NaturalGeneratedRoute;
+ByteAddressBuffer _NaturalFallbackRead1;
+ByteAddressBuffer _NaturalFallbackRead2;
+ByteAddressBuffer _NaturalFallbackRead3;
+RWStructuredBuffer<uint> _NaturalGeneratedProof;
+
+[numthreads(1, 1, 1)]
+void CaptureNaturalGenerated()
+{
+    [unroll] for (uint index = 0u; index < 3u; ++index)
+    {
+        _NaturalGeneratedProof[3u * index] = _NaturalGeneratedRoute.Load(24u * index);
+        _NaturalGeneratedProof[3u * index + 1u] = _NaturalGeneratedRoute.Load(24u * index + 12u);
+    }
+    _NaturalGeneratedProof[2] = _NaturalFallbackRead1.Load(12u);
+    _NaturalGeneratedProof[5] = _NaturalFallbackRead2.Load(12u);
+    _NaturalGeneratedProof[8] = _NaturalFallbackRead3.Load(12u);
+}
+#else
+Texture2D<float4> _AstcSourceTex;
+RWByteAddressBuffer _NaturalGeneratedRouteWrite;
+RWByteAddressBuffer _NaturalFallback1;
+RWByteAddressBuffer _NaturalFallback2;
+RWByteAddressBuffer _NaturalFallback3;
+groupshared uint votes[64];
+
+float3 SrgbBytes(float3 value)
+{
+    float3 nonlinear = 1.055 * pow(max(value, 1e-8), 5.0 / 12.0) - 0.055;
+    return floor(255.0 * lerp(nonlinear, value * 12.92, float3(value <= 0.0031308)) + 0.5);
+}
+
+[numthreads(8, 8, 1)]
+void SelectNaturalGenerated(uint2 groupThread : SV_GroupThreadID, uint lane : SV_GroupIndex)
+{
+    uint2 origin = (2u * groupThread + 1u) * 32u;
+    float4 pixels[16];
+    float4 low = 1.0, high = 0.0;
+    [unroll] for (uint i = 0u; i < 16u; ++i)
+    {
+        float4 value = saturate(_AstcSourceTex.Load(int3(origin + uint2(i & 3u, i >> 2u), 0)));
+        pixels[i] = value;
+        low = min(low, value);
+        high = max(high, value);
+    }
+    uint vote = 0u;
+    if (low.a == 1.0)
+    {
+        vote = 256u;
+        float3 range = high.rgb - low.rgb;
+        float span = max(range.x, max(range.y, range.z));
+        float3 curvature = 0.0;
+        [unroll] for (uint i = 0u; i < 2u; ++i)
+        {
+            uint row = 12u * i, column = 3u * i;
+            curvature = max(curvature, abs(pixels[row].rgb - 2.0 * pixels[row + 1u].rgb + pixels[row + 2u].rgb));
+            curvature = max(curvature, abs(pixels[row + 1u].rgb - 2.0 * pixels[row + 2u].rgb + pixels[row + 3u].rgb));
+            curvature = max(curvature, abs(pixels[column].rgb - 2.0 * pixels[column + 4u].rgb + pixels[column + 8u].rgb));
+            curvature = max(curvature, abs(pixels[column + 4u].rgb - 2.0 * pixels[column + 8u].rgb + pixels[column + 12u].rgb));
+        }
+        if (max(curvature.x, max(curvature.y, curvature.z)) > span * 0.28)
+        {
+            float3 bytes = SrgbBytes(high.rgb) - SrgbBytes(low.rgb);
+            vote |= (uint)(max(bytes.x, max(bytes.y, bytes.z)) >= 16.0);
+        }
+    }
+    votes[lane] = vote;
+    GroupMemoryBarrierWithGroupSync();
+    if (lane == 0u)
+    {
+        uint count = 0u;
+        [unroll] for (uint i = 0u; i < 64u; ++i)
+            count += votes[i];
+        bool opaqueRoute = (count & 255u) >= 36u && (count >> 8u) >= 60u;
+        [unroll] for (uint index = 0u; index < 3u; ++index)
+        {
+            uint grid = 16u >> index;
+            _NaturalGeneratedRouteWrite.Store3(24u * index, uint3(opaqueRoute ? 0u : grid, grid, 1u));
+            _NaturalGeneratedRouteWrite.Store3(24u * index + 12u, uint3(opaqueRoute ? grid : 0u, grid, 1u));
+        }
+        _NaturalFallback1.Store4(0u, uint4(0u, 1u, 1u, 0u));
+        _NaturalFallback2.Store4(0u, uint4(0u, 1u, 1u, 0u));
+        _NaturalFallback3.Store4(0u, uint4(0u, 1u, 1u, 0u));
+    }
+}
+#endif

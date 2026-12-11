@@ -1,0 +1,22 @@
+#pragma only_renderers vulkan gles3
+#pragma kernel Seed
+#define BLOCK_X 4
+#define BLOCK_Y 4
+#define ASTC_THREADS_Y 8
+#define ATLAS_SEED
+#define ASTC_HDR_VARIANT
+#define SCHEDULE_WRITE
+#define ASTC_FAST_ONLY
+#define ASTC_DUAL_QUEUE_PRIMARY
+#define ASTC_DUAL_FIXED_PACK
+#define ASTC_DUAL_DIRECT_RANK
+#define ASTC_HDR_REUSE_RAW_BOUNDS
+#define ASTC_HDR_LNS_HINGES
+#define ASTC_HDR_INTEGER_MANTISSA
+#define ASTC_HDR_PAIRED_SWEEPS
+#define ASTC_REFIT_QUADRATIC_GUARD
+#include "../Gpu/MediumAtlasAb/MipEntry.hlsl"
+#include "../Gpu/MediumAtlasAb/Fast.hlsl"
+#include "../Gpu/MediumAtlasAb/Refit.hlsl"
+#include "../Gpu/MediumAtlasAb/Corners.hlsl"
+#include "../Gpu/MediumAtlasAb/Kernels.hlsl"

@@ -1,0 +1,77 @@
+#pragma only_renderers vulkan gles3
+#pragma kernel EncodeAlphaMedium ASTC_NO_2P
+
+#define BLOCK_X 4
+#define BLOCK_Y 4
+#define ASTC_THREADS_Y 8
+#define ASTC_HDR_VARIANT
+#include "../Gpu/Shaders/AstcGpuEntry.hlsl"
+
+#if defined(ASTC_HDR_SELECTIVE_ALPHA)
+#if defined(SHADER_API_GLES3)
+ByteAddressBuffer _HdrSelectiveAlphaQueue;
+[numthreads(64, 1, 1)]
+void RefineSelectiveAlphaMedium(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _HdrSelectiveAlphaQueue.Load(12u))
+        return;
+
+    uint index = _HdrSelectiveAlphaQueue.Load(16u + 4u * id.x);
+    uint2 block = uint2(index % _AstcBlockCountX, index / _AstcBlockCountX);
+    _AstcDestTex[block] = AstcEncodeBlock(block.x, block.y);
+}
+#else
+[numthreads(8, 8, 1)]
+void RefineSelectiveAlphaMedium(uint3 id : SV_DispatchThreadID)
+{
+    uint2 block = id.xy;
+    if (block.x >= _AstcBlockCountX || block.y >= _AstcBlockCountY)
+        return;
+
+    uint4 fast = _AstcDestTex[block];
+    bool constant = (fast.x & 0x1ffu) == 0x1fcu;
+    uint endpoint = (fast.x >> 13u) & 15u;
+    if (constant ? (fast.w >> 16u) != 0x3c00u : endpoint >= 14u)
+        _AstcDestTex[block] = AstcEncodeBlock(block.x, block.y);
+}
+#endif
+#else
+Texture2D<uint4> _AstcPrimaryBlocks;
+Texture2D<uint4> _AstcRefitInput;
+Texture2D<uint> _CommandHdrRoute;
+
+void EncodeMarkedBlock(uint2 block)
+{
+    if (block.x >= _AstcBlockCountX || block.y >= _AstcBlockCountY)
+        return;
+    uint4 primary;
+    if (_CommandHdrRoute.Load(int3(0, 0, 0)) == 0u)
+        primary = _AstcPrimaryBlocks.Load(int3(block, 0));
+    else
+    {
+        uint4 seed = _AstcRefitInput.Load(int3(block, 0));
+        bool constant = (seed.x & 0x1ffu) == 0x1fcu;
+        uint endpoint = (seed.x >> 13u) & 15u;
+        bool alpha = constant ? (seed.w >> 16u) != 0x3c00u : endpoint >= 14u;
+        primary = alpha ? 0u : seed;
+    }
+    if (primary.x != 0u)
+    {
+        _AstcDestTex[block] = primary;
+        return;
+    }
+    _AstcDestTex[block] = AstcEncodeBlock(block.x, block.y);
+}
+
+[numthreads(8, 8, 1)]
+void EncodeAlphaMedium(uint3 id : SV_DispatchThreadID)
+{
+    EncodeMarkedBlock(id.xy);
+}
+
+[numthreads(8, 8, 1)]
+void EncodeAlphaThorough(uint3 id : SV_DispatchThreadID)
+{
+    EncodeMarkedBlock(id.xy);
+}
+#endif

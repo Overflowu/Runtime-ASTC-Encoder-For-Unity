@@ -1,0 +1,224 @@
+#pragma kernel EncodeDirectional
+
+#define BLOCK_X 5
+#define BLOCK_Y 5
+#include "../Gpu/Shaders/AstcGpuBise.hlsl"
+
+Texture2D<float4> _AstcSourceTex;
+Texture2D<uint4> _IncumbentBlocks;
+Texture2D<float4> _DeltaEndpointCodes;
+RWTexture2D<uint4> _AstcDestTex;
+uint _AstcSrcWidth, _AstcSrcHeight, _AstcBlockCountX, _AstcBlockCountY, _AstcMipLevel;
+
+static const uint kQ48[48] = {0,  255, 16, 239, 32, 223, 48, 207, 65, 190, 81, 174, 97,  158, 113, 142,
+                              5,  250, 21, 234, 38, 217, 54, 201, 70, 185, 86, 169, 103, 152, 119, 136,
+                              11, 244, 27, 228, 43, 212, 59, 196, 76, 179, 92, 163, 108, 147, 124, 131};
+static const uint kSeeds[8] = {120, 256, 60, 81, 16, 28, 31, 145};
+static const uint kWeights[8] = {0, 9, 18, 27, 37, 46, 55, 64};
+// Pseudoinverse for five texels sampled from two weights along a row or column.
+static const float kFit[5] = {0.6, 0.4, 0.2, 0.0, -0.2};
+
+uint3 FiveRgb(uint packed)
+{
+    return uint3(packed, packed >> 8u, packed >> 16u) & 255u;
+}
+
+bool FivePart(uint2 pos, uint split)
+{
+    uint coord = split < 4u ? pos.y : pos.x;
+    bool first = coord < (split % 4u + 1u);
+    return split == 2u || split == 5u || split == 6u ? !first : first;
+}
+
+uint FiveRank(float w)
+{
+    return (uint)(w > 4.5) + (uint)(w > 13.5) + (uint)(w > 22.5) + (uint)(w > 32.0) + (uint)(w > 41.5) +
+           (uint)(w > 50.5) + (uint)(w > 59.5);
+}
+
+uint4 PackFiveDelta(uint syms[12], uint ranks[10], uint seed, bool tall)
+{
+    uint4 result = uint4((tall ? 0x17fu : 0x093u) | (1u << 11u) | (seed << 13u) | (9u << 25u), 0, 0, 0);
+    uint off = 29u;
+    [unroll] for (uint g = 0; g < 3; ++g)
+    {
+        uint i = g * 5u;
+        uint a = syms[i], b = syms[i + 1u], c = 0u, d = 0u, e = 0u;
+        if (g < 2u)
+        {
+            c = syms[i + 2u];
+            d = syms[i + 3u];
+            e = syms[i + 4u];
+        }
+        uint t = AstcPack5Trits(a >> 4u, b >> 4u, c >> 4u, d >> 4u, e >> 4u);
+        AstcWriteBits128(result, off, 6u, (a & 15u) | ((t & 3u) << 4u));
+        off += 6u;
+        AstcWriteBits128(result, off, 6u, (b & 15u) | (((t >> 2u) & 3u) << 4u));
+        off += 6u;
+        if (g < 2u)
+        {
+            AstcWriteBits128(result, off, 5u, (c & 15u) | (((t >> 4u) & 1u) << 4u));
+            off += 5u;
+            AstcWriteBits128(result, off, 6u, (d & 15u) | (((t >> 5u) & 3u) << 4u));
+            off += 6u;
+            AstcWriteBits128(result, off, 5u, (e & 15u) | ((t >> 7u) << 4u));
+            off += 5u;
+        }
+    }
+    uint weights = 0u;
+    [unroll] for (uint w = 0; w < 10; ++w) weights |= ranks[w] << (3u * w);
+    result.w |= reversebits(weights);
+    return result;
+}
+
+[numthreads(8, 8, 1)] void EncodeDirectional(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= _AstcBlockCountX || id.y >= _AstcBlockCountY)
+        return;
+    uint2 origin = id.xy * 5u, extent = uint2(_AstcSrcWidth, _AstcSrcHeight);
+    uint pixels[25];
+    uint3 rows[5], cols[5];
+    uint3 total = 0u;
+    uint alpha = 255u;
+    [unroll] for (uint x = 0; x < 5; ++x) cols[x] = 0u;
+    [loop] for (uint y = 0; y < 5; ++y)
+    {
+        uint3 row = 0u;
+        [unroll] for (uint x = 0; x < 5; ++x)
+        {
+            uint4 p = (uint4)floor(
+                saturate(_AstcSourceTex.Load(int3(min(origin + uint2(x, y), extent - 1u), _AstcMipLevel))) *
+                    255.0 +
+                0.5);
+            pixels[y * 5u + x] = p.r | (p.g << 8u) | (p.b << 16u);
+            cols[x] += p.rgb;
+            row += p.rgb;
+            alpha = min(alpha, p.a);
+        }
+        rows[y] = row;
+        total += row;
+    }
+    if (alpha < 255u)
+    {
+        _AstcDestTex[id.xy] = _IncumbentBlocks.Load(int3(id.xy, 0));
+        return;
+    }
+    uint split = 0u;
+    float bestVariance = -1.0;
+    [unroll] for (uint axis = 0; axis < 2; ++axis)
+    {
+        uint3 prefix = 0u;
+        [unroll] for (uint k = 0u; k < 4u; ++k)
+        {
+            prefix += axis == 0u ? rows[k] : cols[k];
+            float count = 5.0 * (k + 1u);
+            float3 distance = float3(prefix) * 25.0 - total * count;
+            float score = dot(distance, distance) / (count * (25.0 - count));
+            if (score > bestVariance)
+            {
+                bestVariance = score;
+                split = axis * 4u + k;
+            }
+        }
+    }
+    int3 start[2], direction[2];
+    float3 projection[2];
+    uint symbols[12];
+    [loop] for (uint part = 0; part < 2; ++part)
+    {
+        uint3 lo = 255u, hi = 0u, sum = 0u;
+        uint count = 0u;
+        [loop] for (uint i = 0; i < 25; ++i)
+        {
+            if ((uint)FivePart(uint2(i % 5u, i / 5u), split) != part)
+                continue;
+            uint3 c = FiveRgb(pixels[i]);
+            lo = min(lo, c);
+            hi = max(hi, c);
+            sum += c;
+            ++count;
+        }
+        uint3 span = hi - lo;
+        uint axis = span.g > span.r ? 1u : 0u;
+        if (span.b > span[axis])
+            axis = 2u;
+        float3 mean = float3(sum) / count, cov = 0.0;
+        [loop] for (uint j = 0; j < 25; ++j)
+        {
+            if ((uint)FivePart(uint2(j % 5u, j / 5u), split) != part)
+                continue;
+            float3 d = (float3)FiveRgb(pixels[j]) - mean;
+            cov += d * d[axis];
+        }
+        float3 slope = cov / max(1.0, cov[axis]);
+        uint3 a = (uint3)clamp(floor(mean + slope * (lo[axis] - mean[axis]) + 0.5), 0, 255);
+        uint3 b = (uint3)clamp(floor(mean + slope * (hi[axis] - mean[axis]) + 0.5), 0, 255);
+        if (a.r + a.g + a.b > b.r + b.g + b.b)
+        {
+            uint3 tmp = a;
+            a = b;
+            b = tmp;
+        }
+        int3 low, delta;
+        [unroll] for (uint c = 0; c < 3; ++c)
+        {
+            uint2 codes = (uint2)round(255.0 * _DeltaEndpointCodes.Load(int3(a[c], b[c], 0)).rg);
+            symbols[part * 6u + 2u * c] = codes.x;
+            symbols[part * 6u + 2u * c + 1u] = codes.y;
+            uint x = kQ48[codes.x], y = kQ48[codes.y];
+            low[c] = (int)((x >> 1u) | (y & 128u));
+            delta[c] = (int)((y >> 1u) << 26u) >> 26;
+        }
+        int3 high = low + delta;
+        if (delta.r + delta.g + delta.b < 0)
+        {
+            low.rg = (low.rg + low.bb) >> 1;
+            high.rg = (high.rg + high.bb) >> 1;
+            int3 tmp = low;
+            low = high;
+            high = tmp;
+        }
+        start[part] = clamp(low, 0, 255);
+        direction[part] = clamp(high, 0, 255) - start[part];
+        float3 d = float3(direction[part]);
+        projection[part] = d * (64.0 / max(1.0, dot(d, d)));
+    }
+    uint4 best = 0u;
+    uint bestError = ~0u;
+    [loop] for (uint axis = 0u; axis < 2u; ++axis)
+    {
+        bool tall = axis == 0u;
+        uint ranks[10];
+        uint err = 0u;
+        [loop] for (uint row = 0; row < 5u; ++row)
+        {
+            float2 fit = 0.0;
+            [unroll] for (uint i = 0; i < 5u; ++i)
+            {
+                uint2 pos = tall ? uint2(i, row) : uint2(row, i);
+                uint part = (uint)FivePart(pos, split);
+                float3 v = (float3)FiveRgb(pixels[pos.y * 5u + pos.x]) - start[part];
+                fit += dot(v, projection[part]) * float2(kFit[i], kFit[4u - i]);
+            }
+            uint r0 = FiveRank(fit.x), r1 = FiveRank(fit.y);
+            ranks[tall ? 2u * row : row] = r0;
+            ranks[tall ? 2u * row + 1u : 5u + row] = r1;
+            [unroll] for (uint j = 0; j < 5u; ++j)
+            {
+                uint2 pos = tall ? uint2(j, row) : uint2(row, j);
+                if (any(origin + pos >= extent))
+                    continue;
+                uint part = (uint)FivePart(pos, split);
+                int w = (int)((kWeights[r0] * (4u - j) + kWeights[r1] * j + 2u) >> 2u);
+                int3 recon = ((start[part] * 64 + direction[part] * w) * 257 + 32) >> 14;
+                int3 diff = recon - (int3)FiveRgb(pixels[pos.y * 5u + pos.x]);
+                err += (uint)dot(diff, diff);
+            }
+        }
+        if (err < bestError)
+        {
+            bestError = err;
+            best = PackFiveDelta(symbols, ranks, kSeeds[split], tall);
+        }
+    }
+    _AstcDestTex[id.xy] = best;
+}

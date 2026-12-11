@@ -1,0 +1,32 @@
+#pragma only_renderers vulkan gles3
+#pragma kernel ResolveMedium ASTC_REFIT_QUADRATIC_GUARD
+#define BLOCK_X 4
+#define BLOCK_Y 4
+#define ASTC_FAST_ONLY
+#define ASTC_HDR_VARIANT
+#define ASTC_HDR_INTEGER_MANTISSA
+#define ASTC_HDR_LNS_HINGES
+#include "../Gpu/Shaders/AstcGpuColor.hlsl"
+
+Texture2D<float4> _AstcSourceTex;
+RWTexture2D<uint4> _AstcDestTex;
+Texture2D<uint4> _AstcRefitInput;
+Texture2D<uint> _CommandHdrRoute;
+uint _AstcSrcWidth, _AstcSrcHeight, _AstcMipLevel, _AstcBlockCountX, _AstcBlockCountY;
+#include "../Gpu/Shaders/AstcGpuHdrQ256Refit4x4.hlsl"
+
+[numthreads(8, 8, 1)]
+void ResolveMedium(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _AstcBlockCountX || id.y >= _AstcBlockCountY ||
+        _CommandHdrRoute.Load(int3(0, 0, 0)) == 0u)
+        return;
+    uint4 seed = _AstcRefitInput.Load(int3(id.xy, 0));
+    if (seed.x == 0u)
+        return;
+    bool constant = (seed.x & 0x1ffu) == 0x1fcu;
+    uint endpoint = (seed.x >> 13u) & 15u;
+    bool alpha = constant ? (seed.w >> 16u) != 0x3c00u : endpoint >= 14u;
+    if (!alpha)
+        _AstcDestTex[id.xy] = FitBlock(seed, id.xy);
+}

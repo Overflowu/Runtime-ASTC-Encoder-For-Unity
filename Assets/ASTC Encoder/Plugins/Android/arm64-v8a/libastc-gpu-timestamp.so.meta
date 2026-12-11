@@ -1,0 +1,24 @@
+fileFormatVersion: 2
+guid: 4ff63a2e95244a05b3225d35f9840459
+PluginImporter:
+  externalObjects: {}
+  serializedVersion: 2
+  iconMap: {}
+  executionOrder: {}
+  defineConstraints: []
+  isPreloaded: 1
+  isOverridable: 0
+  isExplicitlyReferenced: 0
+  validateReferences: 1
+  platformData:
+  - first:
+      Android: Android
+    second:
+      enabled: 1
+      settings:
+        CPU: ARM64
+  - first:
+      Any: ''
+    second:
+      enabled: 0
+      settings: {}

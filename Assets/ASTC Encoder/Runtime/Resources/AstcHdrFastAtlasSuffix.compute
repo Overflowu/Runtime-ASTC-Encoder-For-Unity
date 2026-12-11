@@ -1,0 +1,112 @@
+#pragma only_renderers gles3
+#pragma kernel EncodeSuffix
+#define BLOCK_X 4
+#define BLOCK_Y 4
+#define ASTC_THREADS_Y 8
+#define ASTC_HDR_VARIANT
+#define ASTC_FAST_ONLY
+
+Texture2D<float4> _AstcSourceTex;
+RWTexture2D<uint4> _SuffixBlocks;
+#if defined(ASTC_SUFFIX_DESKTOP)
+RWTexture2D<uint4> _SuffixTiny;
+#else
+RWStructuredBuffer<uint4> _SuffixTiny;
+#endif
+#if defined(ASTC_SUFFIX_PROOF)
+RWTexture2D<uint2> _SuffixSourceProof;
+#endif
+uint _AstcMode, _AstcQuality, _AstcIsSRGB, _AstcUseAlphaWeight;
+
+static uint g_TerminalSide, g_TerminalOffset;
+static const uint k_PixelOffset[6] = {0u, 1024u, 1280u, 1344u, 1360u, 1364u};
+static const uint k_BlockOffset[7] = {0u, 64u, 80u, 84u, 85u, 86u, 87u};
+groupshared uint2 g_Generated[1365];
+
+float4 ReadMip4(uint2 p)
+{
+    float4 color = _AstcSourceTex.Load(int3(p, 0));
+    return (color > 0.0) ? min(color, 65504.0) : 0.0;
+}
+
+uint2 PackRtz(float4 value)
+{
+    uint4 bits = asuint(value);
+    uint4 normal = (bits - 0x38000000u) >> 13u;
+    uint4 small = (uint4)(min(value, 1.0 / 16384.0) * 16777216.0);
+    uint4 codes = bits >= 0x38800000u ? normal : small;
+    return codes.xz | (codes.yw << 16u);
+}
+
+float4 Unpack(uint2 packed)
+{
+    return f16tof32(uint4(packed.x & 65535u, packed.x >> 16u, packed.y & 65535u, packed.y >> 16u));
+}
+
+float4 ReadTerminalPixel(uint2 p)
+{
+    return Unpack(g_Generated[g_TerminalOffset + p.y * g_TerminalSide + p.x]);
+}
+
+#include "../Gpu/HdrTerminal/AstcGpuCore.hlsl"
+#include "../Gpu/HdrTerminal/AstcGpuHdrFast4x4.hlsl"
+
+[numthreads(128, 1, 1)]
+void EncodeSuffix(uint lane : SV_GroupIndex)
+{
+    [unroll] for (uint i = 0u; i < 8u; ++i)
+    {
+        uint index = i * 128u + lane;
+        uint2 p = uint2(index & 31u, index >> 5u) * 2u;
+        precise float4 sum = ReadMip4(p);
+        sum += ReadMip4(p + uint2(1u, 0u));
+        sum += ReadMip4(p + uint2(0u, 1u));
+        sum += ReadMip4(p + uint2(1u, 1u));
+        g_Generated[index] = PackRtz(sum * 0.25);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // Each mip has a disjoint shared range, so one barrier suffices per reduction.
+    [unroll] for (uint level = 1u; level < 6u; ++level)
+    {
+        uint side = 32u >> level;
+        uint stride = side * 2u;
+        for (uint index = lane; index < side * side; index += 128u)
+        {
+            uint first = k_PixelOffset[level - 1u] + 2u * ((index / side) * stride + index % side);
+            precise float4 sum = Unpack(g_Generated[first]);
+            sum += Unpack(g_Generated[first + 1u]);
+            sum += Unpack(g_Generated[first + stride]);
+            sum += Unpack(g_Generated[first + stride + 1u]);
+            g_Generated[k_PixelOffset[level] + index] = PackRtz(sum * 0.25);
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+#if defined(ASTC_SUFFIX_PROOF)
+    for (uint index = lane; index < 1365u; index += 128u)
+        _SuffixSourceProof[uint2(index % 128u, index / 128u)] = g_Generated[index];
+#endif
+    if (lane >= k_BlockOffset[6])
+        return;
+    uint mip = lane < 64u ? 0u : lane < 80u ? 1u : lane < 84u ? 2u : lane - 81u;
+    uint columns = max(1u, 8u >> mip);
+    uint local = lane - k_BlockOffset[mip];
+    uint2 pos = uint2(local % columns, local / columns);
+    g_TerminalSide = 32u >> mip;
+    g_TerminalOffset = k_PixelOffset[mip];
+    uint4 block = AstcEncodeHdrFast4x4(pos * 4u);
+    if (mip < 4u)
+    {
+        const uint row[4] = {0u, 8u, 12u, 14u};
+        _SuffixBlocks[pos + uint2(0u, row[mip])] = block;
+    }
+    else
+    {
+#if defined(ASTC_SUFFIX_DESKTOP)
+        _SuffixTiny[uint2(mip - 4u, 0u)] = block;
+#else
+        _SuffixTiny[mip - 4u] = block;
+#endif
+    }
+}

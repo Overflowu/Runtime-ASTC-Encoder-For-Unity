@@ -1,0 +1,20 @@
+#pragma only_renderers gles3
+#pragma kernel PrepareGeneratedTrialRoutes
+
+Texture2D<uint> _GeneratedBaseRoute;
+RWByteAddressBuffer _GeneratedDispatch;
+
+[numthreads(1, 1, 1)]
+void PrepareGeneratedTrialRoutes(uint3 id : SV_DispatchThreadID)
+{
+    const uint separableAlphaRoute = 3u;
+    bool useFourTrials = _GeneratedBaseRoute.Load(int3(1, 0, 0)) == separableAlphaRoute;
+    [unroll] for (uint mip = 1u; mip <= 3u; ++mip)
+    {
+        uint grid = 32u >> mip;
+        uint offset = 24u * (mip - 1u);
+        _GeneratedDispatch.Store3(offset, uint3(useFourTrials ? 0u : grid, grid, 1u));
+        _GeneratedDispatch.Store3(offset + 12u, uint3(useFourTrials ? grid : 0u, grid, 1u));
+    }
+}
+

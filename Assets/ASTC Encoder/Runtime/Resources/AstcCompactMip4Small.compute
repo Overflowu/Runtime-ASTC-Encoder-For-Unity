@@ -1,0 +1,68 @@
+#pragma only_renderers gles3
+#pragma kernel GenerateSmallMips
+
+Texture2D<float4> _MipSource;
+RWTexture2D<float4> _MipAtlas;
+
+groupshared float4 pixels[1024];
+
+float4 StoredHalf(float4 value)
+{
+    uint4 bits = asuint(value);
+    uint4 normal = (bits - 0x38000000u) >> 13u;
+    uint4 subnormal = (uint4)(min(value, 1.0 / 16384.0) * 16777216.0);
+    return f16tof32((bits >= 0x38800000u) ? normal : subnormal);
+}
+
+float4 DownsampleSource(uint2 pixel)
+{
+    uint2 origin = pixel * 2u;
+    precise float4 color = _MipSource.Load(int3(origin, 0));
+    color += _MipSource.Load(int3(origin + uint2(1u, 0u), 0));
+    color += _MipSource.Load(int3(origin + uint2(0u, 1u), 0));
+    color += _MipSource.Load(int3(origin + uint2(1u, 1u), 0));
+    return StoredHalf(color * 0.25);
+}
+
+float4 DownsampleTile(uint at, uint stride)
+{
+    precise float4 color = pixels[at];
+    color += pixels[at + 1u];
+    color += pixels[at + stride];
+    color += pixels[at + stride + 1u];
+    return StoredHalf(color * 0.25);
+}
+
+[numthreads(128, 1, 1)]
+void GenerateSmallMips(uint lane : SV_GroupIndex)
+{
+    // The caller binds a separate SRV on the atlas containing mip 4 and
+    // writes the 32×63 tail to a second target.
+    for (uint i = lane; i < 1024u; i += 128u)
+    {
+        uint2 pixel = uint2(i & 31u, i >> 5u);
+        float4 value = DownsampleSource(pixel);
+        pixels[i] = value;
+        _MipAtlas[pixel] = value;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint sourceStride = 32u;
+    uint outputY = 32u;
+    [unroll] for (uint side = 16u; side >= 1u; side >>= 1u)
+    {
+        float4 values[2];
+        for (uint i = lane, j = 0u; i < side * side; i += 128u, ++j)
+        {
+            uint2 pixel = uint2(i % side, i / side);
+            values[j] = DownsampleTile(2u * sourceStride * pixel.y + 2u * pixel.x, sourceStride);
+            _MipAtlas[pixel + uint2(0u, outputY)] = values[j];
+        }
+        GroupMemoryBarrierWithGroupSync();
+        for (uint i = lane, j = 0u; i < side * side; i += 128u, ++j)
+            pixels[i] = values[j];
+        GroupMemoryBarrierWithGroupSync();
+        outputY += side;
+        sourceStride = side;
+    }
+}

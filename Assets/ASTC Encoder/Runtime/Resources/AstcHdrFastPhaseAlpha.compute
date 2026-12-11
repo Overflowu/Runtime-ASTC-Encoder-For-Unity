@@ -1,0 +1,20 @@
+#pragma only_renderers vulkan gles3
+#pragma kernel ApplyAlpha ASTC_HDR_VARIANT ASTC_FAST_ONLY ASTC_DUAL_QUEUE_PRIMARY ASTC_DUAL_FIXED_PACK ASTC_DUAL_DIRECT_RANK ASTC_HDR_REUSE_RAW_BOUNDS ASTC_HDR_LNS_HINGES ASTC_HDR_INTEGER_MANTISSA ASTC_HDR_PAIRED_SWEEPS
+#define BLOCK_X 4
+#define BLOCK_Y 4
+#define ASTC_THREADS_Y 8
+#define ASTC_CUSTOM_FAST_ENTRY
+#include "../Gpu/Shaders/AstcGpuEntry.hlsl"
+#include "../Gpu/Shaders/AstcGpuHdrFastQueue4x4.hlsl"
+
+ByteAddressBuffer _AlphaWorkItems;
+[numthreads(64, 1, 1)]
+void ApplyAlpha(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _AlphaWorkItems.Load(12u))
+        return;
+    uint index = _AlphaWorkItems.Load(16u + id.x * 4u);
+    uint2 pos = uint2(index % _AstcBlockCountX, index / _AstcBlockCountX);
+    g_AstcDualChannel = 0u;
+    _AstcDestTex[pos] = AstcEncodeHdrFast4x4(pos * 4u);
+}

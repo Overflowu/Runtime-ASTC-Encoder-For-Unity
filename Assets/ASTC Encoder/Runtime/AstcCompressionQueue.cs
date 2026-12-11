@@ -22,7 +22,7 @@ namespace Aperture.Astcenc.Runtime
     /// table sharing. Call <see cref="ProcessFrame"/> once per frame from a MonoBehaviour Update() loop
     /// to spread bursts of texture compressions smoothly across frames without frame-time spikes.
     /// </summary>
-    public sealed class AstcCompressionQueue : IDisposable
+    public sealed partial class AstcCompressionQueue : IDisposable
     {
         private readonly struct ContextPoolKey : IEquatable<ContextPoolKey>
         {
@@ -121,6 +121,11 @@ namespace Aperture.Astcenc.Runtime
         private int m_ActiveCpuCount;
         private int m_InFlightContextCount;
         private bool m_Disposed;
+#if ASTC_GPU_ACCEPTANCE
+        public bool DisableOwnedHdrFastQueueForProbe { get; set; }
+        public Dictionary<Texture, ComputeBuffer> HdrFastQueueCaptureForProbe { get; set; }
+        public int HdrFastQueueOwnedJobsForProbe { get; private set; }
+#endif
 
         /// <summary>
         /// Maximum number of GPU texels dispatched per <see cref="ProcessFrame"/> call (default: 1024 x 1024).
@@ -133,7 +138,8 @@ namespace Aperture.Astcenc.Runtime
         /// </summary>
         public int MaxConcurrentCpuTasks { get; set; } = Math.Max(1, Environment.ProcessorCount / 2);
 
-        public int PendingGpuCount => m_GpuQueues[0].Count + m_GpuQueues[1].Count + m_GpuQueues[2].Count;
+        public int PendingGpuCount => m_GpuQueues[0].Count + m_GpuQueues[1].Count + m_GpuQueues[2].Count
+            + (m_TiledJob == null ? 0 : 1);
         public int PendingCpuCount => m_CpuQueues[0].Count + m_CpuQueues[1].Count + m_CpuQueues[2].Count;
         public int ActiveCpuCount => Volatile.Read(ref m_ActiveCpuCount);
 
@@ -212,25 +218,39 @@ namespace Aperture.Astcenc.Runtime
         /// Processes queued GPU jobs up to <see cref="MaxGpuTexelsPerFrame"/> and starts queued CPU jobs
         /// up to <see cref="MaxConcurrentCpuTasks"/>. Must be called from the Unity main thread.
         /// </summary>
-        public void ProcessFrame()
+        public void ProcessFrame() => ProcessFrameWithTimestamp(null);
+
+        internal bool ProcessFrameWithTimestamp(AstcGpuTimestamp timestamp)
         {
             if (m_Disposed)
-                return;
+                return false;
 
             // 1. Dispatch GPU jobs within the frame texel budget, batching direct-copy jobs into a single CommandBuffer.
             long remainingBudget = Math.Max(1L, MaxGpuTexelsPerFrame);
             bool dispatchedAnyGpu = false;
+            bool submittedDirectBatch = false;
             UnityEngine.Rendering.CommandBuffer batchCmd = null;
             List<(PendingJob Job, Texture2D Result)> batchedResults = null;
+            AstcGpuBackend.HdrArguments batchHdrArguments = null;
+            AstcGpuBackend.HdrArguments batchLdrTierArguments = null;
+            AstcGpuBackend.HdrArguments batchHdrFastArguments = null;
+#if ASTC_GPU_ACCEPTANCE
+            bool ownedHdrFastQueue = !DisableOwnedHdrFastQueueForProbe;
+#else
+            const bool ownedHdrFastQueue = true;
+#endif
 
             try
             {
-                while (TryPeekHighestPriority(m_GpuQueues, out PendingJob nextGpu))
+                bool tiled = TryScheduleStrip(timestamp, out submittedDirectBatch);
+                while (!tiled && TryPeekHighestPriority(m_GpuQueues, out PendingJob nextGpu))
                 {
                     if (nextGpu.CancellationToken.IsCancellationRequested)
                     {
                         DequeueHighestPriority(m_GpuQueues);
                         nextGpu.Cancel();
+                        if (!dispatchedAnyGpu)
+                            tiled = TryScheduleStrip(timestamp, out submittedDirectBatch);
                         continue;
                     }
 
@@ -262,6 +282,7 @@ namespace Aperture.Astcenc.Runtime
                             flags |= TextureCreationFlags.MipChain;
 
                         var dst = new Texture2D(nextGpu.Source.width, nextGpu.Source.height, astcFormat, mipCount, flags);
+                        AstcGpuBackend.HdrArguments arguments = null;
                         try
                         {
                             dst.name = nextGpu.Source.name;
@@ -271,8 +292,46 @@ namespace Aperture.Astcenc.Runtime
                             {
                                 batchCmd = new UnityEngine.Rendering.CommandBuffer { name = "AstcQueueBatch" };
                                 batchedResults = new List<(PendingJob, Texture2D)>();
+                                timestamp?.RecordStart(batchCmd);
                             }
 
+                            if (AstcGpuBackend.RequiresWholeHdrThorough(nextGpu.Source, nextGpu.Options.TextureType,
+                                nextGpu.Options.BlockSize, nextGpu.Options.Quality, nextGpu.Options.UseAlphaWeight))
+                            {
+                                batchHdrArguments ??= AstcGpuBackend.RentQueuedHdrThoroughArguments(
+                                    nextGpu.Source, nextGpu.Options.BlockSize);
+                                arguments = batchHdrArguments;
+                            }
+                            else if (ownedHdrFastQueue && mipCount == 1 && !willGenMips &&
+                                !nextGpu.Options.IncludeMipmaps && !nextGpu.Options.GenerateMipmaps &&
+                                AstcGpuBackend.CanUseOwnedHdrFastQueue(nextGpu.Source, nextGpu.Options))
+                            {
+                                batchHdrFastArguments ??= AstcGpuBackend.RentQueuedHdrFastArguments(nextGpu.Source,
+                                    nextGpu.Options.BlockSize);
+                                arguments = batchHdrFastArguments;
+#if ASTC_GPU_ACCEPTANCE
+                                if (arguments != null)
+                                    HdrFastQueueOwnedJobsForProbe++;
+#endif
+                            }
+                            else
+                            {
+                                arguments = AstcGpuBackend.RentQueuedLdrTierArguments(
+                                    batchLdrTierArguments, nextGpu.Source, nextGpu.Options);
+                                batchLdrTierArguments ??= arguments;
+                            }
+#if ASTC_GPU_ACCEPTANCE
+                            if (HdrFastQueueCaptureForProbe != null &&
+                                HdrFastQueueCaptureForProbe.TryGetValue(nextGpu.Source, out var capture))
+                            {
+                                if (mipCount != 1 || willGenMips)
+                                    throw new InvalidOperationException("The HDR Fast queue evidence requires Mip 0.");
+                                AstcGpuBackend.Encode(batchCmd, nextGpu.Source, dst, nextGpu.Options.TextureType,
+                                    nextGpu.Options.BlockSize, nextGpu.Options.Quality, 0, 0, 0, 0,
+                                    nextGpu.Options.UseAlphaWeight, captureBlocks: capture, hdrArguments: arguments);
+                            }
+                            else
+#endif
                             AstcGpuBackend.RecordDirectCompressToTexture(
                                 batchCmd,
                                 nextGpu.Source,
@@ -282,13 +341,16 @@ namespace Aperture.Astcenc.Runtime
                                 nextGpu.Options.Quality,
                                 mipCount,
                                 nextGpu.Options.UseAlphaWeight,
-                                willGenMips);
+                                willGenMips,
+                                hdrArguments: arguments);
                             batchedResults.Add((nextGpu, dst));
                         }
                         catch (Exception ex)
                         {
                             UnityEngine.Object.DestroyImmediate(dst);
                             nextGpu.SetException(ex);
+                            if (arguments != null)
+                                throw;
                         }
                     }
                     else
@@ -299,7 +361,10 @@ namespace Aperture.Astcenc.Runtime
 
                 if (batchCmd != null && batchedResults != null && batchedResults.Count > 0)
                 {
-                    Graphics.ExecuteCommandBuffer(batchCmd);
+                    timestamp?.RecordEnd(batchCmd);
+                    AstcGpuBackend.ExecuteOwnedCompression(batchCmd, batchHdrArguments, batchLdrTierArguments,
+                        batchHdrFastArguments);
+                    submittedDirectBatch = true;
                     for (int i = 0; i < batchedResults.Count; i++)
                     {
                         var (job, tex) = batchedResults[i];
@@ -325,6 +390,9 @@ namespace Aperture.Astcenc.Runtime
             finally
             {
                 batchCmd?.Release();
+                AstcGpuBackend.ReleaseUnsubmittedHdrArguments(batchHdrArguments);
+                AstcGpuBackend.ReleaseUnsubmittedHdrArguments(batchLdrTierArguments);
+                AstcGpuBackend.ReleaseUnsubmittedHdrArguments(batchHdrFastArguments);
             }
 
             // 2. Dispatch CPU jobs up to MaxConcurrentCpuTasks
@@ -340,6 +408,8 @@ namespace Aperture.Astcenc.Runtime
 
                 RunCpuJob(nextCpu);
             }
+
+            return submittedDirectBatch;
         }
 
         /// <summary>
@@ -347,6 +417,7 @@ namespace Aperture.Astcenc.Runtime
         /// </summary>
         public void CancelAllPending()
         {
+            CancelTiledJobs();
             DrainAndCancel(m_GpuQueues);
             DrainAndCancel(m_CpuQueues);
         }

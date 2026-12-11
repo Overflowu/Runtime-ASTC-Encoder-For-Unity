@@ -172,9 +172,17 @@ namespace Aperture.Astcenc.Runtime
         public static bool IsGpuSupported => AstcGpuBackend.IsSupported;
         public static bool IsCpuSupported => AstcCpuBackend.IsSupported;
 
+        /// <summary>Checks device and format support, without checking a texture's mip dimensions.</summary>
         public static bool SupportsGpuDirectCopy(BlockSize blockSize, bool srgb = false, bool isHdr = false)
         {
             return AstcGpuBackend.SupportsDirectCopy(blockSize, srgb, isHdr);
+        }
+
+        /// <summary>Checks whether texture compression with these dimensions and mip options can deliver a GPU-resident texture without readback.</summary>
+        public static bool SupportsGpuDirectCopy(Texture source, AstcCompressOptions options)
+        {
+            return AstcGpuBackend.CanUseDirectCompress(source, options.TextureType, options.BlockSize,
+                options.IncludeMipmaps, options.GenerateMipmaps, out _, out _, out _, allowGlesTail: true);
         }
 
         public static void PreloadGpu(BlockSize blockSize = AstcEnumValues.DefaultBlockSize)
@@ -542,6 +550,7 @@ namespace Aperture.Astcenc.Runtime
         /// Row 0 is encoded at texel y = 0 without vertical flipping, matching Unity Texture2D and CopyTexture layout.
         /// If <paramref name="source"/> is a RenderTexture written by a custom compute shader using top-down y,
         /// flip it prior to encoding.
+        /// On Android the rounded ASTC region must fit inside the logical destination mip dimensions.
         /// </remarks>
         public static void Encode(
             CommandBuffer cmd,
@@ -558,11 +567,13 @@ namespace Aperture.Astcenc.Runtime
             int sourceSlice = 0,
             int destSlice = 0)
         {
-            AstcGpuBackend.Encode(cmd, source, destination, textureType, blockSize, quality, sourceMip, destMip, destX, destY, useAlphaWeight, sourceSlice, destSlice);
+            AstcGpuBackend.Encode(cmd, source, destination, textureType, blockSize, quality,
+                sourceMip, destMip, destX, destY, useAlphaWeight, sourceSlice, destSlice, callerOwnsCommand: true);
         }
 
         /// <summary>
-        /// Compresses all 6 faces (and optional mipmaps) of a <see cref="Cubemap"/> into a new ASTC-compressed <see cref="Cubemap"/> on the GPU with zero CPU readback.
+        /// Compresses all 6 faces (and optional mipmaps) into a new ASTC Cubemap with zero CPU readback.
+        /// Returns null when the device cannot copy the requested mip dimensions directly.
         /// </summary>
         public static Cubemap CompressCubemap(this Cubemap source, AstcCompressOptions options)
         {
@@ -575,7 +586,8 @@ namespace Aperture.Astcenc.Runtime
         }
 
         /// <summary>
-        /// Compresses all slices (and optional mipmaps) of a <see cref="Texture2DArray"/> into a new ASTC-compressed <see cref="Texture2DArray"/> on the GPU with zero CPU readback.
+        /// Compresses all slices (and optional mipmaps) into a new ASTC Texture2DArray with zero CPU readback.
+        /// Returns null when the device cannot copy the requested mip dimensions directly.
         /// </summary>
         public static Texture2DArray CompressTexture2DArray(this Texture2DArray source, AstcCompressOptions options)
         {

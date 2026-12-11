@@ -1,0 +1,50 @@
+#pragma only_renderers vulkan gles3
+#pragma kernel ResetGradientGate RESET_GATE
+#pragma kernel ClassifyGradientGate CLASSIFY_GATE
+
+RWTexture2D<uint> _GradientGateWrite;
+
+#if defined(RESET_GATE)
+[numthreads(1,1,1)]
+void ResetGradientGate(uint3 id : SV_DispatchThreadID)
+{
+    _GradientGateWrite[uint2(0,0)] = 0u;
+}
+#else
+Texture2D<float4> _AstcSourceTex;
+uint _AstcBlockCountX;
+uint _AstcBlockCountY;
+uint _AstcMipLevel;
+
+uint3 SrgbBytes(float3 color)
+{
+    float3 nonlinear = 1.055 * pow(max(color, 1e-8), 5.0 / 12.0) - 0.055;
+    return (uint3)floor(255.0 * lerp(nonlinear, color * 12.92, float3(color <= 0.0031308)) + 0.5);
+}
+
+[numthreads(8,8,1)]
+void ClassifyGradientGate(uint3 id : SV_DispatchThreadID)
+{
+    uint2 block = ((2u * id.xy + 1u) * uint2(_AstcBlockCountX, _AstcBlockCountY)) >> 4u;
+    float4 samples[16];
+    float4 low = 1.0, high = 0.0;
+    [unroll] for (uint i = 0u; i < 16u; ++i)
+    {
+        float4 value = _AstcSourceTex.Load(int3(4u * block + uint2(i & 3u, i >> 2u), _AstcMipLevel));
+        samples[i] = value;
+        low = min(low, value);
+        high = max(high, value);
+    }
+    if (low.a != 1.0 || any(high.rgb-low.rgb > 0.018))
+        return;
+    uint3 range = SrgbBytes(high.rgb) - SrgbBytes(low.rgb);
+    if (any(range > 2u))
+        return;
+    float3 first = samples[0].rgb;
+    float3 second = first == low.rgb ? high.rgb : low.rgb;
+    bool binary = true;
+    [unroll] for (uint j = 1u; j < 16u; ++j)
+        binary = binary && (all(samples[j].rgb == first) || all(samples[j].rgb == second));
+    InterlockedAdd(_GradientGateWrite[uint2(0,0)], binary ? 1u : 257u);
+}
+#endif

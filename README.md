@@ -17,7 +17,7 @@ A production-ready **runtime ASTC texture compression package** for Unity (`com.
 ## Why Runtime ASTC Encoder?
 
 - **Cut Runtime VRAM by 75–97%**: Compress downloaded UGC, procedural textures, avatars, or `RenderTexture` captures directly into ASTC (`4x4`–`12x12`) on device instead of keeping uncompressed RGBA32 in memory.
-- **True Zero-Readback GPU Pipeline**: Encode `Texture2D` (including non-readable) and `RenderTexture` — with optional **single-`CommandBuffer` GPU mipmap generation** — straight into hardware ASTC textures via `CommandBuffer.CopyTexture`, including non-multiple dimensions and full mipmap chains.
+- **Zero-Readback GPU Pipeline**: Encode `Texture2D` (including non-readable) and `RenderTexture` into hardware ASTC textures via `CommandBuffer.CopyTexture` when the device and mip dimensions allow it. On Android, any non-block-aligned mip (including the tail of a full mip chain) sends the 2D texture through GPU readback and upload instead.
 - **Unified Dual-Backend (`Auto` / `Gpu` / `Cpu`)**: Defaults to `EncodeBackend.Auto`, preferring GPU when supported and falling back seamlessly to pooled native `astc-encoder` on CPU.
 - **Built for Production**: Includes a frame-budgeted priority scheduler (`AstcCompressionQueue`), standard KTX v1 container & atomic disk cache (`AstcKtxContainer` / `AstcDiskCache`), zero-allocation raw buffer encoding (`CompressRawPixelsInto`), and an Editor Quality Inspector.
 
@@ -113,7 +113,7 @@ using UnityEngine.Rendering;
 
 public Texture2D CompressRenderTextureWithMips(RenderTexture rt)
 {
-    // Generates mipmaps and encodes every mip on GPU in a single CommandBuffer (zero CPU readback)
+    // Generates and encodes mipmaps on the GPU. Android full chains use readback and upload.
     var options = AstcCompressOptions.Default;
     options.BlockSize = BlockSize.ASTC_6x6;
     options.Quality = CompressQuality.Fast;

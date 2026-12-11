@@ -1,0 +1,89 @@
+#pragma only_renderers gles3
+#pragma kernel EncodeMipChain ASTC_MIP_ATLAS_TEXTURE ASTC_MIP_ATLAS_TAIL
+#define BLOCK_X 4
+#define BLOCK_Y 4
+#define ASTC_FIT_SRGB_SOURCE
+#define ASTC_FIT_ALWAYS_SRGB
+
+Texture2D<float4> _LargeMipAtlas;
+Texture2D<float4> _SmallMipAtlas;
+#if defined(ASTC_MIP_ATLAS_TEXTURE)
+RWTexture2D<uint4> _BlockAtlas;
+#if defined(ASTC_MIP_ATLAS_TAIL)
+RWStructuredBuffer<uint4> _TailBlocks;
+#endif
+#else
+RWStructuredBuffer<uint4> _BlockBuffer;
+#endif
+
+static uint mipSide;
+static uint atlasSourceY;
+
+float4 LoadAtlasTexel(uint2 source)
+{
+    if (mipSide >= 64u)
+        return _LargeMipAtlas.Load(int3(source.x, source.y + atlasSourceY, 0));
+    return _SmallMipAtlas.Load(int3(source.x, source.y + atlasSourceY - 960u, 0));
+}
+
+#define _AstcSrcWidth mipSide
+#define _AstcSrcHeight mipSide
+#define ASTC_FIT_ATLAS_SOURCE
+#include "../Gpu/Shaders/AstcGpuFit4x4.hlsl"
+
+bool LocateMipBlock(uint index, out uint2 tile, out uint2 output)
+{
+    atlasSourceY = 0u;
+    uint blockAtlasY = 0u;
+    [unroll] for (uint side = 512u; side > 0u; side >>= 1u)
+    {
+        uint columns = max(1u, side >> 2u);
+        uint count = columns * columns;
+        if (index < count)
+        {
+            mipSide = side;
+            tile = uint2(index % columns, index / columns);
+            output = tile + uint2(0u, blockAtlasY);
+            return true;
+        }
+        index -= count;
+        atlasSourceY += side;
+        blockAtlasY += columns;
+    }
+    tile = 0u;
+    output = 0u;
+    return false;
+}
+
+[numthreads(64, 1, 1)]
+#if defined(ASTC_MIP_ATLAS_TEXTURE)
+#if defined(ASTC_MIP_ATLAS_TAIL)
+void EncodeMipChain(uint index : SV_DispatchThreadID)
+#else
+void EncodeMipAtlas(uint index : SV_DispatchThreadID)
+#endif
+#else
+void EncodeMipBuffer(uint index : SV_DispatchThreadID)
+#endif
+{
+    uint2 tile, output;
+    if (!LocateMipBlock(index, tile, output))
+        return;
+
+    float4 pixels[16], low, high, sum;
+    uint4 block;
+    if (!AstcLoadFit4x4(tile, true, pixels, low, high, sum, block))
+    {
+        uint2 error;
+        block = AstcFitFast4x4(pixels, low, high, sum, min(mipSide, 4u), error);
+    }
+#if defined(ASTC_MIP_ATLAS_TEXTURE)
+    _BlockAtlas[output] = block;
+#if defined(ASTC_MIP_ATLAS_TAIL)
+    if (index >= 21845u)
+        _TailBlocks[index - 21845u] = block;
+#endif
+#else
+    _BlockBuffer[index] = block;
+#endif
+}

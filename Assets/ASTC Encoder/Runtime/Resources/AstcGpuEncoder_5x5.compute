@@ -6,4 +6,9 @@
 #define BLOCK_Y 5
 #define ASTC_THREADS_Y 8
 
+// The 5x5 Medium search frequently quantizes endpoints with trits and quints.
+#if defined(SHADER_API_GLES3) && defined(ASTC_NO_2P)
+#define ASTC_DIRECT_ENDPOINT_RANK
+#endif
+
 #include "../Gpu/Shaders/AstcGpuEntry.hlsl"

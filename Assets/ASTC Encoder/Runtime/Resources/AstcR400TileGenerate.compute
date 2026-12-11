@@ -1,0 +1,90 @@
+#pragma only_renderers gles3
+#pragma kernel GenerateLargeMips ASTC_TRANSPOSE_TILE
+
+Texture2D<float4> _MipSource;
+RWTexture2D<float4> _MipAtlas;
+RWTexture2D<float4> _LinearMip4;
+uint _HalfRoundsTowardZero;
+
+groupshared float4 pixels[1024];
+
+float4 StoredHalf(float4 value)
+{
+    if (_HalfRoundsTowardZero == 0u)
+        return f16tof32(f32tof16(value));
+    uint4 bits = asuint(value);
+    uint4 normal = (bits - 0x38000000u) >> 13u;
+    uint4 subnormal = (uint4)(min(value, 1.0 / 16384.0) * 16777216.0);
+    return f16tof32((bits >= 0x38800000u) ? normal : subnormal);
+}
+
+float4 DownsampleSource(uint2 pixel)
+{
+    uint2 origin = pixel * 2u;
+    precise float4 color = _MipSource.Load(int3(origin, 0));
+    color += _MipSource.Load(int3(origin + uint2(1u, 0u), 0));
+    color += _MipSource.Load(int3(origin + uint2(0u, 1u), 0));
+    color += _MipSource.Load(int3(origin + uint2(1u, 1u), 0));
+    return StoredHalf(color * 0.25);
+}
+
+float4 DownsampleTile(uint at, uint stride)
+{
+    precise float4 color = pixels[at];
+    color += pixels[at + 1u];
+    color += pixels[at + stride];
+    color += pixels[at + stride + 1u];
+    return StoredHalf(color * 0.25);
+}
+
+
+uint2 AtlasPosition(uint2 source, uint mipSide)
+{
+#if defined(ASTC_TRANSPOSE_TILE)
+    // Each output block row occupies 16 rows. Columns remain compact.
+    return uint2(source.x >> 2u, (source.y >> 2u) * 16u + (source.y & 3u) * 4u + (source.x & 3u));
+#else
+    // Keep the original mip rectangle, while organizing each four-row stripe
+    // as four contiguous segments of block columns.
+    uint columns = mipSide >> 2u;
+    return uint2((source.x >> 2u) + (source.x & 3u) * columns, source.y);
+#endif
+}
+
+[numthreads(64, 1, 1)]
+void GenerateLargeMips(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    // Each group covers an aligned 16×16 tile of the first generated mip.
+    [unroll] for (uint i = 0u; i < 4u; ++i)
+    {
+        uint index = i * 64u + lane;
+        uint2 local = uint2(index & 15u, index >> 4u);
+        float4 value = DownsampleSource(group.xy * 16u + local);
+        pixels[index] = value;
+        _MipAtlas[AtlasPosition(group.xy * 16u + local, 512u) + uint2(0u, 0u)] = value;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint2 point8 = uint2(lane & 7u, lane >> 3u);
+    float4 second = DownsampleTile(32u * point8.y + 2u * point8.x, 16u);
+    pixels[256u + lane] = second;
+    _MipAtlas[AtlasPosition(group.xy * 8u + point8, 256u) + uint2(0u, 2048u)] = second;
+    GroupMemoryBarrierWithGroupSync();
+
+    if (lane < 16u)
+    {
+        uint2 point4 = uint2(lane & 3u, lane >> 2u);
+        float4 third = DownsampleTile(256u + 16u * point4.y + 2u * point4.x, 8u);
+        pixels[320u + lane] = third;
+        _MipAtlas[AtlasPosition(group.xy * 4u + point4, 128u) + uint2(0u, 3072u)] = third;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (lane < 4u)
+    {
+        uint2 point2 = uint2(lane & 1u, lane >> 1u);
+        float4 fourth = DownsampleTile(320u + 8u * point2.y + 2u * point2.x, 4u);
+        _LinearMip4[group.xy * 2u + point2 + uint2(0u, 896u)] = fourth;
+    }
+}
+

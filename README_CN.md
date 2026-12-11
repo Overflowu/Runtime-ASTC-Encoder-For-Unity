@@ -17,7 +17,7 @@
 ## 为什么选择 Runtime ASTC Encoder？
 
 - **运行时显存直降 75%–97%**：在端侧将下载的 UGC 图片、程序化贴图、捏脸头像或 `RenderTexture` 截图实时压为 ASTC（`4x4`–`12x12`），告别未压缩 RGBA32 显存膨胀。
-- **真正的 GPU 零回读管线**：支持非可读 `Texture2D` 与 `RenderTexture`，可选**单条 `CommandBuffer` 内一体化 GPU Mipmap 生成 + ASTC 编码**，通过 `CommandBuffer.CopyTexture` 直拷至硬件 ASTC 纹理（兼容非整除尺寸与完整 Mipmap 链）。
+- **GPU 零回读管线**：支持非可读 `Texture2D` 与 `RenderTexture`。设备和各级 Mip 尺寸允许时，通过 `CommandBuffer.CopyTexture` 直拷至硬件 ASTC 纹理。Android 上只要有一级 Mip 不按块对齐（包括完整 Mip 链的尾级），2D 纹理就改走 GPU 回读后上传。
 - **双后端统一切换（`Auto` / `Gpu` / `Cpu`）**：默认 `EncodeBackend.Auto`，设备支持时优先走 GPU，不支持时无缝回退至带上下文池化的原生 CPU 编码器。
 - **开箱即用的生产配套**：内置帧预算优先级调度队列（`AstcCompressionQueue`）、标准 KTX v1 容器与原子磁盘缓存（`AstcKtxContainer` / `AstcDiskCache`）、零分配原始像素直压（`CompressRawPixelsInto`）以及 Editor 质检窗口。
 
@@ -76,7 +76,7 @@ public Texture2D CompressTexture(Texture source)
     if (!Encoder.IsSupport(source))
         return null;
 
-    // 默认 EncodeBackend.Auto（移动端支持硬件 ASTC 时走 GPU 零回读 CopyTexture）
+    // 默认 EncodeBackend.Auto（设备及 Mip 尺寸允许时走 GPU 零回读 CopyTexture）
     return source.CompressToTexture(
         textureType: TextureType.Default,
         blockSize: BlockSize.ASTC_6x6,

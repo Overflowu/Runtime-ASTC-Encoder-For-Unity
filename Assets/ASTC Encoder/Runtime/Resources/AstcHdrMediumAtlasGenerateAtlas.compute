@@ -1,0 +1,83 @@
+#pragma only_renderers vulkan gles3
+#pragma kernel GenerateAtlas
+
+Texture2D<float4> _Source;
+RWTexture2D<float4> _Atlas;
+
+// One group owns a 32x32 source tile and every descendant through mip 4.
+groupshared uint2 g_First[256];
+groupshared uint2 g_Next[64];
+
+float4 Sanitize(float4 value)
+{
+    return value > 0.0 ? min(value, 65504.0) : 0.0;
+}
+
+uint2 PackRtz(float4 value)
+{
+    uint4 bits = asuint(value);
+    uint4 normal = (bits - 0x38000000u) >> 13u;
+    uint4 small = (uint4)(min(value, 1.0 / 16384.0) * 16777216.0);
+    uint4 codes = bits >= 0x38800000u ? normal : small;
+    return codes.xz | (codes.yw << 16u);
+}
+
+float4 Unpack(uint2 packed)
+{
+    return f16tof32(uint4(packed.x & 65535u, packed.x >> 16u, packed.y & 65535u, packed.y >> 16u));
+}
+
+[numthreads(64, 1, 1)]
+void GenerateAtlas(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    [unroll] for (uint i = 0u; i < 4u; ++i)
+    {
+        uint pixel = lane + i * 64u;
+        uint2 local = uint2(pixel & 15u, pixel >> 4u);
+        uint2 src = group.xy * 32u + local * 2u;
+        precise float4 sum = Sanitize(_Source.Load(int3(src, 0)));
+        sum += Sanitize(_Source.Load(int3(src + uint2(1u, 0u), 0)));
+        sum += Sanitize(_Source.Load(int3(src + uint2(0u, 1u), 0)));
+        sum += Sanitize(_Source.Load(int3(src + uint2(1u, 1u), 0)));
+        uint2 packed = PackRtz(sum * 0.25);
+        g_First[pixel] = packed;
+        _Atlas[group.xy * 16u + local] = Unpack(packed);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint2 local = uint2(lane & 7u, lane >> 3u);
+    uint nx = local.x * 2u + local.y * 32u;
+    precise float4 second = Unpack(g_First[nx]);
+    second += Unpack(g_First[nx + 1u]);
+    second += Unpack(g_First[nx + 16u]);
+    second += Unpack(g_First[nx + 17u]);
+    uint2 packed = PackRtz(second * 0.25);
+    g_Next[lane] = packed;
+    _Atlas[uint2(0u, 512u) + group.xy * 8u + local] = Unpack(packed);
+    GroupMemoryBarrierWithGroupSync();
+
+    if (lane < 16u)
+    {
+        uint2 position = uint2(lane & 3u, lane >> 2u);
+        uint start = position.x * 2u + position.y * 16u;
+        precise float4 third = Unpack(g_Next[start]);
+        third += Unpack(g_Next[start + 1u]);
+        third += Unpack(g_Next[start + 8u]);
+        third += Unpack(g_Next[start + 9u]);
+        uint2 result = PackRtz(third * 0.25);
+        g_First[lane] = result;
+        _Atlas[uint2(0u, 768u) + group.xy * 4u + position] = Unpack(result);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (lane < 4u)
+    {
+        uint2 position = uint2(lane & 1u, lane >> 1u);
+        uint start = position.x * 2u + position.y * 8u;
+        precise float4 fourth = Unpack(g_First[start]);
+        fourth += Unpack(g_First[start + 1u]);
+        fourth += Unpack(g_First[start + 4u]);
+        fourth += Unpack(g_First[start + 5u]);
+        _Atlas[uint2(0u, 896u) + group.xy * 2u + position] = Unpack(PackRtz(fourth * 0.25));
+    }
+}

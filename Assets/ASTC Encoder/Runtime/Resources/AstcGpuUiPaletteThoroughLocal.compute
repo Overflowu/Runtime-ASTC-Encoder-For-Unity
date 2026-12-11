@@ -1,0 +1,213 @@
+#pragma only_renderers vulkan gles3
+#pragma kernel EncodePaletteLocal UI_USE_QUEUE
+#pragma kernel FinishPaletteLocal UI_FINISH UI_RECTANGLE ASTC_FIT_TIERS ASTC_FIT_NARROW_PLANES ASTC_FIT_COMPACT_PREFIX
+#pragma kernel FinishPaletteLocalMed UI_FINISH UI_RECTANGLE ASTC_FIT_TIERS ASTC_FIT_NARROW_PLANES ASTC_FIT_COMPACT_PREFIX ASTC_FIT_MEDIUM ASTC_FIT_CENTER_PREFIX
+
+#define BLOCK_X 4
+#define BLOCK_Y 4
+#define ASTC_FIT_SRGB_SOURCE
+
+Texture2D<float4> _AstcSourceTex;
+RWTexture2D<uint4> _AstcDestTex;
+uint _AstcSrcWidth, _AstcSrcHeight, _AstcMipLevel;
+uint _AstcBlockCountX, _AstcBlockCountY, _AstcMode, _AstcIsSRGB;
+
+Texture2D<uint> _ScalarCounterInput;
+#if defined(UI_FINISH)
+Texture2D<uint4> _ScalarWorkInput;
+uint _UiPaletteDispatchColumns;
+#else
+RWTexture2D<uint> _ScalarCounter;
+RWTexture2D<uint4> _ScalarWork;
+#endif
+
+#include "../Gpu/Shaders/AstcGpuFit4x4.hlsl"
+#if defined(ASTC_FIT_TIERS)
+#include "../Gpu/Shaders/AstcGpuFitTiers4x4.hlsl"
+#endif
+#if defined(UI_RECTANGLE) && defined(ASTC_FIT_TIERS)
+#include "../Gpu/Shaders/Rectangle.hlsl"
+#endif
+
+uint4 StockFit(uint2 tile)
+{
+    float4 pixels[16], low, high, sum;
+    uint4 block;
+    if (!AstcLoadFit4x4(tile, true, pixels, low, high, sum, block))
+    {
+#if defined(ASTC_FIT_TIERS)
+#if defined(UI_RECTANGLE)
+        if (TryKeepRectangularRgb(pixels, low, high, sum, block))
+            return block;
+#endif
+#if defined(ASTC_FIT_MEDIUM)
+        block = AstcFitTier4x4(pixels, low, high, sum, 4u, false);
+#else
+        block = AstcFitTier4x4(pixels, low, high, sum, 4u, true);
+#endif
+#else
+        uint2 error;
+        block = AstcFitFast4x4(pixels, low, high, sum, 4u, error);
+#endif
+    }
+    return block;
+}
+
+uint4 EncodeBinary(float4 first, float4 second, uint weight)
+{
+    uint4 low = (uint4)AstcFitSourceToBytes(first);
+    uint4 high = (uint4)AstcFitSourceToBytes(second);
+    bool swap = dot(low.rgb, 1u) > dot(high.rgb, 1u);
+    uint4 block = AstcFitPackLiteralQ256(swap ? high : low, swap ? low : high, true);
+    block.w = reversebits(swap ? ~weight : weight);
+    return block;
+}
+
+#if !defined(UI_FINISH)
+#if defined(UI_ANCHOR)
+bool TryAnchorPalette(uint2 origin, out uint4 block)
+{
+    float4 first = _AstcSourceTex.Load(int3(origin, 0));
+    float4 last = _AstcSourceTex.Load(int3(origin + uint2(3u, 3u), 0));
+    uint4 firstKey = asuint(first), lastKey = asuint(last);
+    uint ranks = 3u << 30u;
+    bool valid = true;
+    [unroll] for (uint i = 1u; i < 15u; ++i)
+    {
+        uint4 color = asuint(_AstcSourceTex.Load(int3(origin + uint2(i & 3u, i >> 2u), 0)));
+        bool high = all(color == lastKey);
+        valid = valid && (high || all(color == firstKey));
+        ranks |= (high ? 3u : 0u) << (2u * i);
+    }
+    block = 0u;
+    if (!valid)
+        return false;
+    if (all(firstKey == lastKey))
+        block = AstcEncodeVoidExtentLDR((uint4)AstcFitSourceToBytes(first) * 257u);
+    else
+        block = EncodeBinary(first, last, ranks);
+    return true;
+}
+#endif
+
+#if defined(UI_PACK_HALF)
+#define PaletteKey uint2
+PaletteKey MakeKey(float4 color)
+{
+    uint4 code = f32tof16(color);
+    return code.xz | (code.yw << 16u);
+}
+#elif defined(UI_PACK_TRUNC)
+#define PaletteKey uint2
+PaletteKey MakeKey(float4 color)
+{
+    // All 256 sRGB color values and 256 UNorm alpha values are pairwise
+    // distinct after retaining their leading 16 float bits.
+    uint4 bits = asuint(color);
+    return (bits.xz >> 16u) | (bits.yw & 0xffff0000u);
+}
+#else
+#define PaletteKey uint4
+PaletteKey MakeKey(float4 color) { return asuint(color); }
+#endif
+
+#if defined(UI_WIDE)
+[numthreads(16, 8, 1)]
+#else
+[numthreads(8, 8, 1)]
+#endif
+#if defined(UI_PACK_HALF)
+void EncodePackedPaletteFast(uint2 tile : SV_DispatchThreadID)
+#elif defined(UI_PACK_TRUNC) && defined(UI_WIDE)
+void EncodeTruncatedPaletteWide(uint2 tile : SV_DispatchThreadID)
+#elif defined(UI_PACK_TRUNC)
+void EncodeTruncatedPaletteFast(uint2 tile : SV_DispatchThreadID)
+#elif defined(UI_ANCHOR) && defined(UI_USE_QUEUE)
+void EncodeAnchorPaletteProducer(uint2 tile : SV_DispatchThreadID)
+#elif defined(UI_ANCHOR)
+void EncodeAnchorPaletteFast(uint2 tile : SV_DispatchThreadID)
+#elif defined(UI_USE_QUEUE)
+void EncodePaletteLocal(uint2 tile : SV_DispatchThreadID)
+#else
+void EncodePaletteFast(uint2 tile : SV_DispatchThreadID)
+#endif
+{
+    [branch] if (_ScalarCounter[uint2(1, 0)] != 6u)
+        return;
+    if (any(tile >= uint2(_AstcBlockCountX, _AstcBlockCountY)))
+        return;
+
+    uint2 origin = 4u * tile;
+#if defined(UI_ANCHOR)
+    uint4 block;
+    if (TryAnchorPalette(origin, block))
+    {
+        _AstcDestTex[tile] = block;
+        return;
+    }
+#else
+    float4 first = _AstcSourceTex.Load(int3(origin, 0));
+    PaletteKey key = MakeKey(first);
+    PaletteKey differences[16], both = 0u;
+    differences[0] = 0u;
+    [unroll] for (uint i = 1u; i < 16u; ++i)
+    {
+        float4 value = _AstcSourceTex.Load(int3(origin + uint2(i & 3u, i >> 2u), 0));
+        PaletteKey difference = MakeKey(value) ^ key;
+        differences[i] = difference;
+        both |= difference;
+    }
+    [branch] if (!any(both))
+    {
+        _AstcDestTex[tile] = AstcEncodeVoidExtentLDR((uint4)AstcFitSourceToBytes(first) * 257u);
+        return;
+    }
+
+    uint ranks = 0u;
+    bool binary = true;
+    [unroll] for (uint i = 1u; i < 16u; ++i)
+    {
+        PaletteKey difference = differences[i];
+        bool second = all(difference == both);
+        binary = binary && (second || !any(difference));
+        ranks |= (second ? 3u : 0u) << (2u * i);
+    }
+    [branch] if (binary)
+    {
+#if defined(UI_PACK_HALF) || defined(UI_PACK_TRUNC)
+        // Reload just one selected endpoint at the original float precision.
+        uint index = (uint)firstbitlow(ranks) >> 1u;
+        float4 second = _AstcSourceTex.Load(int3(origin + uint2(index & 3u, index >> 2u), 0));
+#else
+        float4 second = asfloat(both ^ key);
+#endif
+        _AstcDestTex[tile] = EncodeBinary(first, second, ranks);
+        return;
+    }
+#endif
+
+#if defined(UI_USE_QUEUE)
+    uint slot;
+    InterlockedAdd(_ScalarCounter[uint2(0, 0)], 1u, slot);
+    _ScalarWork[uint2(slot % _AstcBlockCountX, slot / _AstcBlockCountX)] = uint4(tile, 0u, 0u);
+#else
+    _AstcDestTex[tile] = StockFit(tile);
+#endif
+}
+#else
+[numthreads(64, 1, 1)]
+#if defined(ASTC_FIT_MEDIUM)
+void FinishPaletteLocalMed(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+#else
+void FinishPaletteLocal(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+#endif
+{
+    [branch] if (_ScalarCounterInput.Load(int3(1, 0, 0)) != 6u)
+        return;
+    uint index = (group.x + group.y * _UiPaletteDispatchColumns) * 64u + lane;
+    [branch] if (index >= _ScalarCounterInput.Load(int3(0, 0, 0)))
+        return;
+    uint2 tile = _ScalarWorkInput.Load(int3(index % _AstcBlockCountX, index / _AstcBlockCountX, 0)).xy;
+    _AstcDestTex[tile] = StockFit(tile);
+}
+#endif

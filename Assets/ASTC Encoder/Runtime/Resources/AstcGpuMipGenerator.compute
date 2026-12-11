@@ -1,5 +1,6 @@
 #pragma kernel DownsampleColor
 #pragma kernel DownsampleNormal
+#pragma kernel DownsampleNormal2x2
 
 Texture2D<float4> _MipSrcTex;
 RWTexture2D<float4> _MipDstTex;
@@ -112,4 +113,23 @@ void DownsampleNormal(uint3 id : SV_DispatchThreadID)
     n = (len > 1e-5) ? (n / len) : float3(0.0, 0.0, 1.0);
     float2 enc = saturate(n.xy * 0.5 + 0.5);
     _MipDstTex[id.xy] = float4(enc.x, enc.y, 1.0, 1.0);
+}
+
+// The caller guarantees even source dimensions and exactly two texels per axis.
+[numthreads(8, 8, 1)]
+void DownsampleNormal2x2(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _MipDstWidth || id.y >= _MipDstHeight)
+        return;
+
+    uint2 first = id.xy * 2u;
+    precise float3 normal = UnpackTangentNormal(_MipSrcTex.Load(int3(first, _MipSrcLevel)));
+    normal += UnpackTangentNormal(_MipSrcTex.Load(int3(first + uint2(1u, 0u), _MipSrcLevel)));
+    normal += UnpackTangentNormal(_MipSrcTex.Load(int3(first + uint2(0u, 1u), _MipSrcLevel)));
+    normal += UnpackTangentNormal(_MipSrcTex.Load(int3(first + uint2(1u, 1u), _MipSrcLevel)));
+
+    float magnitude = sqrt(dot(normal, normal));
+    normal = (magnitude > 1e-5) ? normal / magnitude : float3(0.0, 0.0, 1.0);
+    float2 encoded = saturate(normal.xy * 0.5 + 0.5);
+    _MipDstTex[id.xy] = float4(encoded, 1.0, 1.0);
 }

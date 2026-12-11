@@ -1,0 +1,20 @@
+#pragma only_renderers vulkan gles3
+#pragma kernel Dual ASTC_HDR_VARIANT ASTC_FAST_ONLY ASTC_DUAL_QUEUE_REFINE ASTC_DIRECT_ENDPOINT_RANK
+#define BLOCK_X 4
+#define BLOCK_Y 4
+#define ASTC_THREADS_Y 8
+#define ASTC_CUSTOM_FAST_ENTRY
+#include "../Gpu/Shaders/AstcGpuEntry.hlsl"
+#include "../Gpu/HdrFastEnvPhases/Dual.hlsl"
+
+Texture2D<uint> _FastCommandDual;
+[numthreads(64, 1, 1)]
+void Dual(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _FastCommandDual.Load(int3(0, 0, 0)))
+        return;
+    uint entry = _FastCommandDual.Load(int3(id.x & 255u, 1u + (id.x >> 8u), 0));
+    uint ordinal = entry >> 2u;
+    uint2 pos = uint2(ordinal & 255u, ordinal >> 8u);
+    _AstcDestTex[pos] = AstcReloadAndPackDual(pos * 4u, entry & 3u);
+}

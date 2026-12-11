@@ -1,0 +1,357 @@
+#pragma kernel ClearWorkCounter
+#pragma kernel RouteMediumTexture ASTC_FIT_ORM_RANGE
+#pragma kernel RouteMediumTextureStrip ASTC_FIT_ORM_RANGE ASTC_FIT_STRIP ASTC_WEATHERED_STRIP_ENTRY
+#pragma kernel CompleteMediumTexture ASTC_ORM_MEDIUM_COMPLETE
+#pragma kernel CompleteMediumTextureStrip ASTC_ORM_MEDIUM_COMPLETE ASTC_FIT_STRIP ASTC_WEATHERED_STRIP_ENTRY
+#pragma kernel RouteThoroughTexture ASTC_FIT_ORM_RANGE
+#pragma kernel RouteThoroughTextureStrip ASTC_FIT_ORM_RANGE ASTC_FIT_STRIP ASTC_WEATHERED_STRIP_ENTRY
+#pragma kernel CompleteThoroughTexture ASTC_ORM_THOROUGH ASTC_FIT_ORM_RANGE
+#pragma kernel CompleteThoroughTextureStrip ASTC_ORM_THOROUGH ASTC_FIT_ORM_RANGE ASTC_FIT_STRIP ASTC_WEATHERED_STRIP_ENTRY
+#pragma kernel EncodeDense ASTC_FIT_ORM_RANGE
+#pragma kernel EncodeDenseStrip ASTC_FIT_ORM_RANGE ASTC_FIT_STRIP ASTC_WEATHERED_STRIP_ENTRY
+#pragma kernel EncodeDenseThorough ASTC_FIT_ORM_RANGE ASTC_ORM_THOROUGH
+#pragma kernel EncodeDenseThoroughStrip ASTC_FIT_ORM_RANGE ASTC_ORM_THOROUGH ASTC_FIT_STRIP ASTC_WEATHERED_STRIP_ENTRY
+
+#pragma kernel RouteNarrowOrmMedium ASTC_FIT_ORM_RANGE ASTC_ORM_NARROW_WORK
+#pragma kernel RouteNarrowOrmMediumStrip ASTC_FIT_ORM_RANGE ASTC_ORM_NARROW_WORK ASTC_FIT_STRIP ASTC_WEATHERED_STRIP_ENTRY
+#pragma kernel RouteNarrowOrmThorough ASTC_FIT_ORM_RANGE ASTC_ORM_NARROW_WORK
+#pragma kernel RouteNarrowOrmThoroughStrip ASTC_FIT_ORM_RANGE ASTC_ORM_NARROW_WORK ASTC_FIT_STRIP ASTC_WEATHERED_STRIP_ENTRY
+
+#define ASTC_FIT_ORM_COMMAND
+#define BLOCK_X 4
+#define BLOCK_Y 4
+#define ASTC_FIT_SRGB_SOURCE
+#define ASTC_FIT_TIERS
+#define ASTC_FIT_MEDIUM
+#define ASTC_FIT_NARROW_PLANES
+#define ASTC_FIT_COMPACT_PREFIX
+#define ASTC_FIT_CENTER_PREFIX
+
+Texture2D<float4> _AstcSourceTex;
+RWTexture2D<uint4> _AstcDestTex;
+uint _AstcSrcWidth;
+uint _AstcSrcHeight;
+uint _AstcMipLevel;
+uint _AstcBlockCountX;
+uint _AstcBlockCountY;
+uint _AstcMode;
+uint _AstcIsSRGB;
+uint _AstcSrcYOffset;
+
+#if defined(ASTC_ORM_NARROW_WORK)
+ByteAddressBuffer _OrmNarrowInput;
+#endif
+
+struct Q6Work
+{
+    uint index;
+    uint fastFamily;
+    uint2 error;
+    uint4 block;
+};
+
+RWTexture2D<uint> _OrmCounter;
+Texture2D<uint> _OrmCounterInput;
+RWTexture2D<uint4> _OrmWorkTexture;
+Texture2D<uint4> _OrmWorkInput;
+
+#include "../Gpu/Shaders/AstcGpuFit4x4.hlsl"
+#include "../Gpu/Shaders/AstcGpuFitTiers4x4.hlsl"
+
+#if defined(ASTC_FIT_ORM_RANGE)
+bool FitOrmFourPrefix(uint2 block, out float4 pixels[16], out float4 low, out float4 high, out float4 sum,
+    out uint4 best, out uint2 error, out uint fastFamily)
+{
+    fastFamily = 0u;
+    error = 0u;
+    if (AstcLoadFit4x4(block, true, pixels, low, high, sum, best))
+    {
+        return true;
+    }
+
+    const uint2 extent = 4u;
+    error = 0u;
+    best = AstcFitFast4x4(pixels, low, high, sum, extent, error);
+    bool exact = (error.x | error.y) == 0u;
+    if (!exact)
+        exact = AstcFitNarrowPlanes(pixels, low, high, sum, extent, error, best);
+    if (exact)
+    {
+        return true;
+    }
+
+    fastFamily = best.x & 2047u;
+    bool earlyQ6 = AstcFitTryOrmRange4x4(pixels, low, high, sum, extent, error, best);
+    if (earlyQ6 || (error.x | error.y) == 0u)
+    {
+        return true;
+    }
+
+    return false;
+}
+
+#if defined(ASTC_ORM_THOROUGH)
+// Decode the two emitted BISE groups independently from the candidate fitter.
+static const uint kOrmQuintDigits[128] =
+{
+    0u, 1u, 2u, 3u, 4u, 32u, 36u, 292u,
+    8u, 9u, 10u, 11u, 12u, 33u, 100u, 292u,
+    16u, 17u, 18u, 19u, 20u, 34u, 164u, 292u,
+    24u, 25u, 26u, 27u, 28u, 35u, 228u, 292u,
+    64u, 65u, 66u, 67u, 68u, 96u, 260u, 288u,
+    72u, 73u, 74u, 75u, 76u, 97u, 268u, 289u,
+    80u, 81u, 82u, 83u, 84u, 98u, 276u, 290u,
+    88u, 89u, 90u, 91u, 92u, 99u, 284u, 291u,
+    128u, 129u, 130u, 131u, 132u, 160u, 258u, 259u,
+    136u, 137u, 138u, 139u, 140u, 161u, 266u, 267u,
+    144u, 145u, 146u, 147u, 148u, 162u, 274u, 275u,
+    152u, 153u, 154u, 155u, 156u, 163u, 282u, 283u,
+    192u, 193u, 194u, 195u, 196u, 224u, 256u, 257u,
+    200u, 201u, 202u, 203u, 204u, 225u, 264u, 265u,
+    208u, 209u, 210u, 211u, 212u, 226u, 272u, 273u,
+    216u, 217u, 218u, 219u, 220u, 227u, 280u, 281u
+};
+
+uint3 DecodeOrmQ160Group(uint group)
+{
+    uint packed = ((group >> 5u) & 7u) | ((group >> 10u) & 24u) | ((group >> 15u) & 96u);
+    uint quint = kOrmQuintDigits[packed];
+    uint3 codes = (group >> uint3(0u, 8u, 15u)) & 31u;
+    return codes | (((quint >> uint3(0u, 3u, 6u)) & 7u) << 5u);
+}
+
+uint4 CheckOrmEncodedOrder(uint4 block)
+{
+    if ((block.x & 0x1e7ffu) != 0x10442u)
+        return block;
+
+    uint3 group0 = DecodeOrmQ160Group(((block.x >> 17u) | (block.y << 15u)) & 0x3fffffu);
+    uint3 group1 = DecodeOrmQ160Group((block.y >> 7u) & 0x3fffffu);
+    uint3 first = uint3(group0.x, group0.z, group1.y);
+    uint3 last = uint3(group0.y, group1.x, group1.z);
+    uint3 firstBytes = AstcFitUnquantizeQ160(first);
+    uint3 lastBytes = AstcFitUnquantizeQ160(last);
+    if (firstBytes.x + firstBytes.y + firstBytes.z <= lastBytes.x + lastBytes.y + lastBytes.z)
+        return block;
+
+    uint firstGroup = AstcFitPackQ160Group(last.x, first.x, last.y);
+    uint lastGroup = AstcFitPackQ160Group(first.y, last.z, first.z);
+    block.x = 0x10442u | (firstGroup << 17u);
+    block.y = (firstGroup >> 15u) | (lastGroup << 7u) | (block.y & 0xc0000000u);
+    block.zw = ~block.zw;
+    return block;
+}
+#endif
+
+[numthreads(8, 8, 1)]
+#if defined(ASTC_ORM_THOROUGH)
+#if defined(ASTC_WEATHERED_STRIP_ENTRY)
+void EncodeDenseThoroughStrip(uint3 id : SV_DispatchThreadID)
+#else
+void EncodeDenseThorough(uint3 id : SV_DispatchThreadID)
+#endif
+#else
+#if defined(ASTC_WEATHERED_STRIP_ENTRY)
+void EncodeDenseStrip(uint3 id : SV_DispatchThreadID)
+#else
+void EncodeDense(uint3 id : SV_DispatchThreadID)
+#endif
+#endif
+{
+    if (id.x >= _AstcBlockCountX || id.y >= _AstcBlockCountY)
+        return;
+    float4 pixels[16], low, high, sum;
+    uint4 best;
+    uint2 error;
+    uint fastFamily;
+    if (!FitOrmFourPrefix(id.xy, pixels, low, high, sum, best, error, fastFamily))
+#if defined(ASTC_ORM_THOROUGH)
+        best = AstcFitTierSearch4x4(pixels, low, high, sum, uint2(4u, 4u), fastFamily, best, error, true);
+#else
+        best = AstcFitTierSearch4x4(pixels, low, high, sum, uint2(4u, 4u), fastFamily, best, error, false);
+#endif
+#if defined(ASTC_ORM_THOROUGH)
+    best = CheckOrmEncodedOrder(best);
+#endif
+    _AstcDestTex[id.xy] = best;
+}
+#endif
+
+[numthreads(1, 1, 1)]
+void ClearWorkCounter(uint3 id : SV_DispatchThreadID)
+{
+    _OrmCounter[uint2(0u, 0u)] = 0u;
+}
+#if defined(ASTC_FIT_ORM_RANGE)
+#if defined(ASTC_ORM_NARROW_WORK)
+[numthreads(64, 1, 1)]
+#if defined(ASTC_WEATHERED_STRIP_ENTRY)
+void RouteNarrowOrmThoroughStrip(uint3 work : SV_DispatchThreadID)
+#else
+void RouteNarrowOrmThorough(uint3 work : SV_DispatchThreadID)
+#endif
+{
+    if (work.x >= _OrmNarrowInput.Load(12u))
+        return;
+    uint rejected = _OrmNarrowInput.Load(16u + 4u * work.x);
+    uint2 id = uint2(rejected % _AstcBlockCountX, rejected / _AstcBlockCountX);
+#else
+[numthreads(8, 8, 1)]
+#if defined(ASTC_WEATHERED_STRIP_ENTRY)
+void RouteThoroughTextureStrip(uint3 id : SV_DispatchThreadID)
+#else
+void RouteThoroughTexture(uint3 id : SV_DispatchThreadID)
+#endif
+{
+    if (id.x >= _AstcBlockCountX || id.y >= _AstcBlockCountY)
+        return;
+#endif
+
+    float4 pixels[16], low, high, sum;
+    uint4 best;
+    uint2 error;
+    uint fastFamily;
+    if (FitOrmFourPrefix(id.xy, pixels, low, high, sum, best, error, fastFamily))
+    {
+        _AstcDestTex[id.xy] = best;
+        return;
+    }
+    best = AstcFitMediumWithScore4x4(pixels, low, high, sum, uint2(4u, 4u), fastFamily, best, error);
+    if (all(error <= 8u))
+    {
+        _AstcDestTex[id.xy] = best;
+        return;
+    }
+
+    Q6Work item;
+    item.index = id.y * _AstcBlockCountX + id.x;
+    item.fastFamily = fastFamily;
+    item.error = error;
+    item.block = best;
+    uint slot;
+    InterlockedAdd(_OrmCounter[uint2(0u, 0u)], 1u, slot);
+    uint2 location = uint2((slot % _AstcBlockCountX) * 2u, slot / _AstcBlockCountX);
+    _OrmWorkTexture[location] = uint4(item.index, item.fastFamily, item.error);
+    _OrmWorkTexture[location + uint2(1u, 0u)] = item.block;
+}
+#endif
+#if defined(ASTC_ORM_THOROUGH)
+[numthreads(64, 1, 1)]
+#if defined(ASTC_WEATHERED_STRIP_ENTRY)
+void CompleteThoroughTextureStrip(uint3 id : SV_DispatchThreadID)
+#else
+void CompleteThoroughTexture(uint3 id : SV_DispatchThreadID)
+#endif
+{
+    if (id.x >= _OrmCounterInput.Load(int3(0, 0, 0)))
+        return;
+    uint2 location = uint2((id.x % _AstcBlockCountX) * 2u, id.x / _AstcBlockCountX);
+    uint4 metadata = _OrmWorkInput.Load(int3(location, 0));
+    Q6Work item;
+    item.index = metadata.x;
+    item.fastFamily = metadata.y;
+    item.error = metadata.zw;
+    item.block = _OrmWorkInput.Load(int3(location + uint2(1u, 0u), 0));
+    uint2 block = uint2(item.index % _AstcBlockCountX, item.index / _AstcBlockCountX);
+    float4 pixels[16];
+    float4 low = 255.0, high = 0.0, sum = 0.0;
+    [unroll] for (uint i = 0u; i < 16u; ++i)
+    {
+        uint2 pos = block * 4u + uint2(i & 3u, i >> 2u);
+#if defined(ASTC_FIT_STRIP)
+        pos.y += _AstcSrcYOffset;
+#endif
+        float4 color = floor(saturate(_AstcSourceTex.Load(int3(pos, _AstcMipLevel))) * 255.0 + 0.5);
+        pixels[i] = color;
+        low = min(low, color);
+        high = max(high, color);
+        sum += color;
+    }
+
+    uint4 best = AstcFitThoroughContinuation4x4(pixels, low, high, sum, uint2(4u, 4u),
+        item.fastFamily, item.block, item.error);
+    _AstcDestTex[block] = CheckOrmEncodedOrder(best);
+}
+#endif
+#if defined(ASTC_FIT_ORM_RANGE)
+#if defined(ASTC_ORM_NARROW_WORK)
+[numthreads(64, 1, 1)]
+#if defined(ASTC_WEATHERED_STRIP_ENTRY)
+void RouteNarrowOrmMediumStrip(uint3 work : SV_DispatchThreadID)
+#else
+void RouteNarrowOrmMedium(uint3 work : SV_DispatchThreadID)
+#endif
+{
+    if (work.x >= _OrmNarrowInput.Load(12u))
+        return;
+    uint rejected = _OrmNarrowInput.Load(16u + 4u * work.x);
+    uint2 id = uint2(rejected % _AstcBlockCountX, rejected / _AstcBlockCountX);
+#else
+[numthreads(8, 8, 1)]
+#if defined(ASTC_WEATHERED_STRIP_ENTRY)
+void RouteMediumTextureStrip(uint3 id : SV_DispatchThreadID)
+#else
+void RouteMediumTexture(uint3 id : SV_DispatchThreadID)
+#endif
+{
+    if (id.x >= _AstcBlockCountX || id.y >= _AstcBlockCountY)
+        return;
+#endif
+
+    float4 pixels[16], low, high, sum;
+    uint4 best;
+    uint2 error;
+    uint fastFamily;
+    if (FitOrmFourPrefix(id.xy, pixels, low, high, sum, best, error, fastFamily))
+    {
+        _AstcDestTex[id.xy] = best;
+        return;
+    }
+    Q6Work item;
+    item.index = id.y * _AstcBlockCountX + id.x;
+    item.fastFamily = fastFamily;
+    item.error = error;
+    item.block = best;
+    uint slot;
+    InterlockedAdd(_OrmCounter[uint2(0u, 0u)], 1u, slot);
+    uint2 location = uint2((slot % _AstcBlockCountX) * 2u, slot / _AstcBlockCountX);
+    _OrmWorkTexture[location] = uint4(item.index, item.fastFamily, item.error);
+    _OrmWorkTexture[location + uint2(1u, 0u)] = item.block;
+}
+#endif
+
+[numthreads(64, 1, 1)]
+#if defined(ASTC_WEATHERED_STRIP_ENTRY)
+void CompleteMediumTextureStrip(uint3 id : SV_DispatchThreadID)
+#else
+void CompleteMediumTexture(uint3 id : SV_DispatchThreadID)
+#endif
+{
+    if (id.x >= _OrmCounterInput.Load(int3(0, 0, 0)))
+        return;
+
+    uint2 location = uint2((id.x % _AstcBlockCountX) * 2u, id.x / _AstcBlockCountX);
+    uint4 metadata = _OrmWorkInput.Load(int3(location, 0));
+    Q6Work item;
+    item.index = metadata.x;
+    item.fastFamily = metadata.y;
+    item.error = metadata.zw;
+    item.block = _OrmWorkInput.Load(int3(location + uint2(1u, 0u), 0));
+    uint2 block = uint2(item.index % _AstcBlockCountX, item.index / _AstcBlockCountX);
+    float4 pixels[16];
+    float4 low = 255.0, high = 0.0, sum = 0.0;
+    [unroll] for (uint i = 0u; i < 16u; ++i)
+    {
+        uint2 pos = block * 4u + uint2(i & 3u, i >> 2u);
+#if defined(ASTC_FIT_STRIP)
+        pos.y += _AstcSrcYOffset;
+#endif
+        float4 color = floor(saturate(_AstcSourceTex.Load(int3(pos, _AstcMipLevel))) * 255.0 + 0.5);
+        pixels[i] = color;
+        low = min(low, color);
+        high = max(high, color);
+        sum += color;
+    }
+    _AstcDestTex[block] = AstcFitTierSearch4x4(pixels, low, high, sum, uint2(4u, 4u), item.fastFamily,
+        item.block, item.error, false);
+}

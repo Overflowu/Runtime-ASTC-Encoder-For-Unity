@@ -69,3 +69,7 @@ Thumbs.db
 # Generated sample output
 /Assets/outputTexture.astc
 /Assets/outputTexture.astc.meta
+
+# Python cache
+__pycache__/
+*.py[cod]

@@ -1,0 +1,52 @@
+#pragma only_renderers vulkan gles3
+#pragma kernel EncodeTerminalFast ASTC_FAST_ONLY ASTC_TERMINAL_FAST
+#pragma kernel EncodeTerminalMedium TEST_DUAL_MEDIUM CLASSIFY_ALPHA ASTC_DIRECT_ENDPOINT_RANK ASTC_TERMINAL_MEDIUM
+#pragma kernel ResolveTerminalMedium ASTC_NO_2P ASTC_TERMINAL_ALPHA
+#define ASTC_HDR_VARIANT
+#define BLOCK_X 4
+#define BLOCK_Y 4
+#define ASTC_THREADS_Y 8
+#include "../Gpu/HdrTerminal/Terminal.hlsl"
+
+#if defined(ASTC_TERMINAL_MEDIUM)
+#define ASTC_FAST_ONLY
+#if defined(SHADER_API_VULKAN)
+#define ASTC_HDR_FIXED_MEDIUM_WEIGHT
+#endif
+#endif
+#include "../Gpu/HdrTerminal/AstcGpuCore.hlsl"
+#if defined(ASTC_TERMINAL_FAST)
+#include "../Gpu/HdrTerminal/AstcGpuHdrFast4x4.hlsl"
+#elif defined(ASTC_TERMINAL_MEDIUM)
+#include "../Gpu/HdrTerminal/Medium.hlsl"
+#else
+Texture2D<uint4> _TerminalSeed;
+#endif
+RWTexture2D<uint4> _TerminalSeedWrite;
+
+[numthreads(64, 1, 1)]
+#if defined(ASTC_TERMINAL_FAST)
+void EncodeTerminalFast(uint lane : SV_GroupIndex)
+#elif defined(ASTC_TERMINAL_MEDIUM)
+void EncodeTerminalMedium(uint lane : SV_GroupIndex)
+#else
+void ResolveTerminalMedium(uint lane : SV_GroupIndex)
+#endif
+{
+    GenerateTerminal(lane);
+    if (lane >= 7u)
+        return;
+    g_TerminalSide = lane < 4u ? 8u : 4u >> (lane - 4u);
+    g_TerminalOffset = lane < 4u ? 0u : lane == 4u ? 64u : lane == 5u ? 80u : 84u;
+    uint2 pos = lane < 4u ? uint2(lane & 1u, lane >> 1u) : uint2(0, 0);
+#if defined(ASTC_TERMINAL_FAST)
+    WriteTerminal(lane, AstcEncodeHdrFast4x4(pos * 4u));
+#elif defined(ASTC_TERMINAL_MEDIUM)
+    _TerminalSeedWrite[uint2(lane, 0)] = EncodeOpaqueHdr(pos, false);
+#else
+    uint4 block = _TerminalSeed.Load(int3(lane, 0, 0));
+    if (block.x == 0u)
+        block = AstcEncodeBlock(pos.x, pos.y);
+    WriteTerminal(lane, block);
+#endif
+}

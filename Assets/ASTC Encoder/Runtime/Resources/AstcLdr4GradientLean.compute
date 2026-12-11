@@ -1,0 +1,44 @@
+#pragma only_renderers vulkan gles3
+#pragma kernel EncodeLeanGradient ASTC_FIT_ALWAYS_SRGB
+#pragma kernel EncodeLeanGradientJoint ASTC_FIT_ALWAYS_SRGB ASTC_GRADIENT_JOINT
+#pragma kernel EncodeLeanGradientJointStrip ASTC_FIT_ALWAYS_SRGB ASTC_GRADIENT_JOINT ASTC_FIT_STRIP
+
+#define ASTC_FIT_GRADIENT_PREFIX
+
+#define BLOCK_X 4
+#define BLOCK_Y 4
+#define ASTC_FIT_SRGB_SOURCE
+
+Texture2D<float4> _AstcSourceTex;
+RWTexture2D<uint4> _AstcDestTex;
+uint _AstcSrcWidth;
+uint _AstcSrcHeight;
+uint _AstcMipLevel;
+uint _AstcBlockCountX;
+uint _AstcBlockCountY;
+uint _AstcMode;
+uint _AstcIsSRGB;
+#if defined(ASTC_FIT_STRIP)
+uint _AstcSrcYOffset;
+#endif
+
+#include "../Gpu/Shaders/AstcGpuFit4x4.hlsl"
+#include "../Gpu/Shaders/AstcGpuGradientGate4x4.hlsl"
+
+[numthreads(8,8,1)]
+#if defined(ASTC_FIT_STRIP)
+void EncodeLeanGradientJointStrip(uint3 id : SV_DispatchThreadID)
+#elif defined(ASTC_GRADIENT_JOINT)
+void EncodeLeanGradientJoint(uint3 id : SV_DispatchThreadID)
+#else
+void EncodeLeanGradient(uint3 id : SV_DispatchThreadID)
+#endif
+{
+    if (!GradientGateOn() || id.x >= _AstcBlockCountX || id.y >= _AstcBlockCountY)
+        return;
+    float4 pixels[16], low, high, sum;
+    uint4 block;
+    if (!AstcLoadFit4x4(id.xy, _AstcMode != 0u, pixels, low, high, sum, block))
+        block = 0u;
+    _AstcDestTex[id.xy] = block;
+}

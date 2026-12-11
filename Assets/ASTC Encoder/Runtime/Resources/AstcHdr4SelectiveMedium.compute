@@ -1,0 +1,234 @@
+#pragma only_renderers vulkan gles3
+#pragma kernel SelectHdrRoute ASTC_HDR_SELECTIVE_MEDIUM
+#pragma kernel SelectHdrEnvironment ASTC_HDR_SELECTIVE_MEDIUM
+#pragma kernel RefitHdrLightmap ASTC_HDR_SELECTIVE_MEDIUM ASTC_REFIT_QUADRATIC_GUARD
+#pragma kernel RefitHdrLightmapThorough ASTC_REFIT_QUADRATIC_GUARD ASTC_HDR_LIGHTMAP_THOROUGH
+#pragma kernel CopyRefinedHdrLightmap ASTC_HDR_COPY_LIGHTMAP
+#define BLOCK_X 4
+#define BLOCK_Y 4
+#define ASTC_FAST_ONLY
+#define ASTC_HDR_VARIANT
+#define ASTC_HDR_INTEGER_MANTISSA
+#define ASTC_HDR_LNS_HINGES
+#include "../Gpu/Shaders/AstcGpuColor.hlsl"
+
+Texture2D<float4> _AstcSourceTex;
+RWTexture2D<uint4> _AstcDestTex;
+#if defined(ASTC_HDR_SELECTIVE_MEDIUM) && defined(SHADER_API_GLES3)
+Texture2D<uint4> _AstcSpanBlocks;
+RWByteAddressBuffer _HdrFastQueue;
+RWByteAddressBuffer _HdrSelectiveAlphaQueue;
+RWTexture2D<uint> _BrightTailCounter;
+#endif
+#if (defined(ASTC_HDR_LIGHTMAP_THOROUGH) && defined(SHADER_API_GLES3)) || defined(ASTC_HDR_COPY_LIGHTMAP)
+Texture2D<uint4> _AstcRefitInput;
+#endif
+uint _AstcSrcWidth;
+uint _AstcSrcHeight;
+uint _AstcMipLevel;
+uint _AstcBlockCountX;
+uint _AstcBlockCountY;
+#include "../Gpu/Shaders/AstcGpuHdrQ256Refit4x4.hlsl"
+
+#if defined(ASTC_HDR_SELECTIVE_MEDIUM)
+RWByteAddressBuffer _SelectiveWork;
+groupshared uint routeHits[64];
+
+// Indirect arguments at 0, selected count at 12, route at 16, block IDs at 20.
+[numthreads(8, 8, 1)]
+void SelectHdrRoute(uint3 thread : SV_GroupThreadID, uint index : SV_GroupIndex)
+{
+    uint2 edge = uint2(_AstcSrcWidth, _AstcSrcHeight) - 1u;
+    uint hits = 0u;
+    [unroll] for (uint part = 0u; part < 4u; ++part)
+    {
+        uint2 sampleIndex = thread.xy + 8u * uint2(part & 1u, part >> 1u);
+        uint2 pos = (sampleIndex * edge + edge / 2u) / 16u;
+        float4 texel = _AstcSourceTex.Load(int3(pos, _AstcMipLevel));
+        hits += texel.a >= 0.999 && texel.a <= 1.001 && max(texel.r, max(texel.g, texel.b)) >= 8.0 ? 1u : 0u;
+    }
+    routeHits[index] = hits;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll] for (uint width = 32u; width != 0u; width >>= 1u)
+    {
+        if (index < width)
+            routeHits[index] += routeHits[index + width];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (index == 0u)
+    {
+        _SelectiveWork.Store4(0u, uint4(0u, 1u, 1u, 0u));
+        bool lightmap = routeHits[0] >= 32u;
+        _SelectiveWork.Store(16u, (uint)lightmap);
+#if defined(SHADER_API_GLES3)
+        uint2 groups = (uint2(_AstcBlockCountX, _AstcBlockCountY) + 7u) / 8u;
+        _SelectiveWork.Store3(20u, uint3(lightmap ? groups : 0u, 1u));
+        _SelectiveWork.Store3(32u, uint3(lightmap ? 0u : groups, 1u));
+        _HdrFastQueue.Store4(0u, uint4(1u, 1u, 1u, 0u));
+        _HdrSelectiveAlphaQueue.Store4(0u, uint4(0u, 1u, 1u, 0u));
+        _BrightTailCounter[uint2(0u, 0u)] = 0u;
+#endif
+    }
+}
+
+#if defined(SHADER_API_GLES3)
+void QueueSelectiveAlpha(uint4 block, uint2 pos)
+{
+    bool constant = (block.x & 0x1ffu) == 0x1fcu;
+    uint endpoint = (block.x >> 13u) & 15u;
+    if (constant ? (block.w >> 16u) == 0x3c00u : endpoint < 14u)
+        return;
+
+    uint slot;
+    _HdrSelectiveAlphaQueue.InterlockedAdd(12u, 1u, slot);
+    _HdrSelectiveAlphaQueue.Store(16u + 4u * slot, pos.y * _AstcBlockCountX + pos.x);
+    if ((slot & 63u) == 0u)
+    {
+        uint previous;
+        _HdrSelectiveAlphaQueue.InterlockedMax(0u, (slot >> 6u) + 1u, previous);
+    }
+}
+#endif
+
+bool DecodeHdrCorners(uint4 block, out float3 low, out float3 high, out uint4 weights)
+{
+    low = 0.0;
+    high = 0.0;
+    weights = 0u;
+    if ((block.x & 0x1f800u) != (11u << 13u))
+        return false;
+
+    uint mode = block.x & 2047u;
+    if (mode != 0x233u && mode != 0x3dfu && mode != 0x251u && mode != 0x242u)
+        return false;
+
+    if (mode == 0x242u)
+    {
+        uint4 codes;
+        uint last;
+        ReadFiveTritSymbols(block, 17u, 6u, codes, last);
+        uint4 bytes = UnquantizeTailEndpoint192(codes);
+        uint4 tail = UnquantizeTailEndpoint192(uint4(last, ReadSingleTritSymbol(block, 55u, 6u), 0u, 0u));
+        g_AstcHdrWork[0].w = bytes.x;
+        g_AstcHdrWork[1].w = bytes.y;
+        g_AstcHdrWork[2].w = bytes.z;
+        g_AstcHdrWork[3].w = bytes.w;
+        g_AstcHdrWork[4].w = tail.x;
+        g_AstcHdrWork[5].w = tail.y;
+    }
+    else
+    {
+        [unroll] for (uint i = 0u; i < 6u; ++i)
+            g_AstcHdrWork[i].w = ReadBits(block, 17u + 8u * i, 8u);
+    }
+
+    AstcUnpackHdrRgb(low, high);
+    uint4 symbols = AstcReverse128(block);
+    if (mode == 0x251u)
+    {
+        uint4 first, third;
+        uint unused;
+        ReadFiveTritSymbols(symbols, 0u, 2u, first, unused);
+        ReadFiveTritSymbols(symbols, 36u, 2u, third, unused);
+        weights = uint4(UnquantizeTailWeight12(first.x), UnquantizeTailWeight12(first.w),
+            UnquantizeTailWeight12(third.z), UnquantizeTailWeight12(ReadSingleTritSymbol(symbols, 54u, 2u)));
+    }
+    else if (mode == 0x242u)
+    {
+        weights = uint4(AstcUnquantizePow2Weight(ReadBits(symbols, 0u, 4u), 4u),
+            AstcUnquantizePow2Weight(ReadBits(symbols, 12u, 4u), 4u),
+            AstcUnquantizePow2Weight(ReadBits(symbols, 48u, 4u), 4u),
+            AstcUnquantizePow2Weight(ReadBits(symbols, 60u, 4u), 4u));
+    }
+    else
+    {
+        bool vertical = mode == 0x233u;
+        weights = uint4(AstcUnquantizePow2Weight(ReadBits(symbols, 0u, 5u), 5u),
+            AstcUnquantizePow2Weight(ReadBits(symbols, vertical ? 15u : 10u, 5u), 5u),
+            AstcUnquantizePow2Weight(ReadBits(symbols, vertical ? 40u : 45u, 5u), 5u),
+            AstcUnquantizePow2Weight(ReadBits(symbols, 55u, 5u), 5u));
+    }
+    return true;
+}
+
+[numthreads(8, 8, 1)]
+void SelectHdrEnvironment(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _AstcBlockCountX || id.y >= _AstcBlockCountY)
+        return;
+
+#if defined(SHADER_API_GLES3)
+    uint4 block = _AstcSpanBlocks.Load(int3(id.xy, 0));
+    _AstcDestTex[id.xy] = block;
+    QueueSelectiveAlpha(block, id.xy);
+#else
+    if (_SelectiveWork.Load(16u) != 0u)
+        return;
+    uint4 block = _AstcDestTex[id.xy];
+#endif
+    float3 low, high;
+    uint4 weights;
+    if (!DecodeHdrCorners(block, low, high, weights))
+        return;
+
+    uint2 origin = id.xy * 4u;
+    float error = 0.0;
+    [unroll] for (uint corner = 0u; corner < 4u; ++corner)
+    {
+        uint position = ((corner & 1u) * 3u) + ((corner >> 1u) * 12u);
+        float3 delta = LoadColor(origin, position) - DecodeTexel(low, high, weights[corner]);
+        error += dot(delta, delta);
+    }
+    // The four corner samples estimate the error over sixteen texels.
+    if (error <= 0.0625)
+        return;
+
+    uint slot;
+    _SelectiveWork.InterlockedAdd(12u, 1u, slot);
+#if defined(SHADER_API_GLES3)
+    _SelectiveWork.Store(44u + 4u * slot, id.y * _AstcBlockCountX + id.x);
+#else
+    _SelectiveWork.Store(20u + 4u * slot, id.y * _AstcBlockCountX + id.x);
+#endif
+    if ((slot & 63u) == 0u)
+    {
+        uint previous;
+        _SelectiveWork.InterlockedMax(0u, (slot >> 6u) + 1u, previous);
+    }
+}
+#endif
+
+#if defined(ASTC_HDR_COPY_LIGHTMAP)
+[numthreads(8, 8, 1)]
+void CopyRefinedHdrLightmap(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x < _AstcBlockCountX && id.y < _AstcBlockCountY)
+        _AstcDestTex[id.xy] = _AstcRefitInput.Load(int3(id.xy, 0));
+}
+#else
+[numthreads(8, 8, 1)]
+#if defined(ASTC_HDR_LIGHTMAP_THOROUGH)
+void RefitHdrLightmapThorough(uint3 id : SV_DispatchThreadID)
+#else
+void RefitHdrLightmap(uint3 id : SV_DispatchThreadID)
+#endif
+{
+    if (id.x >= _AstcBlockCountX || id.y >= _AstcBlockCountY)
+        return;
+#if !defined(ASTC_HDR_LIGHTMAP_THOROUGH) && defined(SHADER_API_VULKAN)
+    if (_SelectiveWork.Load(16u) == 0u)
+        return;
+#endif
+
+#if defined(ASTC_HDR_LIGHTMAP_THOROUGH) && defined(SHADER_API_GLES3)
+    _AstcDestTex[id.xy] = FitBlock(_AstcRefitInput.Load(int3(id.xy, 0)), id.xy);
+#elif defined(SHADER_API_GLES3)
+    uint4 block = _AstcSpanBlocks.Load(int3(id.xy, 0));
+    _AstcDestTex[id.xy] = FitBlock(block, id.xy);
+    QueueSelectiveAlpha(block, id.xy);
+#else
+    uint4 block = _AstcDestTex[id.xy];
+    _AstcDestTex[id.xy] = FitBlock(block, id.xy);
+#endif
+}
+#endif

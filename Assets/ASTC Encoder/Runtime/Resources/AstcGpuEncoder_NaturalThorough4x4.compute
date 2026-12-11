@@ -1,0 +1,198 @@
+#pragma only_renderers vulkan gles3
+#pragma kernel SelectNaturalProfile
+#pragma kernel ResetNaturalStrip
+#pragma kernel SeedNatural
+#pragma kernel ResolveNaturalDual
+#pragma kernel ResolveNaturalFallback ASTC_NATURAL_FALLBACK
+
+#define BLOCK_X 4
+#define BLOCK_Y 4
+#define ASTC_FIT_SRGB_SOURCE
+#define ASTC_FIT_STRIP
+#if !defined(ASTC_NATURAL_FALLBACK)
+#define ASTC_FIT_ALWAYS_SRGB
+#endif
+#define ASTC_FIT_TIERS
+#define ASTC_FIT_NARROW_PLANES
+#define ASTC_FIT_COMPACT_PREFIX
+#define TEST_OPAQUE_RGB 1
+#define TEST_TAGGED_DUAL 1
+#define TEST_BOUND 1
+
+Texture2D<float4> _AstcSourceTex;
+RWTexture2D<uint4> _AstcDestTex;
+uint _AstcSrcWidth, _AstcSrcHeight, _AstcMipLevel;
+uint _AstcBlockCountX, _AstcBlockCountY, _AstcMode, _AstcIsSRGB;
+uint _AstcSrcYOffset;
+uint _NaturalFullHeight;
+RWTexture2D<uint> _ScalarCounter;
+static const uint kNaturalThoroughRoute = 5u;
+RWByteAddressBuffer _SparseWrite;
+ByteAddressBuffer _SparseRead;
+RWByteAddressBuffer _ProfileWrite;
+ByteAddressBuffer _ProfileRead;
+RWByteAddressBuffer _FallbackWrite;
+ByteAddressBuffer _FallbackRead;
+
+#include "../Gpu/Shaders/AstcGpuFit4x4.hlsl"
+#if defined(ASTC_NATURAL_FALLBACK)
+#include "../Gpu/Shaders/AstcGpuFitTiers4x4.hlsl"
+#else
+#include "../Gpu/Shaders/AstcGpuNaturalThoroughTrials4x4.hlsl"
+
+#include "../Gpu/Shaders/AstcGpuNaturalThoroughProfile4x4.hlsl"
+
+void GatherMoments(float4 pixels[16], float3 mean, out float3 variance, out float3 cross)
+{
+    variance = 0.0;
+    cross = 0.0;
+    [unroll] for (uint i = 0; i < 16; ++i)
+    {
+        float4 p = pixels[i];
+        float3 d = p.rgb - mean;
+        variance += d * d;
+        cross += d.yzx * d.zxy;
+        uint4 bytes = (uint4)p;
+        g_AstcFitPixels[i] = bytes.r | (bytes.g << 8u) | (bytes.b << 16u) | (bytes.a << 24u);
+    }
+}
+
+void QueueDual(uint2 tile, uint bestError, float3 variance, float3 cross)
+{
+    if (bestError < 768u)
+        return;
+
+    float3 pairEnergy = variance.yzx + variance.zxy;
+    float3 residual = max(0.0, (variance.yzx * variance.zxy - cross * cross) / max(pairEnergy, 1.0));
+    float3 estimate = residual + pairEnergy * 0.04;
+    uint3 candidates = (uint3)(estimate <= bestError * 0.65);
+    uint planes = dot(candidates, uint3(1u, 2u, 4u));
+    if (planes == 0u)
+        return;
+
+    uint slot;
+    _SparseWrite.InterlockedAdd(12u, 1u, slot);
+    _SparseWrite.Store2(16u + slot * 8u,
+        uint2((tile.y * _AstcBlockCountX + tile.x) | (planes << 24u), bestError));
+    if ((slot & 31u) == 0u)
+    {
+        uint previous;
+        _SparseWrite.InterlockedMax(0u, 1u + (slot >> 5u), previous);
+    }
+}
+
+[numthreads(8, 8, 1)]
+void SeedNatural(uint2 tile : SV_DispatchThreadID)
+{
+    if (any(tile >= uint2(_AstcBlockCountX, _AstcBlockCountY)))
+        return;
+    float4 pixels[16], low, high, sum;
+    uint4 block;
+    if (AstcLoadFit4x4(tile, true, pixels, low, high, sum, block))
+    {
+        _AstcDestTex[tile] = block;
+        return;
+    }
+    uint2 extent = min(4u, uint2(_AstcSrcWidth, _AstcSrcHeight) - tile * 4u);
+    if (low.a != 255.0 || any(extent != 4u))
+    {
+        uint slot;
+        _FallbackWrite.InterlockedAdd(12u, 1u, slot);
+        _FallbackWrite.Store(16u + slot * 4u, tile.y * _AstcBlockCountX + tile.x);
+        if ((slot & 31u) == 0u)
+        {
+            uint ignored;
+            _FallbackWrite.InterlockedMax(0u, (slot >> 5u) + 1u, ignored);
+        }
+        return;
+    }
+    uint2 error;
+    block = AstcFitFast4x4(pixels, low, high, sum, 4u, error);
+    if (error.x == 0u || AstcFitNarrowPlanes(pixels, low, high, sum, 4u, error, block))
+    {
+        _AstcDestTex[tile] = block;
+        return;
+    }
+
+    float3 mean = sum.rgb / 16.0;
+    float3 variance, cross;
+    GatherMoments(pixels, mean, variance, cross);
+    float3 span = high.rgb - low.rgb;
+    float width = max(span.r, max(span.g, span.b));
+    uint axis = span.r == width ? 0u : span.g == width ? 1u : 2u;
+    float3 slope = AstcFitRgbCovarianceColumn(variance, cross, axis) / max(variance[axis], 1e-6);
+    float3 initialLow = mean + slope * (low[axis] - mean[axis]);
+    float3 initialHigh = mean + slope * (high[axis] - mean[axis]);
+    uint mode = width <= 32.0 ? kFitRgbQ12 : kFitRgbQ24;
+    float4 first = float4(initialLow, 255.0);
+    float4 last = float4(initialHigh, 255.0);
+    OpaqueRgbTrial(extent, mode, true, true, sum.rgb, first, last, error, block);
+    if (error.x != 0u)
+        OpaqueRgbTrial(extent, mode, true, false, sum.rgb, first, last, error, block);
+    if (error.x != 0u)
+    {
+        float3 shift = sign(initialHigh - initialLow) * max(abs(initialHigh - initialLow) * 0.035, 0.75);
+        first = float4(initialLow - shift, 255.0);
+        last = float4(initialHigh + shift, 255.0);
+        OpaqueRgbTrial(extent, mode, false, false, sum.rgb, first, last, error, block);
+    }
+    _AstcDestTex[tile] = block;
+    if (_ProfileRead.Load(24u) == 2u)
+        QueueDual(tile, error.x, variance, cross);
+}
+
+[numthreads(32, 1, 1)]
+void ResolveNaturalDual(uint index : SV_DispatchThreadID)
+{
+    if (index >= _SparseRead.Load(12u))
+        return;
+    uint2 task = _SparseRead.Load2(16u + index * 8u);
+    uint id = task.x & 0xFFFFFFu;
+    uint mask = task.x >> 24u;
+    uint2 tile = uint2(id % _AstcBlockCountX, id / _AstcBlockCountX);
+    float4 pixels[16], low, high, sum;
+    uint4 best;
+    if (AstcLoadFit4x4(tile, false, pixels, low, high, sum, best))
+        return;
+    float3 mean = sum.rgb / 16.0;
+    float3 variance, cross;
+    GatherMoments(pixels, mean, variance, cross);
+    uint2 error = uint2(task.y, 0u);
+    [loop] for (uint component = 0u; component < 3u; ++component)
+    {
+        if ((mask & (1u << component)) == 0u)
+            continue;
+        uint a = (component + 1u) % 3u;
+        uint b = (component + 2u) % 3u;
+        uint axis = high[a] - low[a] >= high[b] - low[b] ? a : b;
+        float3 slope = AstcFitRgbCovarianceColumn(variance, cross, axis) / max(variance[axis], 1e-5);
+        float3 firstRgb = mean + slope * (low[axis] - mean[axis]);
+        float3 lastRgb = mean + slope * (high[axis] - mean[axis]);
+        uint3 channels = uint3(0u, 1u, 2u);
+        float4 first = float4(channels == component ? low.rgb : firstRgb, 255.0);
+        float4 last = float4(channels == component ? high.rgb : lastRgb, 255.0);
+        AstcFitRgbDualTrial(4u, component, sum.rgb, true, first, last, error, best);
+        AstcFitRgbDualTrial(4u, component, sum.rgb, false, first, last, error, best);
+    }
+    if (error.x < task.y)
+        _AstcDestTex[tile] = best;
+}
+
+#endif
+
+#if defined(ASTC_NATURAL_FALLBACK)
+[numthreads(32, 1, 1)]
+void ResolveNaturalFallback(uint index : SV_DispatchThreadID)
+{
+    if (index >= _FallbackRead.Load(12u))
+        return;
+    uint tileIndex = _FallbackRead.Load(16u + 4u * index);
+    uint2 tile = uint2(tileIndex % _AstcBlockCountX, tileIndex / _AstcBlockCountX);
+    uint2 extent = min(4u, uint2(_AstcSrcWidth, _AstcSrcHeight) - tile * 4u);
+    float4 pixels[16], low, high, sum;
+    uint4 block;
+    if (!AstcLoadFit4x4(tile, _AstcMode != 0u, pixels, low, high, sum, block))
+        block = AstcFitTier4x4(pixels, low, high, sum, extent, true);
+    _AstcDestTex[tile] = block;
+}
+#endif

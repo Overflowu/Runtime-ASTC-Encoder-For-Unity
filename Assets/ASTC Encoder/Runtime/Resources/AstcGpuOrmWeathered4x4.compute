@@ -1,0 +1,266 @@
+#pragma only_renderers vulkan gles3
+#pragma kernel SelectOrmGrid ASTC_FIT_STATIC_LINEAR GRID_SELECT
+#pragma kernel SelectOrmGridStrip ASTC_FIT_STATIC_LINEAR GRID_SELECT GRID_STRIP_SELECTOR
+#pragma kernel ResetOrmGridStrip GRID_STRIP_RESET
+
+#pragma kernel EncodeOrmGrid ASTC_FIT_STATIC_LINEAR ORM_GRID_FILTERED ORM_LINEAR_RANKS GRID_COMPACT ORM_GRID_EXACT_ALPHA
+#pragma kernel EncodeOrmGridStrip ASTC_FIT_STATIC_LINEAR ORM_GRID_FILTERED ORM_LINEAR_RANKS GRID_COMPACT ORM_GRID_EXACT_ALPHA ASTC_FIT_STRIP ASTC_WEATHERED_STRIP_ENTRY
+#pragma kernel CompleteOrmGrid ASTC_FIT_STATIC_LINEAR GRID_COMPLETE
+#pragma kernel CompleteOrmGridStrip ASTC_FIT_STATIC_LINEAR GRID_COMPLETE ASTC_FIT_STRIP ASTC_WEATHERED_STRIP_ENTRY
+
+
+#define BLOCK_X 4
+#define BLOCK_Y 4
+#define ASTC_FIT_SRGB_SOURCE
+
+Texture2D<float4> _AstcSourceTex;
+RWTexture2D<uint4> _AstcDestTex;
+uint _AstcSrcWidth;
+uint _AstcSrcHeight;
+uint _AstcMipLevel;
+uint _AstcBlockCountX;
+uint _AstcBlockCountY;
+uint _AstcMode;
+uint _AstcIsSRGB;
+#if defined(ASTC_FIT_STRIP)
+uint _AstcSrcYOffset;
+uint _AstcSrcHeightFull;
+#endif
+
+#include "../Gpu/Shaders/AstcGpuFitOrmWeathered4x4.hlsl"
+
+#if defined(ASTC_FIT_TIERS)
+#include "../Gpu/Shaders/AstcGpuFitTiers4x4.hlsl"
+#endif
+
+#if defined(ASTC_FIT_GRADIENT_RESOLVE)
+#include "../Gpu/Shaders/AstcGpuGradientGate4x4.hlsl"
+Texture2D<uint4> _GradientLeanBlocks;
+#endif
+
+void AstcFitDispatch4x4(uint2 blockIndex, bool thorough)
+{
+    if (blockIndex.x >= _AstcBlockCountX || blockIndex.y >= _AstcBlockCountY)
+        return;
+#if defined(ASTC_FIT_GRADIENT_RESOLVE)
+    if (GradientGateOn())
+    {
+        uint4 ready = _GradientLeanBlocks.Load(int3(blockIndex, 0));
+        if (ready.x != 0u)
+        {
+            _AstcDestTex[blockIndex] = ready;
+            return;
+        }
+    }
+#endif
+    float4 pixels[16], low, high, sum;
+    uint4 exactBlock;
+    if (AstcLoadFit4x4(blockIndex, _AstcMode != 0u, pixels, low, high, sum, exactBlock))
+    {
+        _AstcDestTex[blockIndex] = exactBlock;
+        return;
+    }
+    uint2 extent = min(4u, uint2(_AstcSrcWidth, _AstcSrcHeight) - blockIndex * 4u);
+#if defined(ASTC_FIT_TIERS)
+    _AstcDestTex[blockIndex] = AstcFitTier4x4(pixels, low, high, sum, extent, thorough);
+#else
+#if defined(ORM_FUSED_TRIAL)
+    uint4 candidate;
+    if (all(extent == 4u))
+    {
+        if (low.a < 255.0 && TryScalarQ6(pixels, low, high, sum, candidate))
+        {
+            _AstcDestTex[blockIndex] = candidate;
+            return;
+        }
+        if (AstcFitFastOrmSparse4x4(pixels, low, high, sum, candidate))
+        {
+            _AstcDestTex[blockIndex] = candidate;
+            return;
+        }
+    }
+#endif
+    uint2 unusedError;
+    _AstcDestTex[blockIndex] = AstcFitFast4x4(pixels, low, high, sum, extent, unusedError);
+#endif
+}
+
+[numthreads(8, 8, 1)]
+void EncodeFast(uint3 id : SV_DispatchThreadID)
+{
+    AstcFitDispatch4x4(id.xy, false);
+}
+
+#if defined(ASTC_FIT_ALWAYS_SRGB)
+[numthreads(8, 8, 1)]
+void EncodeFastSrgb(uint3 id : SV_DispatchThreadID)
+{
+    AstcFitDispatch4x4(id.xy, false);
+}
+#endif
+
+#if defined(ASTC_FIT_STATIC_LINEAR)
+[numthreads(8, 8, 1)]
+void EncodeFastLinear(uint3 id : SV_DispatchThreadID)
+{
+    AstcFitDispatch4x4(id.xy, false);
+}
+#endif
+
+#if defined(ASTC_FIT_TIERS)
+#if defined(ASTC_FIT_GRADIENT_RESOLVE)
+[numthreads(8, 8, 1)]
+#if defined(ASTC_FIT_MEDIUM)
+void EncodeMedGradient(uint3 id : SV_DispatchThreadID)
+{
+    AstcFitDispatch4x4(id.xy, false);
+}
+#else
+void EncodeFullGradient(uint3 id : SV_DispatchThreadID)
+{
+    AstcFitDispatch4x4(id.xy, true);
+}
+#endif
+#else
+[numthreads(8, 8, 1)]
+void EncodeMed(uint3 id : SV_DispatchThreadID)
+{
+    AstcFitDispatch4x4(id.xy, false);
+}
+
+[numthreads(8, 8, 1)]
+void EncodeFull(uint3 id : SV_DispatchThreadID)
+{
+    AstcFitDispatch4x4(id.xy, true);
+}
+#if defined(ASTC_FIT_STRIP)
+[numthreads(8, 4, 1)]
+void EncodeFullStrip(uint3 id : SV_DispatchThreadID)
+{
+    AstcFitDispatch4x4(id.xy, true);
+}
+#endif
+#endif
+#endif
+
+#if defined(GRID_SELECT) || defined(GRID_COMPACT) || defined(GRID_STRIP_RESET)
+RWByteAddressBuffer _OrmGridWork;
+#endif
+#if defined(GRID_COMPLETE)
+ByteAddressBuffer _OrmGridWorkInput;
+#endif
+
+#if defined(GRID_SELECT)
+RWByteAddressBuffer _OrmGridDispatch;
+uint _OrmGridTier;
+uint _OrmEnableNarrow;
+uint _OrmGridStripRows;
+groupshared uint GridVotes[64];
+[numthreads(8, 8, 1)]
+#if defined(GRID_STRIP_SELECTOR)
+void SelectOrmGridStrip(uint3 local : SV_GroupThreadID, uint lane : SV_GroupIndex)
+#else
+void SelectOrmGrid(uint3 local : SV_GroupThreadID, uint lane : SV_GroupIndex)
+#endif
+{
+    uint2 counts = uint2(_AstcBlockCountX, _AstcBlockCountY);
+    uint2 origin = ((2u * local.xy + 1u) * counts / 16u) * 4u;
+    float4 low = 1.0, high = 0.0;
+    [unroll] for (uint i = 0u; i < 16u; ++i)
+    {
+        float4 value = _AstcSourceTex.Load(int3(origin + uint2(i & 3u, i >> 2u), _AstcMipLevel));
+        low = min(low, value);
+        high = max(high, value);
+    }
+    float3 span = floor(high.rgb * 255.0 + 0.5) - floor(low.rgb * 255.0 + 0.5);
+    float widest = max(span.r, max(span.g, span.b));
+    float narrowest = min(span.r, min(span.g, span.b));
+    bool weathered = low.a >= 0.99999 && widest <= 96.0 && dot(span, 1.0) - widest - narrowest > 4.0;
+    bool plates = low.a == 1.0 && span.r <= 1.0 && span.g >= 1.0 && span.g <= 4.0 && span.b == 0.0;
+    bool mask = low.a == high.a && low.a < 1.0 && widest <= 8.0 && dot(span, 1.0) - widest <= 1.0;
+    GridVotes[lane] = (uint)weathered | ((uint)(plates || mask) << 8u);
+    GroupMemoryBarrierWithGroupSync();
+    if (lane < 8u)
+    {
+        uint votes = 0u;
+        [unroll] for (uint row = 0u; row < 8u; ++row)
+            votes += GridVotes[row * 8u + lane];
+        GridVotes[lane] = votes;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (lane == 0u)
+    {
+        uint votes = 0u;
+        [unroll] for (uint i = 0u; i < 8u; ++i)
+            votes += GridVotes[i];
+        bool filtered = (votes & 255u) >= 48u;
+        bool narrow = !filtered && _OrmEnableNarrow != 0u && (votes >> 8u) >= 48u;
+        bool stock = !filtered && !narrow;
+        uint2 dispatchCounts = counts;
+#if defined(GRID_STRIP_SELECTOR)
+        dispatchCounts.y = _OrmGridStripRows;
+#endif
+        uint2 groups = (dispatchCounts + 7u) / 8u;
+        _OrmGridDispatch.Store3(0u, uint3(filtered ? groups.x : 0u, groups.y, 1u));
+
+        _OrmGridDispatch.Store3(12u, uint3(filtered || _OrmGridTier != 0u ? 0u : groups.x, groups.y, 1u));
+        _OrmGridDispatch.Store3(24u, uint3(stock && _OrmGridTier == 1u ? groups.x : 0u, groups.y, 1u));
+        _OrmGridDispatch.Store3(36u, uint3(filtered && _OrmGridTier != 0u ? groups.x : 0u, groups.y, 1u));
+        _OrmGridDispatch.Store3(48u, uint3(stock && _OrmGridTier == 2u ? groups.x : 0u, groups.y, 1u));
+        _OrmGridDispatch.Store3(60u, uint3(stock ? (dispatchCounts.x * dispatchCounts.y + 63u) / 64u : 0u, 1u, 1u));
+        _OrmGridDispatch.Store3(72u, uint3(narrow ? groups.x : 0u, groups.y, 1u));
+
+        _OrmGridWork.Store4(0u, uint4(0u, 1u, 1u, 0u));
+    }
+}
+#endif
+
+#if defined(GRID_COMPACT)
+[numthreads(8, 8, 1)]
+#if defined(ASTC_WEATHERED_STRIP_ENTRY)
+void EncodeOrmGridStrip(uint3 id : SV_DispatchThreadID)
+#else
+void EncodeOrmGrid(uint3 id : SV_DispatchThreadID)
+#endif
+{
+    if (id.x >= _AstcBlockCountX || id.y >= _AstcBlockCountY)
+        return;
+    uint4 result;
+    if (AstcTryOrmSampleGrid(id.xy, result))
+    {
+        _AstcDestTex[id.xy] = result;
+        return;
+    }
+    uint slot;
+    _OrmGridWork.InterlockedAdd(12u, 1u, slot);
+    _OrmGridWork.Store(16u + 4u * slot, id.x + _AstcBlockCountX * id.y);
+    if ((slot & 63u) == 0u)
+    {
+        uint previousGroupCount;
+        _OrmGridWork.InterlockedMax(0u, (slot >> 6u) + 1u, previousGroupCount);
+    }
+}
+#endif
+
+#if defined(GRID_COMPLETE)
+[numthreads(64, 1, 1)]
+#if defined(ASTC_WEATHERED_STRIP_ENTRY)
+void CompleteOrmGridStrip(uint3 id : SV_DispatchThreadID)
+#else
+void CompleteOrmGrid(uint3 id : SV_DispatchThreadID)
+#endif
+{
+    if (id.x >= _OrmGridWorkInput.Load(12u))
+        return;
+    uint index = _OrmGridWorkInput.Load(16u + 4u * id.x);
+    AstcFitDispatch4x4(uint2(index % _AstcBlockCountX, index / _AstcBlockCountX), false);
+}
+#endif
+
+#if defined(GRID_STRIP_RESET)
+[numthreads(1, 1, 1)]
+void ResetOrmGridStrip(uint3 id : SV_DispatchThreadID)
+{
+    _OrmGridWork.Store4(0u, uint4(0u, 1u, 1u, 0u));
+}
+#endif
