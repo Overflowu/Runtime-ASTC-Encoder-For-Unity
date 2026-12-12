@@ -1,5 +1,21 @@
 #if defined(ASTC_ALPHA_FAST_AXIS)
 #include "AstcGpuAlphaFastAxis4x4.hlsl"
+#if defined(ASTC_FAST_GRADIENT_INDIRECT)
+[numthreads(16, 8, 1)]
+void EncodeFastAlphaAxis(uint2 tile : SV_DispatchThreadID, uint lane : SV_GroupIndex)
+{
+    bool needsFallback = false;
+    if (all(tile < uint2(_AstcBlockCountX, _AstcBlockCountY)))
+    {
+        uint4 block;
+        if (AstcTryFastAlphaAxisRampStreaming(tile, block))
+            _AstcDestTex[tile] = block;
+        else
+            needsFallback = true;
+    }
+    QueueGradientFallbackCompact(needsFallback, tile, lane);
+}
+#else
 RWByteAddressBuffer _FastAlphaAxisArgs;
 RWTexture2D<uint4> _AstcFastGradientWork;
 
@@ -26,12 +42,27 @@ void EncodeFastAlphaAxis(uint2 tile : SV_DispatchThreadID)
         _FastAlphaAxisArgs.InterlockedMax(0u, 1u + (slot >> 5u), previous);
     }
 }
+#endif
 #elif defined(ASTC_ALPHA_FAST_Q6) || defined(ASTC_ALPHA_FAST_TEXTURE)
 #include "AstcGpuAlphaFastScalar4x4.hlsl"
 #if defined(ASTC_ALPHA_FAST_TEXTURE)
 #include "AstcGpuAlphaFastAxis4x4.hlsl"
 #endif
 
+#if defined(ASTC_ALPHA_FAST_Q6)
+#if defined(ASTC_FAST_GRADIENT_INDIRECT)
+[numthreads(16, 8, 1)]
+void EncodeFastAlphaQ6(uint2 tile : SV_DispatchThreadID)
+{
+    if (any(tile >= uint2(_AstcBlockCountX, _AstcBlockCountY)))
+        return;
+    uint4 block;
+    if (AstcTryEncodeAlphaQ6Streaming(tile, block))
+        _AstcDestTex[tile] = block;
+    else
+        QueueGradientFallback(tile);
+}
+#else
 uint4 AstcEncodeFastAlphaQ6(uint2 origin)
 {
     float4 pixels[16], low = 1.0, high = 0.0;
@@ -57,14 +88,39 @@ uint4 AstcEncodeFastAlphaQ6(uint2 origin)
     return block;
 }
 
-#if defined(ASTC_ALPHA_FAST_Q6)
 [numthreads(8, 8, 1)]
 void EncodeFastAlphaQ6(uint2 tile : SV_DispatchThreadID)
 {
     if (all(tile < uint2(_AstcBlockCountX, _AstcBlockCountY)))
         _AstcDestTex[tile] = AstcEncodeFastAlphaQ6(4u * tile);
 }
+#endif
 #else
+uint4 AstcEncodeFastAlphaQ6(uint2 origin)
+{
+    float4 pixels[16], low = 1.0, high = 0.0;
+    [unroll] for (uint i = 0u; i < 16u; ++i)
+    {
+        float4 value = saturate(_AstcSourceTex.Load(int3(origin + uint2(i & 3u, i >> 2u), 0)));
+        pixels[i] = value;
+        low = min(low, value);
+        high = max(high, value);
+    }
+    uint4 block;
+    if (TryPackLoadedExact(pixels, low, high, block))
+    {
+        return block;
+    }
+    if (!TryScalarFirstPass(pixels, low, high, block))
+    {
+        float4 sum;
+        ConvertLoadedFast(pixels, low, high, sum);
+        uint2 error;
+        block = AstcFitFast4x4(pixels, low, high, sum, 4u, error);
+    }
+    return block;
+}
+
 Texture2D<uint> _GradientGateRead;
 
 [numthreads(8, 8, 1)]

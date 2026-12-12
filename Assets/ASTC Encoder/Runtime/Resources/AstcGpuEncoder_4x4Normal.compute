@@ -1,5 +1,7 @@
+#pragma use_dxc
 #pragma kernel EncodeFast
 #pragma kernel EncodeFastQ5 ASTC_NORMAL_FAST_Q5
+#pragma kernel EncodeFastQ5Gather ASTC_NORMAL_FAST_Q5 ASTC_NORMAL_GATHER
 #pragma kernel EncodeMed ASTC_NORMAL_MEDIUM
 #pragma kernel EncodeFull ASTC_NORMAL_THOROUGH
 #pragma kernel EncodeMedAligned ASTC_NORMAL_MEDIUM ASTC_NORMAL_COVER_Q5 ASTC_NORMAL_BOUNDED_FIRST
@@ -498,7 +500,6 @@ uint4 AstcNormal3x3(float2 pixels[16], float2 grid[9], uint2 extent, float2 low,
 }
 
 #if !defined(ASTC_NORMAL_MEDIUM) && !defined(ASTC_NORMAL_THOROUGH)
-#if defined(SHADER_API_GLES3)
 // Q16 uses decoded weights 0, 4, 8, 12, 17, 21, 25, 29 and their mirrors.
 uint2 AstcNormalQ16Ranks(float2 weight)
 {
@@ -514,14 +515,11 @@ uint2 AstcNormalQ16Ranks(float2 weight)
     return rank ^ (uint2(upper) * 15u);
 }
 
-#endif
-
 uint4 AstcNormalPack3x3Q16(float2 grid[9], float2 low, float2 high, float2 bias)
 {
     uint2 lo = (uint2)floor(low + 0.5);
     uint2 hi = (uint2)floor(high + 0.5);
     float2 invSpan = rcp(max(float2(hi) - float2(lo), 1.0));
-#if defined(SHADER_API_GLES3)
     uint3 weightWords = 0u;
     [unroll] for (uint row = 0u; row < 3u; ++row)
     {
@@ -537,19 +535,6 @@ uint4 AstcNormalPack3x3Q16(float2 grid[9], float2 low, float2 high, float2 bias)
 
     // The final byte holds the ninth dual-plane weight pair.
     uint4 result = uint4(0u, reversebits(weightWords.z), reversebits(weightWords.y), reversebits(weightWords.x));
-#else
-    uint4 weightStream = 0u;
-    [unroll] for (uint i = 0u; i < 9u; ++i)
-    {
-        float2 weight = saturate((grid[i] - float2(lo) + bias) * invSpan);
-        uint unusedLuminance, unusedAlpha;
-        uint luminance = AstcQuantizePow2Weight(weight.x, 15u, 4u, unusedLuminance);
-        uint alpha = AstcQuantizePow2Weight(weight.y, 15u, 4u, unusedAlpha);
-        AstcWriteBits128(weightStream, 8u * i, 8u, luminance | (alpha << 4u));
-    }
-
-    uint4 result = AstcReverse128(weightStream);
-#endif
     result.x |= 0x87AEu | (lo.x << 17u) | (hi.x << 25u);
     result.y |= (hi.x >> 7u) | (lo.y << 1u) | (hi.y << 9u) | (3u << 22u);
     return result;
@@ -588,7 +573,7 @@ void AstcEncodeNormal4x4(uint2 block)
     float2 rawHigh = float2(max(maxG.x, maxG.y), max(maxR.x, maxR.y));
     float2 low = floor(rawLow * 255.0 + 0.5);
     float2 high = floor(rawHigh * 255.0 + 0.5);
-    if (all(low == high))
+    [branch] if (all(low == high))
     {
         _AstcDestTex[block] = AstcEncodeVoidExtentLDR((uint4)low.xxxy * 257u);
         return;
@@ -617,7 +602,7 @@ void AstcEncodeNormal4x4(uint2 block)
         sum += pixel;
     }
 
-    if (all(low == high))
+    [branch] if (all(low == high))
     {
         _AstcDestTex[block] = AstcEncodeVoidExtentLDR((uint4)low.xxxy * 257u);
         return;
@@ -654,7 +639,7 @@ void AstcEncodeNormal4x4(uint2 block)
     float2 scale = 4.0 / max(high - low, 1.0);
     uint bestTotal = AstcNormalBoundedQ5Error(pixels, lo, hi, scale, bias, 0xffffffffu);
     uint4 sparseWinner = 0u;
-    if (bestTotal != 0u)
+    [branch] if (bestTotal != 0u)
     {
         float2 grid[9], gridLow, gridHigh;
         AstcNormalBuild3x3(pixels, grid, gridLow, gridHigh);
@@ -667,7 +652,7 @@ void AstcEncodeNormal4x4(uint2 block)
         }
     }
     // Refine full-grid endpoints only for blocks with substantial remaining RG error.
-    if (bestTotal > 256u)
+    [branch] if (bestTotal > 256u)
     {
         // Reuse the prior sparse result and evaluate only the omitted full-grid fit.
         float2 lowError = AstcNormalQ64Decoded(AstcNormalQ64Code(low)) - low;
@@ -721,7 +706,11 @@ void AstcEncodeNormal4x4(uint2 block)
     }
 #endif
 
+#if defined(ASTC_NORMAL_GATHER) && defined(SHADER_API_VULKAN)
+    uint2 extent = 4u;
+#else
     uint2 extent = min(4u, last + 1u - first);
+#endif
     uint2 bestError;
     uint4 result = AstcNormalEncodeFullGrid(pixels, extent, low, high, bias, sum, useQ6, bestError);
 
@@ -762,6 +751,8 @@ void AstcEncodeNormal4x4(uint2 block)
 void EncodeFast(uint3 id : SV_DispatchThreadID) { AstcEncodeNormal4x4(id.xy); }
 [numthreads(8,8,1)]
 void EncodeFastQ5(uint3 id : SV_DispatchThreadID) { AstcEncodeNormal4x4(id.xy); }
+[numthreads(8,8,1)]
+void EncodeFastQ5Gather(uint3 id : SV_DispatchThreadID) { AstcEncodeNormal4x4(id.xy); }
 [numthreads(8,8,1)]
 void EncodeMed(uint3 id : SV_DispatchThreadID) { AstcEncodeNormal4x4(id.xy); }
 [numthreads(8,8,1)]

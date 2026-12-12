@@ -111,6 +111,7 @@ float4 AstcFitSourceToBytes(float4 color)
     return floor(color * 255.0 + 0.5);
 }
 
+#if !defined(ASTC_FIT_HELPERS_ONLY)
 #if defined(ASTC_FIT_GRADIENT_PREFIX)
 #include "AstcGpuGradient4x4.hlsl"
 #endif
@@ -119,11 +120,119 @@ bool AstcLoadFit4x4(uint2 blockIndex, bool readAlpha, out float4 pixels[16],
                     out float4 low, out float4 high, out float4 sum, out uint4 exactBlock)
 {
     uint2 lastTexel = uint2(_AstcSrcWidth, _AstcSrcHeight) - 1u;
-    float4 sourceLow = 1.0, sourceHigh = 0.0;
     sum = 0.0;
+    exactBlock = 0u;
+#if defined(ASTC_FIT_STATIC_LINEAR)
+    low = 255.0;
+    high = 0.0;
+    [unroll] for (uint i = 0u; i < 16u; ++i)
+    {
+        uint2 pos = min(blockIndex * 4u + uint2(i & 3u, i >> 2u), lastTexel);
+#if defined(ASTC_FIT_STRIP)
+        pos.y += _AstcSrcYOffset;
+#endif
+#if defined(ASTC_FIT_ATLAS_SOURCE)
+        float4 color = saturate(LoadAtlasTexel(pos));
+#else
+        float4 color = saturate(_AstcSourceTex.Load(int3(pos, _AstcMipLevel)));
+#endif
+        if (!readAlpha) color.a = 1.0;
+        float4 byteColor = floor(color * 255.0 + 0.5);
+        pixels[i] = byteColor;
+        low = min(low, byteColor);
+        high = max(high, byteColor);
+        sum += byteColor;
+    }
+
+    [branch] if (all(low == high))
+    {
+        exactBlock = AstcEncodeVoidExtentLDR((uint4)low * 257u);
+        return true;
+    }
+
+    float4 first = pixels[0];
+    float4 second = float4(first.r == low.r ? high.r : low.r,
+                           first.g == low.g ? high.g : low.g,
+                           first.b == low.b ? high.b : low.b,
+                           first.a == low.a ? high.a : low.a);
+    uint weights = 0u;
+    bool binary = true;
+    [unroll] for (uint k = 1u; k < 16u; ++k)
+    {
+        bool isSecond = all(pixels[k] == second);
+        binary = binary && (isSecond || all(pixels[k] == first));
+        weights |= (uint)isSecond * (3u << (2u * k));
+    }
+    [branch] if (binary)
+    {
+        uint4 firstBytes = (uint4)first;
+        uint4 secondBytes = (uint4)second;
+        if (firstBytes.r + firstBytes.g + firstBytes.b > secondBytes.r + secondBytes.g + secondBytes.b)
+        {
+            uint4 temp = firstBytes;
+            firstBytes = secondBytes;
+            secondBytes = temp;
+            weights = ~weights;
+        }
+        exactBlock = AstcFitPackLiteralQ256(firstBytes, secondBytes, true);
+        exactBlock.w = AstcReverseBits32(weights);
+        return true;
+    }
+    return false;
+#elif defined(ASTC_FIT_SINGLE_PASS_SRGB)
+    low = 255.0;
+    high = 0.0;
+    uint2 blockOrigin = blockIndex * 4u;
+    [unroll] for (uint i = 0u; i < 16u; ++i)
+    {
+        uint2 pos = blockOrigin + uint2(i & 3u, i >> 2u);
+        float4 color = saturate(_AstcSourceTex.Load(int3(pos, 0)));
+        float4 byteColor = AstcFitSourceToBytes(color);
+        pixels[i] = byteColor;
+        low = min(low, byteColor);
+        high = max(high, byteColor);
+        sum += byteColor;
+    }
+
+    [branch] if (all(low == high))
+    {
+        exactBlock = AstcEncodeVoidExtentLDR((uint4)low * 257u);
+        return true;
+    }
+
+    float4 first = pixels[0];
+    float4 second = float4(first.r == low.r ? high.r : low.r,
+                           first.g == low.g ? high.g : low.g,
+                           first.b == low.b ? high.b : low.b,
+                           first.a == low.a ? high.a : low.a);
+    uint weights = 0u;
+    bool binary = true;
+    [unroll] for (uint j = 1u; j < 16u; ++j)
+    {
+        bool isSecond = all(pixels[j] == second);
+        binary = binary && (isSecond || all(pixels[j] == first));
+        weights |= (uint)isSecond * (3u << (2u * j));
+    }
+    [branch] if (binary)
+    {
+        uint4 firstBytes = (uint4)first;
+        uint4 secondBytes = (uint4)second;
+        if (firstBytes.r + firstBytes.g + firstBytes.b > secondBytes.r + secondBytes.g + secondBytes.b)
+        {
+            uint4 temp = firstBytes;
+            firstBytes = secondBytes;
+            secondBytes = temp;
+            weights = ~weights;
+        }
+        exactBlock = AstcFitPackLiteralQ256(firstBytes, secondBytes, true);
+        exactBlock.w = AstcReverseBits32(weights);
+        return true;
+    }
+    return false;
+#else
+    float4 sourceLow = 1.0, sourceHigh = 0.0;
     low = 0.0;
     high = 0.0;
-    exactBlock = 0u;
     [unroll] for (uint i = 0u; i < 16u; ++i)
     {
         uint2 pos = min(blockIndex * 4u + uint2(i & 3u, i >> 2u), lastTexel);
@@ -195,9 +304,12 @@ bool AstcLoadFit4x4(uint2 blockIndex, bool readAlpha, out float4 pixels[16],
         sum += color;
     }
     return false;
-}
 #endif
+}
+#endif // !ASTC_FIT_HELPERS_ONLY
+#endif // ASTC_FIT_SRGB_SOURCE
 
+#if !defined(ASTC_FIT_HELPERS_ONLY)
 #if defined(ASTC_FIT_SRGB_SOURCE)
 #include "AstcGpuFitChannels4x4.hlsl"
 #endif
@@ -208,17 +320,17 @@ uint4 AstcFitFast4x4(float4 pixels[16], float4 low, float4 high, float4 sum, uin
     float4 spread = high - low;
 #if defined(ASTC_FIT_SRGB_SOURCE)
     float rgbSpread = max(spread.r, max(spread.g, spread.b));
-    if (spread.a >= 32.0 && rgbSpread <= max(8.0, 0.12 * spread.a))
+    [branch] if (spread.a >= 32.0 && rgbSpread <= max(8.0, 0.12 * spread.a))
         return AstcFitAlphaDominant4x4(pixels, low, high, sum, extent, error);
 
     uint4 independentBlock;
-    if (AstcFitIndependentRgb4x4(pixels, low, high, sum / 16.0, extent, error, independentBlock))
+    [branch] if (AstcFitIndependentRgb4x4(pixels, low, high, sum / 16.0, extent, error, independentBlock))
         return independentBlock;
 #endif
     if (all(spread == 0.0))
         return AstcEncodeVoidExtentLDR((uint4)low * 257u);
 
-    if (!AstcFitUsesSrgbSource() && all(spread.rgb == 0.0) && low.r == low.g && low.g == low.b)
+    [branch] if (!AstcFitUsesSrgbSource() && all(spread.rgb == 0.0) && low.r == low.g && low.g == low.b)
     {
         uint alphaBytes[16];
         [unroll] for (uint i = 0u; i < 16u; ++i)
@@ -231,6 +343,67 @@ uint4 AstcFitFast4x4(float4 pixels[16], float4 low, float4 high, float4 sum, uin
     float rgbSpan = max(spread.r, max(spread.g, spread.b));
     bool opaque = low.a == 255.0;
     bool opaqueNarrow = opaque && rgbSpan <= 12.0;
+#if !defined(ASTC_FIT_TIERS)
+    [branch] if (spread.a == 0.0)
+    {
+        bool constNarrow = opaque ? opaqueNarrow : (rgbSpan <= 2.0);
+        uint alphaByte = (uint)low.a;
+        float3 rgbAxis = spread.r == rgbSpan ? float3(1.0, 0.0, 0.0) :
+                         spread.g == rgbSpan ? float3(0.0, 1.0, 0.0) : float3(0.0, 0.0, 1.0);
+        float3 meanRgb = sum.rgb / 16.0;
+        float3 rgbCov = 0.0;
+        static const uint2 opaqueBaselines[4] = { uint2(0u, 14u), uint2(3u, 13u), uint2(12u, 2u), uint2(15u, 1u) };
+        [unroll] for (uint opIdx = 0u; opIdx < 4u; ++opIdx)
+        {
+            float3 change = pixels[opaqueBaselines[opIdx].x].rgb - pixels[opaqueBaselines[opIdx].y].rgb;
+            rgbCov += change * dot(change, rgbAxis);
+        }
+        rgbCov *= 2.0;
+        float axisEnergy = dot(rgbCov, rgbAxis);
+        float3 slope = axisEnergy > 0.0 ? rgbCov / axisEnergy : spread.rgb / max(dot(spread.rgb, rgbAxis), 1.0);
+        float3 firstRgb = meanRgb + slope * dot(low.rgb - meanRgb, rgbAxis);
+        float3 lastRgb = meanRgb + slope * dot(high.rgb - meanRgb, rgbAxis);
+        uint4 loByte = uint4((uint3)floor(clamp(firstRgb, 0.0, 255.0) + 0.5), alphaByte);
+        uint4 hiByte = uint4((uint3)floor(clamp(lastRgb, 0.0, 255.0) + 0.5), alphaByte);
+        float4 decodedLow, decodedHigh;
+        uint4 l, h;
+        if (constNarrow)
+        {
+            l = loByte; h = hiByte; decodedLow = l; decodedHigh = h;
+        }
+        else
+        {
+            l = AstcFitQuantizeQ192(loByte, !opaque, decodedLow);
+            h = AstcFitQuantizeQ192(hiByte, !opaque, decodedHigh);
+        }
+        if (dot(decodedLow.rgb - decodedHigh.rgb, float3(1.0, 1.0, 1.0)) > 0.0)
+        {
+            uint4 t = l; l = h; h = t;
+            float4 c = decodedLow; decodedLow = decodedHigh; decodedHigh = c;
+        }
+        uint4 block = constNarrow ? AstcFitPackLiteralQ256(l, h, !opaque) : AstcFitPackQ192(l, h, !opaque);
+        float3 direction = decodedHigh.rgb - decodedLow.rgb;
+        float weightLimit = opaque ? (opaqueNarrow ? 7.0 : 15.0) : (constNarrow ? 3.0 : 7.0);
+        float3 projection = direction * (weightLimit / max(dot(direction, direction), 1e-6));
+        float bias = 0.5 - dot(decodedLow.rgb, projection);
+        if (!AstcFitUsesSrgbSource())
+            bias += dot(0.49805 - meanRgb / 257.0, projection);
+        uint bits = opaque ? (opaqueNarrow ? 3u : 4u) : (constNarrow ? 2u : 3u);
+        uint2 pair = 0u;
+        [unroll] for (uint opPos = 0u; opPos < 8u; ++opPos)
+        {
+            uint k = 7u - opPos;
+            float2 proj = float2(dot(pixels[k].rgb, projection), dot(pixels[k + 8u].rgb, projection));
+            uint2 weights = (uint2)clamp(proj + bias, 0.0, weightLimit);
+            pair = (pair << bits) | weights;
+        }
+        uint lower = bits == 4u ? pair.x : (pair.x | (pair.y << (8u * bits)));
+        uint upper = bits == 4u ? pair.y : ((constNarrow && !opaque) ? 0u : (pair.y >> 8u));
+        block.z |= reversebits(upper);
+        block.w = reversebits(lower);
+        return block;
+    }
+#endif
     bool alphaDominates = spread.a > rgbSpan;
     bool narrow = !opaque && max(rgbSpan, spread.a) <= 2.0;
     float3 rgbAxis = spread.r == rgbSpan ? float3(1,0,0) :
@@ -308,7 +481,7 @@ uint4 AstcFitFast4x4(float4 pixels[16], float4 low, float4 high, float4 sum, uin
     if (!AstcFitUsesSrgbSource())
         bias += dot(0.49805 - mean / 257.0, projection);
     uint bits = (dual || (opaque && !opaqueNarrow)) ? 4u : narrow ? 2u : 3u;
-#if defined(SHADER_API_VULKAN) && !defined(ASTC_FIT_TIERS)
+#if (defined(SHADER_API_VULKAN) || defined(SHADER_API_GLES3)) && !defined(ASTC_FIT_TIERS)
     uint2 pair = 0u;
     [unroll] for (uint pos=0u; pos<8u; ++pos)
     {
@@ -360,5 +533,6 @@ uint4 AstcFitFast4x4(float4 pixels[16], float4 low, float4 high, float4 sum, uin
     block.w = reversebits(lower);
     return block;
 }
+#endif // !ASTC_FIT_HELPERS_ONLY
 
 #endif

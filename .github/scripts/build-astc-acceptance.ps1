@@ -8,6 +8,7 @@ param(
     [string]$Aapt2,
     [string]$Manifest = "$PSScriptRoot/../../docs/benchmarks/astc-standard-corpus-v1.json",
     [string]$ShaderCache,
+    [string]$SeedShaderCache,
     [string]$AssetOverlay,
     [ValidateSet('4x4', '5x5', '6x6', '8x8', '10x10', '12x12')][string]$BenchmarkBlock
 )
@@ -120,6 +121,15 @@ if ($ShaderCache) {
         Write-Host 'Shader sources differ or cache provenance is unavailable. Compiling with a fresh shader cache.'
     }
 }
+if (!$reusedShaderCache -and $SeedShaderCache) {
+    $resolvedSeed = (Resolve-Path -LiteralPath $SeedShaderCache).Path
+    foreach ($part in 'compute', 'shader') {
+        $partPath = Join-Path $resolvedSeed $part
+        if (Test-Path -LiteralPath $partPath) {
+            Copy-Tree $partPath (Join-Path $project "Library/ShaderCache/$part")
+        }
+    }
+}
 
 $apk = Join-Path $evidence 'astc-acceptance.apk'
 $log = Join-Path $evidence 'editor.log'
@@ -141,8 +151,14 @@ if (!(Test-Path -LiteralPath $apk)) {
         !(Test-Path -LiteralPath "$gradle/settings.gradle")) {
         throw "Editor build failed (exit $($process.ExitCode)). See $log."
     }
-    & $GradleJava -classpath $GradleLauncher org.gradle.launcher.GradleMain --offline --no-daemon -p $gradle `
-        '-Dorg.gradle.jvmargs=-Xmx4096m' "-Pandroid.aapt2FromMavenOverride=$Aapt2" assembleRelease *> "$evidence/gradle.log"
+    $previousPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & $GradleJava -classpath $GradleLauncher org.gradle.launcher.GradleMain --offline --no-daemon -p $gradle `
+            '-Dorg.gradle.jvmargs=-Xmx4096m' "-Pandroid.aapt2FromMavenOverride=$Aapt2" assembleRelease *> "$evidence/gradle.log"
+    } finally {
+        $ErrorActionPreference = $previousPreference
+    }
     if ($LASTEXITCODE -ne 0) { throw 'Gradle fallback failed.' }
     Copy-Item -LiteralPath "$gradle/launcher/build/outputs/apk/release/launcher-release.apk" -Destination $apk
 }

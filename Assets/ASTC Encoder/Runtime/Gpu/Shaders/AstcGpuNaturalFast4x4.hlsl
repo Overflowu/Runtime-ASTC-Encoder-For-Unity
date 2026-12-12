@@ -54,13 +54,8 @@ uint PackQuadRanks(float4 luma, float lo, float scale)
     return ranks.w | (ranks.z << 4u) | (ranks.x << 16u) | (ranks.y << 20u);
 }
 
-uint4 FitLumaQuads(NaturalQuad q0, NaturalQuad q1, NaturalQuad q2, NaturalQuad q3)
+uint4 FitLumaQuads(LumaStatistics sums, float4 luma0, float4 luma1, float4 luma2, float4 luma3)
 {
-    LumaStatistics sums = (LumaStatistics)0;
-    float4 luma0 = AccumulateLumaQuad(q0, sums);
-    float4 luma1 = AccumulateLumaQuad(q1, sums);
-    float4 luma2 = AccumulateLumaQuad(q2, sums);
-    float4 luma3 = AccumulateLumaQuad(q3, sums);
     float4 minimum = min(min(luma0, luma1), min(luma2, luma3));
     float4 maximum = max(max(luma0, luma1), max(luma2, luma3));
     float lo = min(min(minimum.x, minimum.y), min(minimum.z, minimum.w));
@@ -110,10 +105,24 @@ uint4 FitPointLoadedNatural(uint2 origin, out bool opaque)
 {
     uint4 p0, p1, p2, p3;
     float4 alphaSum = 0.0;
-    NaturalQuad q0 = LoadNaturalBytes(origin, alphaSum, p0);
-    NaturalQuad q1 = LoadNaturalBytes(origin + uint2(2, 0), alphaSum, p1);
-    NaturalQuad q2 = LoadNaturalBytes(origin + uint2(0, 2), alphaSum, p2);
-    NaturalQuad q3 = LoadNaturalBytes(origin + uint2(2, 2), alphaSum, p3);
+    LumaStatistics sums = (LumaStatistics)0;
+    float4 luma0, luma1, luma2, luma3;
+    {
+        NaturalQuad q0 = LoadNaturalBytes(origin, alphaSum, p0);
+        luma0 = AccumulateLumaQuad(q0, sums);
+    }
+    {
+        NaturalQuad q1 = LoadNaturalBytes(origin + uint2(2, 0), alphaSum, p1);
+        luma1 = AccumulateLumaQuad(q1, sums);
+    }
+    {
+        NaturalQuad q2 = LoadNaturalBytes(origin + uint2(0, 2), alphaSum, p2);
+        luma2 = AccumulateLumaQuad(q2, sums);
+    }
+    {
+        NaturalQuad q3 = LoadNaturalBytes(origin + uint2(2, 2), alphaSum, p3);
+        luma3 = AccumulateLumaQuad(q3, sums);
+    }
     // RGBA8 alpha is held as float32. A single nonopaque texel is at least 1/255 below one.
     opaque = all(alphaSum == 4.0);
     if (!opaque)
@@ -138,14 +147,18 @@ uint4 FitPointLoadedNatural(uint2 origin, out bool opaque)
         return block;
     }
 
-    return FitLumaQuads(q0, q1, q2, q3);
+    return FitLumaQuads(sums, luma0, luma1, luma2, luma3);
 }
 
 #if defined(ASTC_NATURAL_FAST_TEXTURE)
 Texture2D<uint> _GradientGateRead;
 #endif
 
+#if defined(ASTC_FAST_GRADIENT_INDIRECT)
+[numthreads(16, 8, 1)]
+#else
 [numthreads(8, 8, 1)]
+#endif
 #if defined(ASTC_FIT_STRIP)
 void EncodeFastNaturalStrip(uint2 tile : SV_DispatchThreadID)
 #elif defined(ASTC_NATURAL_FAST_TEXTURE)
@@ -166,12 +179,17 @@ void EncodeFastNatural(uint2 tile : SV_DispatchThreadID)
     uint4 block = FitPointLoadedNatural(origin, opaque);
     if (!opaque)
     {
+#if defined(ASTC_FAST_GRADIENT_INDIRECT)
+        QueueGradientFallback(tile);
+        return;
+#else
         float4 pixels[16], low, high, sum;
         if (!AstcLoadFit4x4(tile, true, pixels, low, high, sum, block))
         {
             uint2 error;
             block = AstcFitFast4x4(pixels, low, high, sum, 4u, error);
         }
+#endif
     }
     _AstcDestTex[tile] = block;
 }

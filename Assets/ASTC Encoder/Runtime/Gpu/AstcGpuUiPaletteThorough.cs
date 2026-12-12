@@ -52,6 +52,35 @@ namespace Aperture.Astcenc.Runtime
 #endif
         }
 
+        private static bool EnsureUiPaletteThoroughIndirectLoaded(GraphicsFormat format, int width, int height,
+            uint tier, bool joint, bool refineEndpoint)
+        {
+#if UNITY_2022_3_OR_NEWER
+            var api = SystemInfo.graphicsDeviceType;
+            if (api != GraphicsDeviceType.OpenGLES3 || !SystemInfo.supportsIndirectArgumentsBuffer ||
+                width != 1024 || height != 1024 || format != GraphicsFormat.R8G8B8A8_SRGB ||
+                tier != 2u || !joint || !refineEndpoint)
+                return false;
+
+            if (!s_UiPaletteLoadAttempted)
+            {
+                s_UiPaletteLoadAttempted = true;
+                var shader = Resources.Load<ComputeShader>("AstcGpuUiPaletteThorough");
+                s_UiPaletteSelect = FindSupportedHdrKernel(s_AlphaFourShader, "SelectAlphaUiPalette");
+                s_UiPaletteSelectIndirect = FindSupportedHdrKernel(s_AlphaFourShader, "SelectAlphaUiPaletteIndirect");
+                s_UiPaletteResolve = FindSupportedHdrKernel(s_AlphaFourShader, "ResolveAlphaUiPaletteFull");
+                s_UiPaletteEncode = FindSupportedHdrKernel(shader, "EncodePaletteProducer");
+                s_UiPaletteFinish = FindSupportedHdrKernel(shader, "FinishRectangle");
+                if (s_UiPaletteSelect >= 0 && s_UiPaletteResolve >= 0 &&
+                    s_UiPaletteEncode >= 0 && s_UiPaletteFinish >= 0)
+                    s_UiPaletteShader = shader;
+            }
+            return s_UiPaletteShader != null && s_UiPaletteSelectIndirect >= 0;
+#else
+            return false;
+#endif
+        }
+
         private static HdrArguments RentOwnedUiPaletteArguments(Texture source, TextureType type, BlockSize block,
             uint tier, bool alphaWeight, HdrArguments reserved = null, bool allowAlphaIndirect = true)
         {

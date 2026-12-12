@@ -91,6 +91,8 @@ namespace Aperture.Astcenc.Runtime
 
             bool refineEndpoint = SupportsAlphaEndpointFour(format, type, alphaWeight, block,
                 tier, mode, width, height);
+            if (alphaArguments == null && joint && SystemInfo.graphicsDeviceType == GraphicsDeviceType.OpenGLES3)
+                alphaArguments = GetGlesCallerAlphaIndirectArguments(format, width, height, tier, joint, refineEndpoint);
             if (joint && refineEndpoint && tier == 2u && alphaArguments?.AlphaThoroughIndirect == true &&
                 GetAlphaThoroughIndirectKernels() != null)
                 RecordAlphaThoroughIndirect(cmd, source, output, width, height, columns, rows, mode, timestamp, alphaArguments,
@@ -282,6 +284,7 @@ namespace Aperture.Astcenc.Runtime
             s_AlphaIndirectLoadAttempted = false;
             s_AlphaThoroughIndirectKernels = null;
             s_AlphaThoroughIndirectLoadAttempted = false;
+            ReleaseGlesCallerAlphaIndirect();
         }
     }
 }

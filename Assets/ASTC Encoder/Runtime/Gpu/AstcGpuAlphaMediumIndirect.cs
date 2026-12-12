@@ -22,6 +22,117 @@ namespace Aperture.Astcenc.Runtime
         private static bool s_AlphaIndirectLoadAttempted;
         private static AlphaMediumIndirectKernels s_AlphaThoroughIndirectKernels;
         private static bool s_AlphaThoroughIndirectLoadAttempted;
+        private static HdrArguments s_GlesCallerAlphaMediumIndirect;
+        private static HdrArguments s_GlesCallerAlphaThoroughIndirect;
+
+        private static HdrArguments GetGlesCallerAlphaIndirectArguments(GraphicsFormat format, int width, int height,
+            uint tier, bool joint, bool refineEndpoint)
+        {
+#if UNITY_2022_3_OR_NEWER
+            if (SystemInfo.graphicsDeviceType != GraphicsDeviceType.OpenGLES3 ||
+                !SystemInfo.supportsIndirectArgumentsBuffer || !joint)
+                return null;
+
+            const ComputeBufferType indirectType = ComputeBufferType.Raw | ComputeBufferType.IndirectArguments;
+            int blocks = (width / 4) * (height / 4);
+            if (tier == 2u)
+            {
+                if (width != 1024 || height != 1024 || !refineEndpoint ||
+                    GetAlphaThoroughIndirectKernels() == null ||
+                    !EnsureUiPaletteThoroughIndirectLoaded(format, width, height, tier, joint, refineEndpoint))
+                    return null;
+
+                if (s_GlesCallerAlphaThoroughIndirect != null)
+                    return s_GlesCallerAlphaThoroughIndirect;
+
+                var thorough = new HdrArguments
+                {
+                    AlphaThoroughIndirect = true,
+                    UiPalette = true
+                };
+                try
+                {
+                    thorough.AlphaThoroughWork = new ComputeBuffer(k_AlphaCompactHeaderWords + blocks, sizeof(uint), indirectType);
+                    thorough.AlphaThoroughRoutes = new ComputeBuffer(k_AlphaThoroughUiRouteWords, sizeof(uint), indirectType);
+                    thorough.UiPaletteQueue = new ComputeBuffer(k_UiPaletteQueueHeader + blocks, sizeof(uint), ComputeBufferType.Raw);
+                    thorough.UiPaletteDispatch = new ComputeBuffer(k_UiPaletteIndirectWords, sizeof(uint), indirectType);
+                    if (CanUseNaturalThorough(width, height, tier))
+                    {
+                        thorough.Buffer = new ComputeBuffer(k_NaturalProfileWords, sizeof(uint), indirectType);
+                        thorough.SelectiveWork = new ComputeBuffer(k_NaturalQueueHeaderWords + 2 * blocks, sizeof(uint), indirectType);
+                        thorough.FastRoute = new ComputeBuffer(k_NaturalQueueHeaderWords + blocks, sizeof(uint), indirectType);
+                    }
+                    s_GlesCallerAlphaThoroughIndirect = thorough;
+                    return thorough;
+                }
+                catch
+                {
+                    thorough.AlphaThoroughWork?.Dispose();
+                    thorough.AlphaThoroughRoutes?.Dispose();
+                    thorough.UiPaletteQueue?.Dispose();
+                    thorough.UiPaletteDispatch?.Dispose();
+                    thorough.Buffer?.Dispose();
+                    thorough.SelectiveWork?.Dispose();
+                    thorough.FastRoute?.Dispose();
+                    return null;
+                }
+            }
+
+            if (tier != 1u || GetAlphaMediumIndirectKernels(tier) == null)
+                return null;
+
+            int workWords = k_AlphaCompactHeaderWords + blocks;
+            if (s_GlesCallerAlphaMediumIndirect != null && HasCapacity(s_GlesCallerAlphaMediumIndirect.Buffer, workWords))
+                return s_GlesCallerAlphaMediumIndirect;
+
+            var medium = s_GlesCallerAlphaMediumIndirect ?? new HdrArguments();
+            try
+            {
+                if (!HasCapacity(medium.Buffer, workWords))
+                {
+                    var work = new ComputeBuffer(workWords, sizeof(uint), indirectType);
+                    medium.Buffer?.Dispose();
+                    medium.Buffer = work;
+                }
+                if (medium.SelectiveWork == null)
+                    medium.SelectiveWork = new ComputeBuffer(k_AlphaRouteWords, sizeof(uint), indirectType);
+                s_GlesCallerAlphaMediumIndirect = medium;
+                return medium;
+            }
+            catch
+            {
+                if (s_GlesCallerAlphaMediumIndirect == null)
+                {
+                    medium.Buffer?.Dispose();
+                    medium.SelectiveWork?.Dispose();
+                }
+                return null;
+            }
+#else
+            return null;
+#endif
+        }
+
+        private static void ReleaseGlesCallerAlphaIndirect()
+        {
+            if (s_GlesCallerAlphaMediumIndirect != null)
+            {
+                s_GlesCallerAlphaMediumIndirect.Buffer?.Dispose();
+                s_GlesCallerAlphaMediumIndirect.SelectiveWork?.Dispose();
+                s_GlesCallerAlphaMediumIndirect = null;
+            }
+            if (s_GlesCallerAlphaThoroughIndirect != null)
+            {
+                s_GlesCallerAlphaThoroughIndirect.AlphaThoroughWork?.Dispose();
+                s_GlesCallerAlphaThoroughIndirect.AlphaThoroughRoutes?.Dispose();
+                s_GlesCallerAlphaThoroughIndirect.UiPaletteQueue?.Dispose();
+                s_GlesCallerAlphaThoroughIndirect.UiPaletteDispatch?.Dispose();
+                s_GlesCallerAlphaThoroughIndirect.Buffer?.Dispose();
+                s_GlesCallerAlphaThoroughIndirect.SelectiveWork?.Dispose();
+                s_GlesCallerAlphaThoroughIndirect.FastRoute?.Dispose();
+                s_GlesCallerAlphaThoroughIndirect = null;
+            }
+        }
 
         internal sealed class AlphaMediumIndirectKernels
         {

@@ -22,6 +22,26 @@ bool AstcSeparablePlane(uint4 samples, uint low, uint high, bool longAxis, out u
     return (ascending && all(samples.yz == expected)) || (descending && all(samples.yz == expected.yx));
 }
 
+uint4 AstcSeparableSrgbBytes4(float4 c)
+{
+    if (!AstcFitUsesSrgbSource())
+        return (uint4)floor(saturate(c) * 255.0 + 0.5);
+    float3 r = sqrt(sqrt(max(c.rgb, 0.0)));
+    float3 nl = (((20.751915 * r - 85.588181) * r + 286.319427) * r + 49.999340) * r - 16.473646;
+    float3 rgb = floor((c.rgb <= 0.0031308 ? c.rgb * 3294.6 : nl) + 0.5);
+    return uint4((uint3)min(rgb, 255.0), (uint)floor(saturate(c.a) * 255.0 + 0.5));
+}
+
+uint2 AstcSeparableSrgbBytes2(float2 c)
+{
+    if (!AstcFitUsesSrgbSource())
+        return (uint2)floor(saturate(c) * 255.0 + 0.5);
+    float2 r = sqrt(sqrt(max(c, 0.0)));
+    float2 nl = (((20.751915 * r - 85.588181) * r + 286.319427) * r + 49.999340) * r - 16.473646;
+    float2 rg = floor((c <= 0.0031308 ? c * 3294.6 : nl) + 0.5);
+    return (uint2)min(rg, 255.0);
+}
+
 bool AstcTrySeparableAlpha4x4(float4 pixels[16], float4 rawLow, float4 rawHigh, out uint4 block)
 {
     block = 0u;
@@ -48,8 +68,8 @@ bool AstcTrySeparableAlpha4x4(float4 pixels[16], float4 rawLow, float4 rawHigh, 
     if (!all(repeatRows || repeatColumns))
         return false;
 
-    uint4 lo = (uint4)AstcFitSourceToBytes(rawLow);
-    uint4 hi = (uint4)AstcFitSourceToBytes(rawHigh);
+    uint4 lo = AstcSeparableSrgbBytes4(rawLow);
+    uint4 hi = AstcSeparableSrgbBytes4(rawHigh);
     uint3 span = hi.rgb - lo.rgb;
     if (any(span > 3u) || span[primary] == 0u || span[secondary] == 0u)
         return false;
@@ -57,9 +77,9 @@ bool AstcTrySeparableAlpha4x4(float4 pixels[16], float4 rawLow, float4 rawHigh, 
     uint4 firstLine, secondLine;
     [unroll] for (uint i = 0u; i < 4u; ++i)
     {
-        float4 sample = float4(pixels[repeatRows.x ? i : i * 4u][primary],
-            pixels[repeatRows.y ? i : i * 4u][secondary], 0.0, 0.0);
-        uint2 colors = (uint2)AstcFitSourceToBytes(sample).rg;
+        float2 sample = float2(pixels[repeatRows.x ? i : i * 4u][primary],
+            pixels[repeatRows.y ? i : i * 4u][secondary]);
+        uint2 colors = AstcSeparableSrgbBytes2(sample);
         firstLine[i] = colors.x;
         secondLine[i] = colors.y;
     }

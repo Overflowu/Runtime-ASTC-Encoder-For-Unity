@@ -12,11 +12,14 @@ namespace Aperture.Astcenc.Runtime
         private const int k_FastGradientRouteWords = 6;
         private const int k_FastAdaptiveRouteWords = 12;
         private const int k_FastNaturalRouteWords = 15;
+        private const int k_FastUiRouteWords = 18;
         private const uint k_FastGradientDispatchOffset = 12;
         private const uint k_FastAlphaAxisOffset = 24;
         private const uint k_FastAlphaQ6Offset = 36;
         private const uint k_FastNaturalOffset = 48;
+        private const uint k_FastUiBinaryOffset = 60;
         private static readonly int s_FastGradientRoutes = Shader.PropertyToID("_FastGradientRoutes");
+        private static readonly int s_FastGradientRoutesRead = Shader.PropertyToID("_FastGradientRoutesRead");
         private static readonly int s_FastGradientFallback = Shader.PropertyToID("_FastGradientFallback");
         private static readonly int s_FastGradientFallbackRead = Shader.PropertyToID("_FastGradientFallbackRead");
         private static readonly int s_FastAlphaAxisArgs = Shader.PropertyToID("_FastAlphaAxisArgs");
@@ -31,6 +34,7 @@ namespace Aperture.Astcenc.Runtime
         private static int s_FastAdaptiveSelect, s_FastAlphaAxis, s_FastAlphaAxisResolve, s_FastAlphaQ6;
         private static int s_FastAlphaTextureSelect, s_FastAlphaTextureEncode, s_FastAlphaTextureStripEncode;
         private static int s_FastNaturalEncode, s_FastNaturalTextureEncode, s_FastNaturalStripEncode;
+        private static int s_FastUiBinaryEncode = -1;
 
         private static bool CanUseFastGradient(ComputeShader shader, GraphicsFormat format,
             int width, int height, int sourceMip, uint mode)
@@ -59,7 +63,9 @@ namespace Aperture.Astcenc.Runtime
                 s_FastGradientStripResolve = FindSupportedHdrKernel(gradient, "ResolveFastGradientStrip" + suffix);
                 s_FastGradientIndirectSelect = FindSupportedHdrKernel(gradient, "ClassifyFastGradientIndirect");
                 s_FastGradientIndirectEncode = FindSupportedHdrKernel(gradient, "EncodeFastGradientIndirect");
-                s_FastGradientIndirectResolve = FindSupportedHdrKernel(gradient, "ResolveFastGradientIndirect" + suffix);
+                s_FastGradientIndirectResolve = FindSupportedHdrKernel(gradient, "ResolveFastGradientIndirectSrgb");
+                if (s_FastGradientIndirectResolve < 0)
+                    s_FastGradientIndirectResolve = FindSupportedHdrKernel(gradient, "ResolveFastGradientIndirect" + suffix);
                 s_FastAdaptiveSelect = FindSupportedHdrKernel(gradient, "ClassifyFastGradientAdaptive");
                 s_FastAlphaAxis = FindSupportedHdrKernel(gradient, "EncodeFastAlphaAxis");
                 s_FastAlphaAxisResolve = FindSupportedHdrKernel(gradient, "ResolveFastAlphaAxis" + suffix);
@@ -70,6 +76,7 @@ namespace Aperture.Astcenc.Runtime
                 s_FastNaturalEncode = FindSupportedHdrKernel(gradient, "EncodeFastNatural");
                 s_FastNaturalTextureEncode = FindSupportedHdrKernel(gradient, "EncodeFastNaturalTexture");
                 s_FastNaturalStripEncode = FindSupportedHdrKernel(gradient, "EncodeFastNaturalStrip");
+                s_FastUiBinaryEncode = FindSupportedHdrKernel(gradient, "EncodeFastUiBinary");
             }
             return s_FastGradientSelect >= 0 && s_FastGradientEncode >= 0 && s_FastGradientResolve >= 0;
         }
@@ -87,9 +94,10 @@ namespace Aperture.Astcenc.Runtime
                 s_FastGradientIndirectSelect >= 0 && s_FastGradientIndirectEncode >= 0 && s_FastGradientIndirectResolve >= 0)
             {
                 if (HasFastAlphaTextureRoute && s_FastAdaptiveSelect >= 0 &&
-                    s_FastAlphaAxis >= 0 && s_FastAlphaAxisResolve >= 0 && s_FastAlphaQ6 >= 0)
+                    s_FastAlphaAxis >= 0 && s_FastAlphaQ6 >= 0)
                     return RentHdrArguments(k_FastGradientFallbackWords,
-                        HasFastNaturalRoute ? k_FastNaturalRouteWords : k_FastAdaptiveRouteWords, k_FastGradientFallbackWords);
+                        HasFastUiBinaryRoute ? k_FastUiRouteWords :
+                        HasFastNaturalRoute ? k_FastNaturalRouteWords : k_FastAdaptiveRouteWords);
                 return RentHdrArguments(k_FastGradientFallbackWords, k_FastGradientRouteWords);
             }
 #endif
@@ -102,79 +110,92 @@ namespace Aperture.Astcenc.Runtime
         private static bool HasFastNaturalRoute =>
             s_FastNaturalEncode >= 0 && s_FastNaturalTextureEncode >= 0 && s_FastNaturalStripEncode >= 0;
 
+        private static bool HasFastUiBinaryRoute =>
+            HasFastNaturalRoute && s_FastUiBinaryEncode >= 0;
+
+        private static RenderTextureDescriptor FastGradientIndirectWorkDescriptor(int columns, int rows)
+        {
+            return new RenderTextureDescriptor(columns, rows, GraphicsFormat.R32_UInt, 0)
+            {
+                enableRandomWrite = true
+            };
+        }
+
         private static void RecordFastGradientIndirect(CommandBuffer cmd, ComputeShader stock, int stockKernel,
             RenderTargetIdentifier source, RenderTargetIdentifier output, int width, int height, int columns, int rows,
             uint mode, AstcGpuTimestamp timestamp, HdrArguments arguments)
         {
             var shader = s_FastGradientShader;
-            bool adaptive = arguments.SelectiveWork.count >= k_FastAdaptiveRouteWords && arguments.FastRoute != null &&
-                arguments.FastRoute.count >= k_FastGradientFallbackWords && HasFastAlphaTextureRoute &&
-                s_FastAdaptiveSelect >= 0 && s_FastAlphaAxis >= 0 && s_FastAlphaAxisResolve >= 0 && s_FastAlphaQ6 >= 0;
+            bool adaptive = arguments.SelectiveWork.count >= k_FastAdaptiveRouteWords && HasFastAlphaTextureRoute &&
+                s_FastAdaptiveSelect >= 0 && s_FastAlphaAxis >= 0 && s_FastAlphaQ6 >= 0;
             bool natural = adaptive && arguments.SelectiveWork.count >= k_FastNaturalRouteWords && HasFastNaturalRoute;
+            bool uiBinary = natural && arguments.SelectiveWork.count >= k_FastUiRouteWords && HasFastUiBinaryRoute;
             int select = adaptive ? s_FastAdaptiveSelect : s_FastGradientIndirectSelect;
             int encode = s_FastGradientIndirectEncode;
             int resolve = s_FastGradientIndirectResolve;
             var work = new RenderTargetIdentifier(s_FastGradientWork);
-            cmd.GetTemporaryRT(s_FastGradientWork, CreateBlockRTDescriptor(columns, rows), FilterMode.Point);
+            cmd.GetTemporaryRT(s_FastGradientWork, FastGradientIndirectWorkDescriptor(columns, rows), FilterMode.Point);
             SetCommonUniforms(cmd, shader, width, height, 0, columns, rows, mode, true, false, 0u);
             cmd.SetComputeIntParam(shader, s_PropSrcYOffset, 0);
             cmd.SetComputeTextureParam(shader, select, s_PropSourceTex, source);
             cmd.SetComputeBufferParam(shader, select, s_FastGradientRoutes, arguments.SelectiveWork);
             cmd.SetComputeBufferParam(shader, select, s_FastGradientFallback, arguments.Buffer);
             if (adaptive)
-            {
                 cmd.SetComputeIntParam(shader, s_EnableNaturalFast, natural ? 1 : 0);
-                cmd.SetComputeBufferParam(shader, select, s_FastAlphaAxisArgs, arguments.FastRoute);
-            }
             timestamp?.RecordStart(cmd);
             cmd.DispatchCompute(shader, select, 1, 1, 1);
 
-            SetCommonUniforms(cmd, stock, width, height, 0, columns, rows, mode, true, false, 0u);
-            cmd.SetComputeTextureParam(stock, stockKernel, s_PropSourceTex, source);
-            cmd.SetComputeTextureParam(stock, stockKernel, s_PropDestTex, output);
-            cmd.DispatchCompute(stock, stockKernel, arguments.SelectiveWork, 0);
-
+            bool mergeAxis = true;
             cmd.SetComputeTextureParam(shader, encode, s_PropSourceTex, source);
             cmd.SetComputeTextureParam(shader, encode, s_PropDestTex, output);
             cmd.SetComputeTextureParam(shader, encode, s_FastGradientWork, work);
+            if (mergeAxis)
+                cmd.SetComputeBufferParam(shader, encode, s_FastGradientRoutesRead, arguments.SelectiveWork);
             cmd.SetComputeBufferParam(shader, encode, s_FastGradientFallback, arguments.Buffer);
             cmd.DispatchCompute(shader, encode, arguments.SelectiveWork, k_FastGradientDispatchOffset);
+
+            if (adaptive)
+            {
+                if (!mergeAxis)
+                {
+                    int axis = s_FastAlphaAxis;
+                    cmd.SetComputeTextureParam(shader, axis, s_PropSourceTex, source);
+                    cmd.SetComputeTextureParam(shader, axis, s_PropDestTex, output);
+                    cmd.SetComputeTextureParam(shader, axis, s_FastGradientWork, work);
+                    cmd.SetComputeBufferParam(shader, axis, s_FastGradientFallback, arguments.Buffer);
+                    cmd.DispatchCompute(shader, axis, arguments.SelectiveWork, k_FastAlphaAxisOffset);
+                }
+
+                int q6 = s_FastAlphaQ6;
+                cmd.SetComputeTextureParam(shader, q6, s_PropSourceTex, source);
+                cmd.SetComputeTextureParam(shader, q6, s_PropDestTex, output);
+                cmd.SetComputeTextureParam(shader, q6, s_FastGradientWork, work);
+                cmd.SetComputeBufferParam(shader, q6, s_FastGradientFallback, arguments.Buffer);
+                cmd.DispatchCompute(shader, q6, arguments.SelectiveWork, k_FastAlphaQ6Offset);
+            }
+            if (natural)
+            {
+                cmd.SetComputeTextureParam(shader, s_FastNaturalEncode, s_PropSourceTex, source);
+                cmd.SetComputeTextureParam(shader, s_FastNaturalEncode, s_PropDestTex, output);
+                cmd.SetComputeTextureParam(shader, s_FastNaturalEncode, s_FastGradientWork, work);
+                cmd.SetComputeBufferParam(shader, s_FastNaturalEncode, s_FastGradientFallback, arguments.Buffer);
+                cmd.DispatchCompute(shader, s_FastNaturalEncode, arguments.SelectiveWork, k_FastNaturalOffset);
+            }
+            if (uiBinary)
+            {
+                cmd.SetComputeTextureParam(shader, s_FastUiBinaryEncode, s_PropSourceTex, source);
+                cmd.SetComputeTextureParam(shader, s_FastUiBinaryEncode, s_PropDestTex, output);
+                cmd.SetComputeTextureParam(shader, s_FastUiBinaryEncode, s_FastGradientWork, work);
+                cmd.SetComputeBufferParam(shader, s_FastUiBinaryEncode, s_FastGradientFallback, arguments.Buffer);
+                cmd.DispatchCompute(shader, s_FastUiBinaryEncode, arguments.SelectiveWork, k_FastUiBinaryOffset);
+            }
 
             cmd.SetComputeTextureParam(shader, resolve, s_PropSourceTex, source);
             cmd.SetComputeTextureParam(shader, resolve, s_PropDestTex, output);
             cmd.SetComputeTextureParam(shader, resolve, s_FastGradientWork, work);
             cmd.SetComputeBufferParam(shader, resolve, s_FastGradientFallbackRead, arguments.Buffer);
             cmd.DispatchCompute(shader, resolve, arguments.Buffer, 0);
-            if (adaptive)
-                RecordFastAlphaIndirect(cmd, shader, source, output, work, arguments);
-            if (natural)
-            {
-                cmd.SetComputeTextureParam(shader, s_FastNaturalEncode, s_PropSourceTex, source);
-                cmd.SetComputeTextureParam(shader, s_FastNaturalEncode, s_PropDestTex, output);
-                cmd.DispatchCompute(shader, s_FastNaturalEncode, arguments.SelectiveWork, k_FastNaturalOffset);
-            }
             cmd.ReleaseTemporaryRT(s_FastGradientWork);
-        }
-
-        private static void RecordFastAlphaIndirect(CommandBuffer cmd, ComputeShader shader, RenderTargetIdentifier source,
-            RenderTargetIdentifier output, RenderTargetIdentifier work, HdrArguments arguments)
-        {
-            int axis = s_FastAlphaAxis, resolve = s_FastAlphaAxisResolve, q6 = s_FastAlphaQ6;
-            cmd.SetComputeTextureParam(shader, axis, s_PropSourceTex, source);
-            cmd.SetComputeTextureParam(shader, axis, s_PropDestTex, output);
-            cmd.SetComputeTextureParam(shader, axis, s_FastGradientWork, work);
-            cmd.SetComputeBufferParam(shader, axis, s_FastAlphaAxisArgs, arguments.FastRoute);
-            cmd.DispatchCompute(shader, axis, arguments.SelectiveWork, k_FastAlphaAxisOffset);
-
-            cmd.SetComputeTextureParam(shader, resolve, s_PropSourceTex, source);
-            cmd.SetComputeTextureParam(shader, resolve, s_PropDestTex, output);
-            cmd.SetComputeTextureParam(shader, resolve, s_FastGradientWork, work);
-            cmd.SetComputeBufferParam(shader, resolve, s_FastAlphaAxisArgsRead, arguments.FastRoute);
-            cmd.DispatchCompute(shader, resolve, arguments.FastRoute, 0);
-
-            cmd.SetComputeTextureParam(shader, q6, s_PropSourceTex, source);
-            cmd.SetComputeTextureParam(shader, q6, s_PropDestTex, output);
-            cmd.DispatchCompute(shader, q6, arguments.SelectiveWork, k_FastAlphaQ6Offset);
         }
 
         private static RenderTextureDescriptor FastGradientCounterDescriptor()

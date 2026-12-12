@@ -123,6 +123,7 @@ namespace Aperture.Astcenc.Runtime
         private static int s_VulkanSrgbFastFourKernel = -1;
         private static int s_MobileLinearFastFourKernel = -1;
         private static int s_VulkanNormalGatherKernel = -1;
+        private static int s_VulkanNormalFastGatherKernel = -1;
         private static readonly int s_NormalGatherInvSize = Shader.PropertyToID("_NormalGatherInvSize");
         private static int s_NormalMipZeroThoroughAlignedKernel = -1;
         private static readonly int[] s_MobileNormalAlignedKernels = { -1, -1, -1 };
@@ -541,7 +542,11 @@ namespace Aperture.Astcenc.Runtime
                          SystemInfo.graphicsDeviceType == GraphicsDeviceType.OpenGLES3))
                     {
                         if (AstcStripConfig.IsFastQualityEnabled)
+                        {
                             s_MobileNormalAlignedKernels[0] = FindSupportedHdrKernel(shader, "EncodeFastQ5");
+                            if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Vulkan)
+                                s_VulkanNormalFastGatherKernel = FindSupportedHdrKernel(shader, "EncodeFastQ5Gather");
+                        }
                         if (s_MobileNormalAlignedKernels[0] >= 0)
                         {
                             if (AstcStripConfig.IsMediumQualityEnabled)
@@ -567,17 +572,17 @@ namespace Aperture.Astcenc.Runtime
                         }
                     }
                     if (!useNormalFour && AstcStripConfig.IsFastQualityEnabled &&
-                        SystemInfo.graphicsDeviceType == GraphicsDeviceType.Vulkan && shader.HasKernel("EncodeFastSrgb"))
+                        SystemInfo.graphicsDeviceType == GraphicsDeviceType.Vulkan)
                     {
-                        int srgbKernel = shader.FindKernel("EncodeFastSrgb");
-                        if (shader.IsSupported(srgbKernel))
-                            s_VulkanSrgbFastFourKernel = srgbKernel;
+                        s_VulkanSrgbFastFourKernel = FindSupportedHdrKernel(shader, "EncodeFastSrgb");
                     }
                     if (!useNormalFour && AstcStripConfig.IsFastQualityEnabled &&
                         Application.platform == RuntimePlatform.Android &&
                         (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Vulkan ||
                          SystemInfo.graphicsDeviceType == GraphicsDeviceType.OpenGLES3))
+                    {
                         s_MobileLinearFastFourKernel = FindSupportedHdrKernel(shader, "EncodeFastLinear");
+                    }
                 }
 
                 kernel = s_SpecializedFourKernels[variant, qualityTier];
@@ -744,6 +749,7 @@ namespace Aperture.Astcenc.Runtime
         private static void ResetMobileNormalAlignedKernels()
         {
             s_VulkanNormalGatherKernel = -1;
+            s_VulkanNormalFastGatherKernel = -1;
             s_NormalMipZeroThoroughAlignedKernel = -1;
             s_NormalGeneratedThoroughKernel = -1;
             s_NormalGeneratedThoroughAlignedKernel = -1;
@@ -751,11 +757,23 @@ namespace Aperture.Astcenc.Runtime
                 s_MobileNormalAlignedKernels[tier] = -1;
         }
 
-        private static bool CanGatherNormalFour(ComputeShader shader, Texture source, int kernel, int sourceMip)
+        private static bool CanGatherNormalFour(ComputeShader shader, Texture source, int kernel, int sourceMip, out int gatherKernel)
         {
-            return s_VulkanNormalGatherKernel >= 0 && shader == s_SpecializedFourShaders[1] &&
-                kernel == s_MobileNormalAlignedKernels[1] && sourceMip == 0 &&
-                source is Texture2D && source.graphicsFormat == GraphicsFormat.R8G8B8A8_UNorm;
+            gatherKernel = -1;
+            if (shader != s_SpecializedFourShaders[1] || sourceMip != 0 ||
+                source is not Texture2D || source.graphicsFormat != GraphicsFormat.R8G8B8A8_UNorm)
+                return false;
+            if (kernel == s_MobileNormalAlignedKernels[0] && s_VulkanNormalFastGatherKernel >= 0)
+            {
+                gatherKernel = s_VulkanNormalFastGatherKernel;
+                return true;
+            }
+            if (kernel == s_MobileNormalAlignedKernels[1] && s_VulkanNormalGatherKernel >= 0)
+            {
+                gatherKernel = s_VulkanNormalGatherKernel;
+                return true;
+            }
+            return false;
         }
 
         private static uint ResolveShaderMode(GraphicsFormat sourceFormat, TextureType textureType, out bool isSRGB, out bool isHdr)
@@ -1427,9 +1445,9 @@ namespace Aperture.Astcenc.Runtime
                         blockCountX, blockCountY, blockSize, qualityTier, mode))
                     {
                         int mipEncodeKernel = GetNormalAlignedKernel(shader, kernel, qualityTier, mipW, mipH);
-                        if (CanGatherNormalFour(shader, encodeSrc, mipEncodeKernel, encodeSrcMip))
+                        if (CanGatherNormalFour(shader, encodeSrc, mipEncodeKernel, encodeSrcMip, out int gatherKernel))
                         {
-                            mipEncodeKernel = s_VulkanNormalGatherKernel;
+                            mipEncodeKernel = gatherKernel;
                             shader.SetVector(s_NormalGatherInvSize, new Vector4(1f / mipW, 1f / mipH, 0f, 0f));
                         }
                         shader.SetTexture(mipEncodeKernel, s_PropSourceTex, encodeSrc);
@@ -1797,9 +1815,9 @@ namespace Aperture.Astcenc.Runtime
                 sourceMip == 0 && mipW == 1024 && mipH == 1024 && shader == s_SpecializedFourShaders[1] &&
                 kernel == s_MobileNormalAlignedKernels[2])
                 kernel = s_NormalMipZeroThoroughAlignedKernel;
-            if (CanGatherNormalFour(shader, source, kernel, sourceMip))
+            if (CanGatherNormalFour(shader, source, kernel, sourceMip, out int gatherKernel))
             {
-                kernel = s_VulkanNormalGatherKernel;
+                kernel = gatherKernel;
                 cmd.SetComputeVectorParam(shader, s_NormalGatherInvSize, new Vector4(1f / mipW, 1f / mipH, 0f, 0f));
             }
             var tempRT = new RenderTargetIdentifier(s_PropTempBlocksRT);
@@ -2500,9 +2518,9 @@ namespace Aperture.Astcenc.Runtime
                             blockW, blockH, blockSize, qualityTier, mode))
                         {
                             int mipEncodeKernel = GetNormalAlignedKernel(shader, kernel, qualityTier, mipW, mipH);
-                            if (CanGatherNormalFour(shader, inputTexture, mipEncodeKernel, mip))
+                            if (CanGatherNormalFour(shader, inputTexture, mipEncodeKernel, mip, out int gatherKernel))
                             {
-                                mipEncodeKernel = s_VulkanNormalGatherKernel;
+                                mipEncodeKernel = gatherKernel;
                                 shader.SetVector(s_NormalGatherInvSize, new Vector4(1f / mipW, 1f / mipH, 0f, 0f));
                             }
                             shader.SetTexture(mipEncodeKernel, s_PropSourceTex, inputTexture);
