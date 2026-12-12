@@ -1,4 +1,5 @@
 #pragma only_renderers vulkan gles3
+#pragma use_dxc
 #pragma kernel EncodeFixedWeightMedium TEST_DUAL_MEDIUM CLASSIFY_ALPHA ASTC_HDR_FIXED_MEDIUM_WEIGHT FIXED_TRIALS SKIP_Q12=1e30 SKIP_REFIT=16384 LOCAL_FIXED_DUAL LOCAL_DUAL_ONCE
 
 struct HdrFit

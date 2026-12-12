@@ -9,17 +9,18 @@ float3 AstcFetchHdr4Rgb(uint index)
 }
 
 #if defined(HDR_HALF_SOURCE)
+float3 AstcHdr4RgbToLnsFast(float3 color)
+{
+    float3 v = max(color, 3.0517578125e-5);
+    float3 e = (float3)asuint(v) * (1.0 / 8388608.0) - 112.0;
+    float3 f = frac(e);
+    float3 hump1 = min(min(f * (2048.0 / 3.0) + 1.0, 129.0), 410.6 - f * 409.6);
+    return e * 2048.0 + hump1;
+}
+
 float3 AstcHdr4RgbToLns(float3 color)
 {
-    // This kernel is specialized for a binary16 source clamped to finite RGB.
-    uint3 bits = f32tof16(color);
-#if defined(ENV_LINEAR_HALF)
-    return (float3)(bits << 1u);
-#endif
-    float3 scaled = (float3)((bits & 1023u) << 1u);
-    float3 exponent = (float3)(bits >> 10u);
-    float3 mantissa = min(min(scaled * (4.0 / 3.0), scaled + 128.0), (scaled + 512.0) * (4.0 / 5.0));
-    return (mantissa + exponent * 2048.0 + 1.0) * float3(bits != 0u);
+    return AstcHdr4RgbToLnsFast(color);
 }
 #else
 float3 AstcHdr4RgbToLns(float3 color)
@@ -85,30 +86,38 @@ uint AstcHdr4Q12Weight(uint index, float3 projection, float offset)
     return group * 2u + (reflected - group * 3u) * 4u + (uint)upper;
 }
 
+uint AstcPackQ12Group5(uint a, uint b, uint c, uint d, uint e)
+{
+    uint trits = AstcPack5Trits(a >> 2u, b >> 2u, c >> 2u, d >> 2u, e >> 2u);
+    return (a & 3u) | ((trits & 3u) << 2u)
+         | ((b & 3u) << 4u) | ((trits & 12u) << 4u)
+         | ((c & 3u) << 8u) | ((trits & 16u) << 6u)
+         | ((d & 3u) << 11u) | ((trits & 96u) << 8u)
+         | ((e & 3u) << 15u) | ((trits & 128u) << 10u);
+}
+
+uint4 AstcPackQ12Codes16(uint4 c0, uint4 c1, uint4 c2, uint4 c3)
+{
+    uint g0 = AstcPackQ12Group5(c0.x, c0.y, c0.z, c0.w, c1.x);
+    uint g1 = AstcPackQ12Group5(c1.y, c1.z, c1.w, c2.x, c2.y);
+    uint g2 = AstcPackQ12Group5(c2.z, c2.w, c3.x, c3.y, c3.z);
+    uint tail = c3.w;
+    uint lo = g0 | (g1 << 18u);
+    uint hi = (g1 >> 14u) | (g2 << 4u) | (tail << 22u);
+    return uint4(0u, 0u, reversebits(hi), reversebits(lo));
+}
+
 uint4 AstcPackHdr4Q12Weights(float3 projection, float offset)
 {
-    uint4 weights = 0u;
-    [loop] for (uint group = 0u; group < 3u; ++group)
+    uint4 c0, c1, c2, c3;
+    [unroll] for (uint i = 0u; i < 4u; ++i)
     {
-        uint first = group * 5u;
-        uint a = AstcHdr4Q12Weight(first, projection, offset);
-        uint b = AstcHdr4Q12Weight(first + 1u, projection, offset);
-        uint c = AstcHdr4Q12Weight(first + 2u, projection, offset);
-        uint d = AstcHdr4Q12Weight(first + 3u, projection, offset);
-        uint e = AstcHdr4Q12Weight(first + 4u, projection, offset);
-        uint trits = AstcPack5Trits(a >> 2u, b >> 2u, c >> 2u, d >> 2u, e >> 2u);
-        // Each group has two weight bits per code and 2, 2, 1, 2, 1 trit bits.
-        uint packed = (a & 3u) | ((trits & 3u) << 2u)
-                    | ((b & 3u) << 4u) | ((trits & 12u) << 4u)
-                    | ((c & 3u) << 8u) | ((trits & 16u) << 6u)
-                    | ((d & 3u) << 11u) | ((trits & 96u) << 8u)
-                    | ((e & 3u) << 15u) | ((trits & 128u) << 10u);
-        AstcWriteBits128(weights, group * 18u, 18u, packed);
+        c0[i] = AstcHdr4Q12Weight(i, projection, offset);
+        c1[i] = AstcHdr4Q12Weight(4u + i, projection, offset);
+        c2[i] = AstcHdr4Q12Weight(8u + i, projection, offset);
+        c3[i] = AstcHdr4Q12Weight(12u + i, projection, offset);
     }
-    uint last = AstcHdr4Q12Weight(15u, projection, offset);
-    uint trit = AstcPack5Trits(last >> 2u, 0u, 0u, 0u, 0u);
-    AstcWriteBits128(weights, 54u, 4u, (last & 3u) | ((trit & 3u) << 2u));
-    return AstcReverse128(weights);
+    return AstcPackQ12Codes16(c0, c1, c2, c3);
 }
 
 // Select the most precise CEM 11 delta representation that can hold the rounded endpoints.
@@ -118,8 +127,8 @@ bool AstcHdr4FindDelta(float3 low, float3 high, out uint major, out uint mode, o
     major = mode = shift = slopeBits = 0u;
     baseCode = spanCode = 0;
     colorCode = slopeCode = 0;
-    int3 e0 = (int3)min(floor(low * (1.0 / 16.0) + 0.5), 4095.0);
-    int3 e1 = (int3)min(floor(high * (1.0 / 16.0) + 0.5), 4095.0);
+    int3 e0 = (int3)min(low * (1.0 / 16.0) + 0.5, 4095.0);
+    int3 e1 = (int3)min(high * (1.0 / 16.0) + 0.5, 4095.0);
     if (max(e1.r, max(e1.g, e1.b)) < max(e0.r, max(e0.g, e0.b)))
         return false;
     major = (e1.g >= max(e1.r, e1.b)) ? 1u : (e1.b > max(e1.r, e1.g)) ? 2u : 0u;
@@ -216,7 +225,7 @@ void AstcHdr4QuantizeQ256(float3 low, float3 high, out float3 decodedLow, out fl
     uint major, mode, shift, slopeBits;
     int baseCode, spanCode;
     int2 colorCode, slopeCode;
-    if (!AstcHdr4FindDelta(low, high, major, mode, shift, baseCode, colorCode, spanCode, slopeCode, slopeBits))
+    [branch] if (!AstcHdr4FindDelta(low, high, major, mode, shift, baseCode, colorCode, spanCode, slopeCode, slopeBits))
         return;
 
     int3 reconstructedHigh = baseCode - int3(0, colorCode);
@@ -261,7 +270,7 @@ void AstcHdr4QuantizeQ192(float3 low, float3 high, out float3 decodedLow, out fl
     uint major, mode, shift, slopeBits;
     int baseCode, spanCode;
     int2 colorCode, slopeCode;
-    if (!AstcHdr4FindDelta(low, high, major, mode, shift, baseCode, colorCode, spanCode, slopeCode, slopeBits))
+    [branch] if (!AstcHdr4FindDelta(low, high, major, mode, shift, baseCode, colorCode, spanCode, slopeCode, slopeBits))
     {
     const float3 reciprocal = float3(1.0 / 256.0, 1.0 / 256.0, 1.0 / 512.0);
     const float3 limit = float3(255.0, 255.0, 127.0);
@@ -317,7 +326,7 @@ void AstcHdr4QuantizeQ192(float3 low, float3 high, out float3 decodedLow, out fl
     uint major, mode, shift, slopeBits;
     int baseCode, spanCode;
     int2 colorCode, slopeCode;
-    if (!AstcHdr4FindDelta(low, high, major, mode, shift, baseCode, colorCode, spanCode, slopeCode, slopeBits))
+    [branch] if (!AstcHdr4FindDelta(low, high, major, mode, shift, baseCode, colorCode, spanCode, slopeCode, slopeBits))
         return;
 
     uint slopeMask = (1u << slopeBits) - 1u;
@@ -471,25 +480,37 @@ uint4 AstcPackHdr4SparseQ32(float3 projection, float offset)
 // residual a separate channel can remove after fitting the shared plane.
 bool AstcFastWideDualChannel(float3 variance, float3 covariance, out uint separateChannel)
 {
-    float bestResidual = max(1.0, dot(variance, 1.0)) * 0.10;
+    float bestResidual = max(1.0, variance.r + variance.g + variance.b) * 0.10;
     separateChannel = 3u;
-    [unroll] for (uint candidate = 0u; candidate < 3u; ++candidate)
     {
-        uint first = candidate == 0u ? 1u : 0u;
-        uint second = candidate == 2u ? 1u : 2u;
-        uint leader = variance[first] >= variance[second] ? first : second;
-        uint partner = first + second - leader;
-        float inverse = rcp(max(1.0, variance[leader]));
-        float sharedCovariance = covariance[candidate];
-        float separateCovariance = covariance[3u - candidate - leader];
-        float sharedResidual = max(0.0, variance[partner] - sharedCovariance * sharedCovariance * inverse);
-        float separateResidual = max(0.0, variance[candidate] - separateCovariance * separateCovariance * inverse);
-        float improvement = separateResidual - sharedResidual;
-        if (improvement > bestResidual)
-        {
-            bestResidual = improvement;
-            separateChannel = candidate;
-        }
+        bool gLead = variance.g >= variance.b;
+        float vLead = gLead ? variance.g : variance.b;
+        float vPart = gLead ? variance.b : variance.g;
+        float inv = rcp(max(1.0, vLead));
+        float sepCov = gLead ? covariance.b : covariance.g;
+        float imp = max(0.0, variance.r - sepCov * sepCov * inv) -
+                    max(0.0, vPart - covariance.r * covariance.r * inv);
+        if (imp > bestResidual) { bestResidual = imp; separateChannel = 0u; }
+    }
+    {
+        bool rLead = variance.r >= variance.b;
+        float vLead = rLead ? variance.r : variance.b;
+        float vPart = rLead ? variance.b : variance.r;
+        float inv = rcp(max(1.0, vLead));
+        float sepCov = rLead ? covariance.b : covariance.r;
+        float imp = max(0.0, variance.g - sepCov * sepCov * inv) -
+                    max(0.0, vPart - covariance.g * covariance.g * inv);
+        if (imp > bestResidual) { bestResidual = imp; separateChannel = 1u; }
+    }
+    {
+        bool rLead = variance.r >= variance.g;
+        float vLead = rLead ? variance.r : variance.g;
+        float vPart = rLead ? variance.g : variance.r;
+        float inv = rcp(max(1.0, vLead));
+        float sepCov = rLead ? covariance.g : covariance.r;
+        float imp = max(0.0, variance.b - sepCov * sepCov * inv) -
+                    max(0.0, vPart - covariance.b * covariance.b * inv);
+        if (imp > bestResidual) { bestResidual = imp; separateChannel = 2u; }
     }
     return separateChannel < 3u;
 }
@@ -836,9 +857,11 @@ uint4 AstcAssembleHdr4Rgb(float3 sumLns, float3 minLns, float3 maxLns
             block = AstcPackHdr4Q12Weights(projection, offset);
             block.x |= 0x251u;
         }
-        block.x |= 11u << 13u;
-        [unroll] for (uint c = 0u; c < 6u; ++c)
-            AstcWriteBits128(block, 17u + 8u * c, 8u, g_AstcHdrWork[c].x);
+        uint a = g_AstcHdrWork[0].x, b = g_AstcHdrWork[1].x, c = g_AstcHdrWork[2].x;
+        uint d = g_AstcHdrWork[3].x, e = g_AstcHdrWork[4].x, f = g_AstcHdrWork[5].x;
+        block.x |= (11u << 13u) | (a << 17u) | (b << 25u);
+        block.y = (b >> 7u) | (c << 1u) | (d << 9u) | (e << 17u) | (f << 25u);
+        block.z |= f >> 7u;
         return block;
     }
 
@@ -1021,6 +1044,686 @@ void LoadHdrEnvironmentGather(uint2 basePixel, out float4 pixels[16])
     }
 }
 #endif
+#if (defined(ENV_SINGLE_ENTRY) || defined(ENV_MIXED_ENTRY)) && defined(ENV_ANALYTIC_LUMA) && defined(ENV_ANALYTIC_RANK) && defined(FAST_PAIR_LOAD) && defined(ASTC_DUAL_QUEUE_PRIMARY) && !defined(HDR_LIGHTMAP)
+void AstcPackHdrRgbDeltaReg(uint majcomp, uint modeval, uint a, uint b0, uint b1, uint c, uint d0, uint d1,
+    out uint3 epLo, out uint3 epHi)
+{
+    uint ohmod = 1u << modeval;
+    uint bit0 = ((ohmod & 0xA4u) != 0u ? (a >> 9u) : (b0 >> 6u)) & 1u;
+    uint bit1 = ((ohmod & 0xA0u) != 0u ? (a >> 10u) : ((ohmod & 0x04u) != 0u ? (c >> 6u) : (b1 >> 6u))) & 1u;
+    uint bit2 = ((ohmod & 0x05u) != 0u ? (d0 >> 6u) : ((ohmod & 0x12u) != 0u ? (b0 >> 7u) : ((ohmod & 0x08u) != 0u ? (a >> 9u) : ((ohmod & 0x20u) != 0u ? (c >> 7u) : (a >> 11u))))) & 1u;
+    uint bit3 = ((ohmod & 0x05u) != 0u ? (d1 >> 6u) : ((ohmod & 0x12u) != 0u ? (b1 >> 7u) : (c >> 6u))) & 1u;
+    uint bit4 = ((ohmod & 0x50u) != 0u ? (a >> 9u) : (d0 >> 5u)) & 1u;
+    uint bit5 = ((ohmod & 0x50u) != 0u ? (a >> 10u) : (d1 >> 5u)) & 1u;
+    uint v0 = a & 0xFFu;
+    uint v1 = ((modeval & 1u) << 7u) | (((a >> 8u) & 1u) << 6u) | (c & 0x3Fu);
+    uint v2 = (((modeval >> 1u) & 1u) << 7u) | (bit0 << 6u) | (b0 & 0x3Fu);
+    uint v3 = (((modeval >> 2u) & 1u) << 7u) | (bit1 << 6u) | (b1 & 0x3Fu);
+    uint v4 = ((majcomp & 1u) << 7u) | (bit2 << 6u) | (bit4 << 5u) | (d0 & 0x1Fu);
+    uint v5 = (((majcomp >> 1u) & 1u) << 7u) | (bit3 << 6u) | (bit5 << 5u) | (d1 & 0x1Fu);
+    epLo = uint3(v0, v2, v4);
+    epHi = uint3(v1, v3, v5);
+}
+
+void AstcHdr4QuantizeQ256Reg(float3 low, float3 high, out float3 decodedLow, out float3 decodedHigh,
+    out uint3 epLo, out uint3 epHi)
+{
+    uint major, mode, shift, slopeBits;
+    int baseCode, spanCode;
+    int2 colorCode, slopeCode;
+    [branch] if (AstcHdr4FindDelta(low, high, major, mode, shift, baseCode, colorCode, spanCode, slopeCode, slopeBits))
+    {
+        int3 reconstructedHigh = baseCode - int3(0, colorCode);
+        int3 reconstructedLow = reconstructedHigh - spanCode - int3(0, slopeCode);
+        int stepLns = (int)(16u << shift);
+        float3 candidateLow = (float3)clamp(reconstructedLow * stepLns, 0, 65520);
+        float3 candidateHigh = (float3)clamp(reconstructedHigh * stepLns, 0, 65520);
+        decodedLow = major == 0u ? candidateLow : major == 1u ? candidateLow.grb : candidateLow.bgr;
+        decodedHigh = major == 0u ? candidateHigh : major == 1u ? candidateHigh.grb : candidateHigh.bgr;
+        uint slopeMask = (1u << slopeBits) - 1u;
+        AstcPackHdrRgbDeltaReg(major, mode, (uint)baseCode, (uint)colorCode.x, (uint)colorCode.y,
+            (uint)spanCode, (uint)slopeCode.x & slopeMask, (uint)slopeCode.y & slopeMask, epLo, epHi);
+    }
+    else
+    {
+        uint3 directLow = (uint3)min(low * float3(1.0 / 256.0, 1.0 / 256.0, 1.0 / 512.0) + 0.5,
+            float3(255.0, 255.0, 127.0));
+        uint3 directHigh = (uint3)min(high * float3(1.0 / 256.0, 1.0 / 256.0, 1.0 / 512.0) + 0.5,
+            float3(255.0, 255.0, 127.0));
+        decodedLow = (float3)(directLow << uint3(8u, 8u, 9u));
+        decodedHigh = (float3)(directHigh << uint3(8u, 8u, 9u));
+        epLo = uint3(directLow.r, directLow.g, directLow.b | 128u);
+        epHi = uint3(directHigh.r, directHigh.g, directHigh.b | 128u);
+    }
+}
+
+#if defined(FAST_HDR_ULTRA) && defined(ENV_MIXED_ENTRY)
+void AstcHdr4QuantizeQ256LumaFast(float3 low, float3 high, out float d0, out float d1,
+    out uint3 epLo, out uint3 epHi)
+{
+    int3 e0 = (int3)min(low * (1.0 / 16.0) + 0.5, 4095.0);
+    int3 e1 = (int3)min(high * (1.0 / 16.0) + 0.5, 4095.0);
+    uint major = (e1.g >= max(e1.r, e1.b)) ? 1u : (e1.b > max(e1.r, e1.g)) ? 2u : 0u;
+    int3 ea = major == 0u ? e0 : major == 1u ? e0.grb : e0.bgr;
+    int3 eb = major == 0u ? e1 : major == 1u ? e1.grb : e1.bgr;
+    int base = eb.r;
+    int2 colorDelta = base - eb.gb;
+    int span = base - ea.r;
+    int2 slope = (ea.r - ea.gb) - colorDelta;
+    int colorMax = max(colorDelta.x, colorDelta.y);
+    int slopeMin = min(slope.x, slope.y);
+    int slopeMax = max(slope.x, slope.y);
+    bool validOrder = max(e1.r, max(e1.g, e1.b)) >= max(e0.r, max(e0.g, e0.b)) && span >= 0;
+    bool use4 = validOrder && colorMax <= 510 && span <= 126 && slopeMin >= -33 && slopeMax <= 30;
+    bool use2 = validOrder && !use4 && colorMax <= 253 && span <= 509 && slopeMin >= -258 && slopeMax <= 253;
+    [branch] if (use4 || use2)
+    {
+        uint shift = use4 ? 1u : 2u;
+        int rounding = use4 ? 1 : 2;
+        int baseCode = min(use4 ? 2047 : 1023, (base + rounding) >> (int)shift);
+        int2 colorCode = (colorDelta + rounding) >> (int)shift;
+        int spanCode = (span + rounding) >> (int)shift;
+        int2 slopeCode = (slope + rounding) >> (int)shift;
+
+        int3 re1 = clamp(int3(baseCode, baseCode - colorCode.x, baseCode - colorCode.y) << shift, 0, 4095);
+        int3 re0 = clamp(int3(baseCode - spanCode, baseCode - colorCode.x - spanCode - slopeCode.x,
+            baseCode - colorCode.y - spanCode - slopeCode.y) << shift, 0, 4095);
+        d0 = (float)(re0.x + re0.y + re0.z) * 16.0;
+        d1 = (float)(re1.x + re1.y + re1.z) * 16.0;
+
+        uint a = (uint)baseCode, b0 = (uint)colorCode.x, b1 = (uint)colorCode.y;
+        uint c = (uint)spanCode, d0u = (uint)slopeCode.x, d1u = (uint)slopeCode.y;
+        epLo = uint3(
+            a & 255u,
+            use4 ? (b0 & 127u) : (128u | ((a >> 3u) & 64u) | (b0 & 63u)),
+            ((major & 1u) << 7u) | (use4 ? (((b0 >> 1u) & 64u) | ((a >> 4u) & 32u) | (d0u & 31u)) : (d0u & 127u)));
+        epHi = uint3(
+            ((a >> 2u) & 64u) | (c & 63u),
+            use4 ? (128u | (b1 & 127u)) : ((c & 64u) | (b1 & 63u)),
+            ((major << 6u) & 128u) | (use4 ? (((b1 >> 1u) & 64u) | ((a >> 5u) & 32u) | (d1u & 31u)) : (d1u & 127u)));
+    }
+    else
+    {
+        uint3 directLow = (uint3)min(low * float3(1.0 / 256.0, 1.0 / 256.0, 1.0 / 512.0) + 0.5,
+            float3(255.0, 255.0, 127.0));
+        uint3 directHigh = (uint3)min(high * float3(1.0 / 256.0, 1.0 / 256.0, 1.0 / 512.0) + 0.5,
+            float3(255.0, 255.0, 127.0));
+        float3 decodedLow = (float3)(directLow << uint3(8u, 8u, 9u));
+        float3 decodedHigh = (float3)(directHigh << uint3(8u, 8u, 9u));
+        d0 = decodedLow.r + decodedLow.g + decodedLow.b;
+        d1 = decodedHigh.r + decodedHigh.g + decodedHigh.b;
+        epLo = uint3(directLow.r, directLow.g, directLow.b | 128u);
+        epHi = uint3(directHigh.r, directHigh.g, directHigh.b | 128u);
+    }
+}
+#endif
+
+#if defined(ENV_SINGLE_ENTRY)
+void AstcHdr4QuantizeQ192Luma(float3 low, float3 high, out float d0, out float d1,
+    out uint3 codeLow, out uint3 codeHigh)
+{
+#if defined(FAST_HDR_ULTRA)
+    int3 e0 = (int3)min(low * (1.0 / 16.0) + 0.5, 4095.0);
+    int3 e1 = (int3)min(high * (1.0 / 16.0) + 0.5, 4095.0);
+    uint major = (e1.g >= max(e1.r, e1.b)) ? 1u : (e1.b > max(e1.r, e1.g)) ? 2u : 0u;
+    int3 ea = major == 0u ? e0 : major == 1u ? e0.grb : e0.bgr;
+    int3 eb = major == 0u ? e1 : major == 1u ? e1.grb : e1.bgr;
+    int base = eb.r;
+    int2 colorDelta = base - eb.gb;
+    int span = base - ea.r;
+    int2 slope = (ea.r - ea.gb) - colorDelta;
+    int colorMax = max(colorDelta.x, colorDelta.y);
+    int slopeMin = min(slope.x, slope.y);
+    int slopeMax = max(slope.x, slope.y);
+    bool validOrder = max(e1.r, max(e1.g, e1.b)) >= max(e0.r, max(e0.g, e0.b)) && span >= 0;
+    bool use5 = validOrder && colorMax <= 126 && span <= 510 && slopeMin >= -65 && slopeMax <= 62;
+    bool use2 = validOrder && !use5 && colorMax <= 253 && span <= 509 && slopeMin >= -258 && slopeMax <= 253;
+    [branch] if (!(use5 || use2))
+    {
+        const float3 reciprocal = float3(1.0 / 256.0, 1.0 / 256.0, 1.0 / 512.0);
+        const float3 limit = float3(255.0, 255.0, 127.0);
+        uint3 directLow = (uint3)min(low * reciprocal + 0.5, limit);
+        uint3 directHigh = (uint3)min(high * reciprocal + 0.5, limit);
+        uint3 quantizedLow, quantizedHigh;
+        codeLow = AstcHdr4EncodeQ192(directLow | uint3(0u, 0u, 128u), quantizedLow);
+        codeHigh = AstcHdr4EncodeQ192(directHigh | uint3(0u, 0u, 128u), quantizedHigh);
+        float3 decodedLow = (float3)((quantizedLow & uint3(255u, 255u, 127u)) << uint3(8u, 8u, 9u));
+        float3 decodedHigh = (float3)((quantizedHigh & uint3(255u, 255u, 127u)) << uint3(8u, 8u, 9u));
+        d0 = decodedLow.r + decodedLow.g + decodedLow.b;
+        d1 = decodedHigh.r + decodedHigh.g + decodedHigh.b;
+        return;
+    }
+
+    uint shift = use5 ? 1u : 2u;
+    int rounding = use5 ? 1 : 2;
+    int baseCode = min(use5 ? 2047 : 1023, (base + rounding) >> (int)shift);
+    int2 colorCode = (colorDelta + rounding) >> (int)shift;
+    int spanCode = (span + rounding) >> (int)shift;
+    int2 slopeCode = (slope + rounding) >> (int)shift;
+
+    uint a = (uint)baseCode, b0 = (uint)colorCode.x, b1 = (uint)colorCode.y;
+    uint c = (uint)spanCode, d0u = (uint)slopeCode.x, d1u = (uint)slopeCode.y;
+    uint3 packedLow = uint3(
+        a & 255u,
+        (use5 ? 0u : 128u) | ((a >> 3u) & 64u) | (b0 & 63u),
+        ((major & 1u) << 7u) | (use5 ? (((c >> 1u) & 64u) | (d0u & 63u)) : (d0u & 127u)));
+    uint3 packedHigh = uint3(
+        (use5 ? 128u : 0u) | ((a >> 2u) & 64u) | (c & 63u),
+        (use5 ? (128u | ((a >> 4u) & 64u)) : (c & 64u)) | (b1 & 63u),
+        ((major << 6u) & 128u) | (use5 ? ((c & 64u) | (d1u & 63u)) : (d1u & 127u)));
+
+    uint3 quantizedLow, quantizedHigh;
+    codeLow = AstcHdr4EncodeQ192(packedLow, quantizedLow);
+    codeHigh = AstcHdr4EncodeQ192(packedHigh, quantizedHigh);
+    int qa = (baseCode & ~3) | (int)(quantizedLow.x & 3u);
+    int qc = (spanCode & ~3) | (int)(quantizedHigh.x & 3u);
+    int qb0 = (colorCode.x & ~3) | (int)(quantizedLow.y & 3u);
+    int qb1 = (colorCode.y & ~3) | (int)(quantizedHigh.y & 3u);
+    int qd0 = (slopeCode.x & ~3) | (int)(quantizedLow.z & 3u);
+    int qd1 = (slopeCode.y & ~3) | (int)(quantizedHigh.z & 3u);
+    int3 re1 = clamp(int3(qa, qa - qb0, qa - qb1) << shift, 0, 4095);
+    int3 re0 = clamp(int3(qa - qc, qa - qb0 - qc - qd0, qa - qb1 - qc - qd1) << shift, 0, 4095);
+    d0 = (float)(re0.x + re0.y + re0.z) * 16.0;
+    d1 = (float)(re1.x + re1.y + re1.z) * 16.0;
+#else
+    uint major, mode, shift, slopeBits;
+    int baseCode, spanCode;
+    int2 colorCode, slopeCode;
+    [branch] if (!AstcHdr4FindDelta(low, high, major, mode, shift, baseCode, colorCode, spanCode, slopeCode, slopeBits))
+    {
+        const float3 reciprocal = float3(1.0 / 256.0, 1.0 / 256.0, 1.0 / 512.0);
+        const float3 limit = float3(255.0, 255.0, 127.0);
+        uint3 directLow = (uint3)min(low * reciprocal + 0.5, limit);
+        uint3 directHigh = (uint3)min(high * reciprocal + 0.5, limit);
+        uint3 quantizedLow, quantizedHigh;
+        codeLow = AstcHdr4EncodeQ192(directLow | uint3(0u, 0u, 128u), quantizedLow);
+        codeHigh = AstcHdr4EncodeQ192(directHigh | uint3(0u, 0u, 128u), quantizedHigh);
+        float3 decodedLow = (float3)((quantizedLow & uint3(255u, 255u, 127u)) << uint3(8u, 8u, 9u));
+        float3 decodedHigh = (float3)((quantizedHigh & uint3(255u, 255u, 127u)) << uint3(8u, 8u, 9u));
+        d0 = decodedLow.r + decodedLow.g + decodedLow.b;
+        d1 = decodedHigh.r + decodedHigh.g + decodedHigh.b;
+        return;
+    }
+
+    uint slopeMask = (1u << slopeBits) - 1u;
+    uint3 packedLow, packedHigh, quantizedLow, quantizedHigh;
+    AstcPackHdrRgbDeltaReg(major, mode, (uint)baseCode, (uint)colorCode.x, (uint)colorCode.y,
+        (uint)spanCode, (uint)slopeCode.x & slopeMask, (uint)slopeCode.y & slopeMask, packedLow, packedHigh);
+    codeLow = AstcHdr4EncodeQ192(packedLow, quantizedLow);
+    codeHigh = AstcHdr4EncodeQ192(packedHigh, quantizedHigh);
+    int qa = (baseCode & ~3) | (int)(quantizedLow.x & 3u);
+    int qc = (spanCode & ~3) | (int)(quantizedHigh.x & 3u);
+    int qb0 = (colorCode.x & ~3) | (int)(quantizedLow.y & 3u);
+    int qb1 = (colorCode.y & ~3) | (int)(quantizedHigh.y & 3u);
+    int qd0 = (slopeCode.x & ~3) | (int)(quantizedLow.z & 3u);
+    int qd1 = (slopeCode.y & ~3) | (int)(quantizedHigh.z & 3u);
+    int3 e1 = clamp(int3(qa, qa - qb0, qa - qb1) << shift, 0, 4095);
+    int3 e0 = clamp(int3(qa - qc, qa - qb0 - qc - qd0, qa - qb1 - qc - qd1) << shift, 0, 4095);
+    d0 = (float)(e0.x + e0.y + e0.z) * 16.0;
+    d1 = (float)(e1.x + e1.y + e1.z) * 16.0;
+#endif
+}
+
+uint AstcPackQ16QuadBits(float4 du4, float lumaScale, float lumaBias)
+{
+#if defined(FAST_HDR_ULTRA)
+    uint4 rank = (uint4)(saturate(du4 * lumaScale + lumaBias) * 15.0 + 0.5);
+#else
+    float4 t = saturate(du4 * lumaScale + lumaBias);
+    uint4 upper = (uint4)(t >= 0.5);
+    float4 folded = min(t, 1.0 - t);
+    uint4 rank = min((uint4)(folded * 15.2 + 0.56), 7u) ^ (upper * 15u);
+#endif
+    return rank.w | (rank.z << 4u) | (rank.x << 16u) | (rank.y << 20u);
+}
+#else
+uint4 AstcQuantizeQ12UnitQuad(float4 t)
+{
+    uint4 upper = (uint4)(t >= 0.5);
+    float4 folded = min(t, 1.0 - t);
+    uint4 reflected = min((uint4)(folded * (64.0 / 5.75) + (3.25 / 5.75)), 5u);
+    return reflected * 4u - (uint4)(reflected >= 3u) * 10u + upper;
+}
+#endif
+
+SamplerState sampler_AstcSourceTex;
+
+float AstcEnvMin4(float4 v)
+{
+    float2 m = min(v.xy, v.zw);
+    return min(m.x, m.y);
+}
+
+float AstcEnvMax4(float4 v)
+{
+    float2 m = max(v.xy, v.zw);
+    return max(m.x, m.y);
+}
+
+float4 AstcEnvLns4(float4 c)
+{
+    float4 e0 = (float4)asuint(max(c, 3.0517578125e-5)) * (1.0 / 8388608.0);
+    float4 f = frac(e0);
+#if defined(FAST_HDR_ULTRA)
+    return f * (489.2870 - f * 521.2774) + (e0 * 2048.0 - 229350.8853);
+#else
+    float4 hump1 = min(min(f * (2048.0 / 3.0) - 229375.0, -229247.0),
+        -228965.4 - f * 409.6);
+    return e0 * 2048.0 + hump1;
+#endif
+}
+
+#if defined(FAST_HDR_ULTRA) && defined(ENV_SINGLE_ENTRY)
+float4 AstcEnvLinearSum3(float4 r, float4 g, float4 b, float bias)
+{
+    uint4 s = asuint(max(r, 3.0517578125e-5)) + asuint(max(g, 3.0517578125e-5)) + asuint(max(b, 3.0517578125e-5));
+    return (float4)s * (1.0 / 4096.0) - bias;
+}
+#endif
+
+#if defined(ENV_SINGLE_ENTRY)
+#if !defined(FAST_HDR_ULTRA)
+float4 AstcAccumOneQuadLns(float4 r, float4 g, float4 b, float3 refColor,
+    inout float3 sumD, inout float3 sumSq, inout float3 lumaCross, inout float lumaSquare)
+{
+    float4 dr = r - refColor.r;
+    float4 dg = g - refColor.g;
+    float4 db = b - refColor.b;
+    float4 du = dr + dg + db;
+    sumD += float3(dot(dr, 1.0), dot(dg, 1.0), dot(db, 1.0));
+    sumSq += float3(dot(dr, dr), dot(dg, dg), dot(db, db));
+    lumaCross += float3(dot(dr, du), dot(dg, du), dot(db, du));
+    lumaSquare += dot(du, du);
+    return du;
+}
+#endif
+
+uint4 AstcEncodeHdrFast4x4(uint2 basePixel, uint lane)
+{
+    float2 invSize = rcp(float2(_AstcSrcWidth, _AstcSrcHeight));
+    float2 uv0 = float2(basePixel + uint2(1u, 1u)) * invSize;
+    float2 uv1 = uv0 + float2(2.0 * invSize.x, 0.0);
+    float2 uv2 = uv0 + float2(0.0, 2.0 * invSize.y);
+    float2 uv3 = uv0 + 2.0 * invSize;
+
+    float4 r0 = _AstcSourceTex.GatherRed(sampler_AstcSourceTex, uv0);
+    float4 r1 = _AstcSourceTex.GatherRed(sampler_AstcSourceTex, uv1);
+    float4 r2 = _AstcSourceTex.GatherRed(sampler_AstcSourceTex, uv2);
+    float4 r3 = _AstcSourceTex.GatherRed(sampler_AstcSourceTex, uv3);
+    float4 g0 = _AstcSourceTex.GatherGreen(sampler_AstcSourceTex, uv0);
+    float4 g1 = _AstcSourceTex.GatherGreen(sampler_AstcSourceTex, uv1);
+    float4 g2 = _AstcSourceTex.GatherGreen(sampler_AstcSourceTex, uv2);
+    float4 g3 = _AstcSourceTex.GatherGreen(sampler_AstcSourceTex, uv3);
+    float4 b0 = _AstcSourceTex.GatherBlue(sampler_AstcSourceTex, uv0);
+    float4 b1 = _AstcSourceTex.GatherBlue(sampler_AstcSourceTex, uv1);
+    float4 b2 = _AstcSourceTex.GatherBlue(sampler_AstcSourceTex, uv2);
+    float4 b3 = _AstcSourceTex.GatherBlue(sampler_AstcSourceTex, uv3);
+
+#if defined(FAST_HDR_ULTRA)
+    float4 a0 = _AstcSourceTex.GatherAlpha(sampler_AstcSourceTex, uv0);
+    float4 a1 = _AstcSourceTex.GatherAlpha(sampler_AstcSourceTex, uv1);
+    float4 a2 = _AstcSourceTex.GatherAlpha(sampler_AstcSourceTex, uv2);
+    float4 a3 = _AstcSourceTex.GatherAlpha(sampler_AstcSourceTex, uv3);
+    float a0w = a0.w;
+    float minA = AstcEnvMin4(min(min(a0, a1), min(a2, a3)));
+    float maxA = AstcEnvMax4(max(max(a0, a1), max(a2, a3)));
+    bool opaque = (minA >= 0.999 && maxA <= 1.001);
+#else
+    bool opaque = true;
+    float minA = 1.0, maxA = 1.0, a0w = 1.0;
+    if (_AstcMode != ASTC_MODE_HDR_RGB)
+    {
+        float4 a0 = _AstcSourceTex.GatherAlpha(sampler_AstcSourceTex, uv0);
+        float4 a1 = _AstcSourceTex.GatherAlpha(sampler_AstcSourceTex, uv1);
+        float4 a2 = _AstcSourceTex.GatherAlpha(sampler_AstcSourceTex, uv2);
+        float4 a3 = _AstcSourceTex.GatherAlpha(sampler_AstcSourceTex, uv3);
+        a0w = a0.w;
+        minA = AstcEnvMin4(min(min(a0, a1), min(a2, a3)));
+        maxA = AstcEnvMax4(max(max(a0, a1), max(a2, a3)));
+        opaque = (minA >= 0.999 && maxA <= 1.001);
+    }
+#endif
+
+    float3 minRaw = float3(
+        AstcEnvMin4(min(min(r0, r1), min(r2, r3))),
+        AstcEnvMin4(min(min(g0, g1), min(g2, g3))),
+        AstcEnvMin4(min(min(b0, b1), min(b2, b3))));
+    float3 maxRaw = float3(
+        AstcEnvMax4(max(max(r0, r1), max(r2, r3))),
+        AstcEnvMax4(max(max(g0, g1), max(g2, g3))),
+        AstcEnvMax4(max(max(b0, b1), max(b2, b3))));
+    uint3 minU = asuint(max(minRaw, 3.0517578125e-5));
+    uint3 maxU = asuint(max(maxRaw, 3.0517578125e-5));
+    uint3 spanU = maxU - minU;
+
+    float alphaTol = max(abs(maxA) * 1e-4, 1e-5);
+    [branch] if (all(spanU <= 1024u) && (opaque || (maxA - minA) <= alphaTol))
+    {
+        float4 firstColor = clamp(float4(r0.w, g0.w, b0.w, a0w), 0.0, 65504.0);
+        return AstcEncodeVoidExtentHDR(uint4(AstcFloatToHalfU16(firstColor.r),
+            AstcFloatToHalfU16(firstColor.g), AstcFloatToHalfU16(firstColor.b),
+            opaque ? 0x3C00u : AstcFloatToHalfU16(firstColor.a)));
+    }
+    if (!opaque)
+    {
+        g_AstcDualChannel = 4u;
+        return 0u;
+    }
+
+#if defined(FAST_HDR_ULTRA)
+    float4 r01 = AstcEnvLns4(float4(r0.wy, r1.wy));
+    float4 g01 = AstcEnvLns4(float4(g0.wy, g1.wy));
+    float4 b01 = AstcEnvLns4(float4(b0.wy, b1.wy));
+    float4 r23 = AstcEnvLns4(float4(r2.wy, r3.wy));
+    float4 g23 = AstcEnvLns4(float4(g2.wy, g3.wy));
+    float4 b23 = AstcEnvLns4(float4(b2.wy, b3.wy));
+    float3 referenceColor = float3(r01.x, g01.x, b01.x);
+    float refLuma3 = referenceColor.r + referenceColor.g + referenceColor.b;
+    float4 dr01 = r01 - referenceColor.r; float4 dg01 = g01 - referenceColor.g; float4 db01 = b01 - referenceColor.b;
+    float4 dr23 = r23 - referenceColor.r; float4 dg23 = g23 - referenceColor.g; float4 db23 = b23 - referenceColor.b;
+    float4 du01_wy = dr01 + dg01 + db01;
+    float4 du23_wy = dr23 + dg23 + db23;
+    float3 sumD = float3(dot(dr01, 1.0) + dot(dr23, 1.0), dot(dg01, 1.0) + dot(dg23, 1.0), dot(db01, 1.0) + dot(db23, 1.0));
+    float3 lumaCross = float3(dot(dr01, du01_wy) + dot(dr23, du23_wy), dot(dg01, du01_wy) + dot(dg23, du23_wy), dot(db01, du01_wy) + dot(db23, du23_wy));
+    float lumaSquare = dot(du01_wy, du01_wy) + dot(du23_wy, du23_wy);
+    float linBias = 3.0 * 229288.5 + refLuma3;
+    float4 du01_xz = AstcEnvLinearSum3(float4(r0.xz, r1.xz), float4(g0.xz, g1.xz), float4(b0.xz, b1.xz), linBias);
+    float4 du23_xz = AstcEnvLinearSum3(float4(r2.xz, r3.xz), float4(g2.xz, g3.xz), float4(b2.xz, b3.xz), linBias);
+    float4 du0 = float4(du01_xz.x, du01_wy.y, du01_xz.y, du01_wy.x);
+    float4 du1 = float4(du01_xz.z, du01_wy.w, du01_xz.w, du01_wy.z);
+    float4 du2 = float4(du23_xz.x, du23_wy.y, du23_xz.y, du23_wy.x);
+    float4 du3 = float4(du23_xz.z, du23_wy.w, du23_xz.w, du23_wy.z);
+    float3 mean = referenceColor + sumD * (1.0 / 8.0);
+    float centerShift3 = (sumD.r + sumD.g + sumD.b) * (1.0 / 8.0);
+    float variance9 = lumaSquare - (8.0 * centerShift3) * centerShift3;
+    float3 cov3 = lumaCross - sumD * centerShift3;
+    float3 slope3 = cov3 / max(variance9, 9.0);
+    float minDu3 = AstcEnvMin4(min(min(du01_wy, du01_xz), min(du23_wy, du23_xz)));
+    float maxDu3 = AstcEnvMax4(max(max(du01_wy, du01_xz), max(du23_wy, du23_xz)));
+#else
+    r0 = AstcEnvLns4(r0); g0 = AstcEnvLns4(g0); b0 = AstcEnvLns4(b0);
+    float3 referenceColor = float3(r0.w, g0.w, b0.w);
+    float refLuma3 = referenceColor.r + referenceColor.g + referenceColor.b;
+    float3 sumD = 0.0, lumaCross = 0.0;
+    float lumaSquare = 0.0;
+    float3 sumSq = 0.0;
+    float4 du0 = AstcAccumOneQuadLns(r0, g0, b0, referenceColor, sumD, sumSq, lumaCross, lumaSquare);
+    float4 du1 = AstcAccumOneQuadLns(AstcEnvLns4(r1), AstcEnvLns4(g1), AstcEnvLns4(b1), referenceColor, sumD, sumSq, lumaCross, lumaSquare);
+    float4 du2 = AstcAccumOneQuadLns(AstcEnvLns4(r2), AstcEnvLns4(g2), AstcEnvLns4(b2), referenceColor, sumD, sumSq, lumaCross, lumaSquare);
+    float4 du3 = AstcAccumOneQuadLns(AstcEnvLns4(r3), AstcEnvLns4(g3), AstcEnvLns4(b3), referenceColor, sumD, sumSq, lumaCross, lumaSquare);
+    float3 mean = referenceColor + sumD * (1.0 / 16.0);
+    float centerShift3 = (sumD.r + sumD.g + sumD.b) * (1.0 / 16.0);
+    float variance9 = lumaSquare - (16.0 * centerShift3) * centerShift3;
+    float3 cov3 = lumaCross - sumD * centerShift3;
+    float3 slope3 = cov3 / max(variance9, 9.0);
+
+    [branch] if (any(spanU > 0x00400000u))
+    {
+        float3 var3 = max(0.0, sumSq - sumD * sumD * (1.0 / 16.0));
+        float3 resid3 = max(0.0, var3 - slope3 * cov3);
+        float maxResid = max(resid3.r, max(resid3.g, resid3.b));
+        float totVar = max(1.0, var3.r + var3.g + var3.b);
+        if (maxResid > totVar * 0.13 && maxResid > 180000.0)
+        {
+            uint separateChannel = (resid3.g >= max(resid3.r, resid3.b)) ? 1u : (resid3.b > resid3.r ? 2u : 0u);
+            g_AstcDualChannel = separateChannel + 1u;
+            return 0u;
+        }
+    }
+
+    float minDu3 = AstcEnvMin4(min(min(du0, du1), min(du2, du3)));
+    float maxDu3 = AstcEnvMax4(max(max(du0, du1), max(du2, du3)));
+#endif
+    float3 low = clamp(mean + slope3 * (minDu3 - centerShift3), 0.0, 65535.0);
+    float3 high = clamp(mean + slope3 * (maxDu3 - centerShift3), 0.0, 65535.0);
+    if (max(low.r, max(low.g, low.b)) > max(high.r, max(high.g, high.b)))
+    {
+        float3 swap = low;
+        low = high;
+        high = swap;
+    }
+
+    float d0_3, d1_3;
+    uint3 lowCodes, highCodes;
+    AstcHdr4QuantizeQ192Luma(low, high, d0_3, d1_3, lowCodes, highCodes);
+    uint4 firstCodes = uint4(lowCodes.r, highCodes.r, lowCodes.g, highCodes.g);
+    uint penultimate = lowCodes.b;
+    uint last = highCodes.b;
+    uint firstTrits = AstcPack5Trits(firstCodes.x >> 6u, firstCodes.y >> 6u,
+        firstCodes.z >> 6u, firstCodes.w >> 6u, penultimate >> 6u);
+    uint4 packed = (firstCodes & 63u) | (uint4(3u, 3u, 1u, 3u) &
+        (firstTrits >> uint4(0u, 2u, 4u, 5u))) << 6u;
+    uint epX = 0x242u | (11u << 13u) | (packed.x << 17u) | (packed.y << 25u);
+    uint epY = (packed.y >> 7u) | (packed.z << 1u) | (packed.w << 8u) |
+        (((penultimate & 63u) | ((firstTrits >> 1u) & 64u)) << 16u) |
+        (last << 23u);
+    float d0 = d0_3 - refLuma3;
+    float width = d1_3 - d0_3;
+    float lumaScale = abs(width) > 3.0 ? rcp(width) : 0.0;
+    float lumaBias = -d0 * lumaScale;
+    uint lowWeightBits = AstcPackQ16QuadBits(du0, lumaScale, lumaBias) |
+        (AstcPackQ16QuadBits(du1, lumaScale, lumaBias) << 8u);
+    uint highWeightBits = AstcPackQ16QuadBits(du2, lumaScale, lumaBias) |
+        (AstcPackQ16QuadBits(du3, lumaScale, lumaBias) << 8u);
+    return uint4(epX, epY, reversebits(highWeightBits), reversebits(lowWeightBits));
+}
+#else
+#if defined(FAST_HDR_ULTRA)
+float4 AstcAccumMixedQuadFast(float4 r, float4 g, float4 b, float3 refColor,
+    inout float3 sumD, inout float3 lumaCross, inout float lumaSquare)
+{
+    float4 dr = r - refColor.r;
+    float4 dg = g - refColor.g;
+    float4 db = b - refColor.b;
+    float4 du = dr + dg + db;
+    sumD += float3(dot(dr, 1.0), dot(dg, 1.0), dot(db, 1.0));
+    lumaCross += float3(dot(dr, du), dot(dg, du), dot(db, du));
+    lumaSquare += dot(du, du);
+    return du;
+}
+#endif
+
+void AstcAccumMixedQuadLns(inout float4 r, inout float4 g, inout float4 b, float3 refColor,
+    inout float3 sumD, inout float3 lumaCross, inout float lumaSquare, inout float minDu3, inout float maxDu3)
+{
+    r -= refColor.r;
+    g -= refColor.g;
+    b -= refColor.b;
+    float4 du3 = r + g + b;
+    sumD += float3(dot(r, 1.0), dot(g, 1.0), dot(b, 1.0));
+    lumaCross += float3(dot(r, du3), dot(g, du3), dot(b, du3));
+    lumaSquare += dot(du3, du3);
+    minDu3 = min(minDu3, AstcEnvMin4(du3));
+    maxDu3 = max(maxDu3, AstcEnvMax4(du3));
+}
+
+uint4 AstcEncodeHdrFast4x4(uint2 basePixel, uint lane)
+{
+    float2 invSize = rcp(float2(_AstcSrcWidth, _AstcSrcHeight));
+    float2 uv0 = float2(basePixel + uint2(1u, 1u)) * invSize;
+    float2 uv1 = uv0 + float2(2.0 * invSize.x, 0.0);
+    float2 uv2 = uv0 + float2(0.0, 2.0 * invSize.y);
+    float2 uv3 = uv0 + 2.0 * invSize;
+
+    float4 r0 = _AstcSourceTex.GatherRed(sampler_AstcSourceTex, uv0);
+    float4 r1 = _AstcSourceTex.GatherRed(sampler_AstcSourceTex, uv1);
+    float4 r2 = _AstcSourceTex.GatherRed(sampler_AstcSourceTex, uv2);
+    float4 r3 = _AstcSourceTex.GatherRed(sampler_AstcSourceTex, uv3);
+    float4 g0 = _AstcSourceTex.GatherGreen(sampler_AstcSourceTex, uv0);
+    float4 g1 = _AstcSourceTex.GatherGreen(sampler_AstcSourceTex, uv1);
+    float4 g2 = _AstcSourceTex.GatherGreen(sampler_AstcSourceTex, uv2);
+    float4 g3 = _AstcSourceTex.GatherGreen(sampler_AstcSourceTex, uv3);
+    float4 b0 = _AstcSourceTex.GatherBlue(sampler_AstcSourceTex, uv0);
+    float4 b1 = _AstcSourceTex.GatherBlue(sampler_AstcSourceTex, uv1);
+    float4 b2 = _AstcSourceTex.GatherBlue(sampler_AstcSourceTex, uv2);
+    float4 b3 = _AstcSourceTex.GatherBlue(sampler_AstcSourceTex, uv3);
+
+#if defined(FAST_HDR_ULTRA)
+    float4 a0 = _AstcSourceTex.GatherAlpha(sampler_AstcSourceTex, uv0);
+    float4 a1 = _AstcSourceTex.GatherAlpha(sampler_AstcSourceTex, uv1);
+    float4 a2 = _AstcSourceTex.GatherAlpha(sampler_AstcSourceTex, uv2);
+    float4 a3 = _AstcSourceTex.GatherAlpha(sampler_AstcSourceTex, uv3);
+    float a0w = a0.w;
+    float minA = AstcEnvMin4(min(min(a0, a1), min(a2, a3)));
+    float maxA = AstcEnvMax4(max(max(a0, a1), max(a2, a3)));
+    bool opaque = (minA >= 0.999 && maxA <= 1.001);
+#else
+    bool opaque = true;
+    float minA = 1.0, maxA = 1.0, a0w = 1.0;
+    if (_AstcMode != ASTC_MODE_HDR_RGB)
+    {
+        float4 a0 = _AstcSourceTex.GatherAlpha(sampler_AstcSourceTex, uv0);
+        float4 a1 = _AstcSourceTex.GatherAlpha(sampler_AstcSourceTex, uv1);
+        float4 a2 = _AstcSourceTex.GatherAlpha(sampler_AstcSourceTex, uv2);
+        float4 a3 = _AstcSourceTex.GatherAlpha(sampler_AstcSourceTex, uv3);
+        a0w = a0.w;
+        minA = AstcEnvMin4(min(min(a0, a1), min(a2, a3)));
+        maxA = AstcEnvMax4(max(max(a0, a1), max(a2, a3)));
+        opaque = (minA >= 0.999 && maxA <= 1.001);
+    }
+#endif
+
+    float3 minRaw = float3(
+        AstcEnvMin4(min(min(r0, r1), min(r2, r3))),
+        AstcEnvMin4(min(min(g0, g1), min(g2, g3))),
+        AstcEnvMin4(min(min(b0, b1), min(b2, b3))));
+    float3 maxRaw = float3(
+        AstcEnvMax4(max(max(r0, r1), max(r2, r3))),
+        AstcEnvMax4(max(max(g0, g1), max(g2, g3))),
+        AstcEnvMax4(max(max(b0, b1), max(b2, b3))));
+    uint3 minU = asuint(max(minRaw, 3.0517578125e-5));
+    uint3 maxU = asuint(max(maxRaw, 3.0517578125e-5));
+    uint3 spanU = maxU - minU;
+
+    float alphaTol = max(abs(maxA) * 1e-4, 1e-5);
+    [branch] if (all(spanU <= 1024u) && (opaque || (maxA - minA) <= alphaTol))
+    {
+        float4 firstColor = clamp(float4(r0.w, g0.w, b0.w, a0w), 0.0, 65504.0);
+        return AstcEncodeVoidExtentHDR(uint4(AstcFloatToHalfU16(firstColor.r),
+            AstcFloatToHalfU16(firstColor.g), AstcFloatToHalfU16(firstColor.b),
+            opaque ? 0x3C00u : AstcFloatToHalfU16(firstColor.a)));
+    }
+    if (!opaque)
+    {
+        g_AstcDualChannel = 4u;
+        return 0u;
+    }
+
+    r0 = AstcEnvLns4(r0); g0 = AstcEnvLns4(g0); b0 = AstcEnvLns4(b0);
+    float3 referenceColor = float3(r0.w, g0.w, b0.w);
+    float3 sumD = 0.0, lumaCross = 0.0;
+    float lumaSquare = 0.0;
+#if defined(FAST_HDR_ULTRA)
+    float refLuma3 = referenceColor.r + referenceColor.g + referenceColor.b;
+    float4 du0 = AstcAccumMixedQuadFast(r0, g0, b0, referenceColor, sumD, lumaCross, lumaSquare);
+    float4 du1 = AstcAccumMixedQuadFast(AstcEnvLns4(r1), AstcEnvLns4(g1), AstcEnvLns4(b1), referenceColor, sumD, lumaCross, lumaSquare);
+    float4 du2 = AstcAccumMixedQuadFast(AstcEnvLns4(r2), AstcEnvLns4(g2), AstcEnvLns4(b2), referenceColor, sumD, lumaCross, lumaSquare);
+    float4 du3 = AstcAccumMixedQuadFast(AstcEnvLns4(r3), AstcEnvLns4(g3), AstcEnvLns4(b3), referenceColor, sumD, lumaCross, lumaSquare);
+    float3 mean = referenceColor + sumD * (1.0 / 16.0);
+    float centerShift3 = (sumD.r + sumD.g + sumD.b) * (1.0 / 16.0);
+    float variance9 = lumaSquare - (16.0 * centerShift3) * centerShift3;
+    float3 cov3 = lumaCross - sumD * centerShift3;
+    float3 slope3 = cov3 / max(variance9, 9.0);
+    float minDu3 = AstcEnvMin4(min(min(du0, du1), min(du2, du3)));
+    float maxDu3 = AstcEnvMax4(max(max(du0, du1), max(du2, du3)));
+    float3 low = clamp(mean + slope3 * (minDu3 - centerShift3), 0.0, 65535.0);
+    float3 high = clamp(mean + slope3 * (maxDu3 - centerShift3), 0.0, 65535.0);
+    if (max(low.r, max(low.g, low.b)) > max(high.r, max(high.g, high.b)))
+    {
+        float3 swap = low;
+        low = high;
+        high = swap;
+    }
+
+    float d0_3, d1_3;
+    uint3 epLo, epHi;
+    AstcHdr4QuantizeQ256LumaFast(low, high, d0_3, d1_3, epLo, epHi);
+    uint epX = 0x251u | (11u << 13u) | (epLo.r << 17u) | (epHi.r << 25u);
+    uint epY = (epHi.r >> 7u) | (epLo.g << 1u) | (epHi.g << 9u) | (epLo.b << 17u) | (epHi.b << 25u);
+    uint epZ = epHi.b >> 7u;
+    float width = d1_3 - d0_3;
+    float lumaScale = abs(width) > 3.0 ? rcp(width) : 0.0;
+    float lumaBias = -(d0_3 - refLuma3) * lumaScale;
+    uint4 q0 = AstcQuantizeQ12UnitQuad(saturate(du0 * lumaScale + lumaBias));
+    uint4 q1 = AstcQuantizeQ12UnitQuad(saturate(du1 * lumaScale + lumaBias));
+    uint4 q2 = AstcQuantizeQ12UnitQuad(saturate(du2 * lumaScale + lumaBias));
+    uint4 q3 = AstcQuantizeQ12UnitQuad(saturate(du3 * lumaScale + lumaBias));
+    uint4 block = AstcPackQ12Codes16(
+        uint4(q0.wz, q1.wz), uint4(q0.xy, q1.xy),
+        uint4(q2.wz, q3.wz), uint4(q2.xy, q3.xy));
+    block.x |= epX;
+    block.y = epY;
+    block.z |= epZ;
+    return block;
+#else
+    r1 = AstcEnvLns4(r1); g1 = AstcEnvLns4(g1); b1 = AstcEnvLns4(b1);
+    r2 = AstcEnvLns4(r2); g2 = AstcEnvLns4(g2); b2 = AstcEnvLns4(b2);
+    r3 = AstcEnvLns4(r3); g3 = AstcEnvLns4(g3); b3 = AstcEnvLns4(b3);
+
+    float minDu3 = 1e9, maxDu3 = -1e9;
+    AstcAccumMixedQuadLns(r0, g0, b0, referenceColor, sumD, lumaCross, lumaSquare, minDu3, maxDu3);
+    AstcAccumMixedQuadLns(r1, g1, b1, referenceColor, sumD, lumaCross, lumaSquare, minDu3, maxDu3);
+    AstcAccumMixedQuadLns(r2, g2, b2, referenceColor, sumD, lumaCross, lumaSquare, minDu3, maxDu3);
+    AstcAccumMixedQuadLns(r3, g3, b3, referenceColor, sumD, lumaCross, lumaSquare, minDu3, maxDu3);
+
+    float3 mean = referenceColor + sumD * (1.0 / 16.0);
+    float centerShift3 = (sumD.r + sumD.g + sumD.b) * (1.0 / 16.0);
+    float variance9 = lumaSquare - (16.0 * centerShift3) * centerShift3;
+    float3 cov3 = lumaCross - sumD * centerShift3;
+    float3 slope3 = cov3 / max(variance9, 9.0);
+
+    [branch] if (any(spanU > 0x00400000u))
+    {
+        float3 sumSq = float3(
+            dot(r0, r0) + dot(r1, r1) + dot(r2, r2) + dot(r3, r3),
+            dot(g0, g0) + dot(g1, g1) + dot(g2, g2) + dot(g3, g3),
+            dot(b0, b0) + dot(b1, b1) + dot(b2, b2) + dot(b3, b3));
+        float3 var3 = max(0.0, sumSq - sumD * sumD * (1.0 / 16.0));
+        float3 resid3 = max(0.0, var3 - slope3 * cov3);
+        float maxResid = max(resid3.r, max(resid3.g, resid3.b));
+        float totVar = max(1.0, var3.r + var3.g + var3.b);
+        if (maxResid > totVar * 0.13 && maxResid > 180000.0)
+        {
+            uint separateChannel = (resid3.g >= max(resid3.r, resid3.b)) ? 1u : (resid3.b > resid3.r ? 2u : 0u);
+            g_AstcDualChannel = separateChannel + 1u;
+            return 0u;
+        }
+    }
+
+    float3 low = clamp(mean + slope3 * (minDu3 - centerShift3), 0.0, 65535.0);
+    float3 high = clamp(mean + slope3 * (maxDu3 - centerShift3), 0.0, 65535.0);
+    if (max(low.r, max(low.g, low.b)) > max(high.r, max(high.g, high.b)))
+    {
+        float3 swap = low;
+        low = high;
+        high = swap;
+    }
+
+    float3 decodedLow, decodedHigh;
+    uint3 epLo, epHi;
+    AstcHdr4QuantizeQ256Reg(low, high, decodedLow, decodedHigh, epLo, epHi);
+    uint epX = 0x251u | (11u << 13u) | (epLo.r << 17u) | (epHi.r << 25u);
+    uint epY = (epHi.r >> 7u) | (epLo.g << 1u) | (epHi.g << 9u) | (epLo.b << 17u) | (epHi.b << 25u);
+    uint epZ = epHi.b >> 7u;
+    float3 delta = decodedHigh - decodedLow;
+    float lenSq = dot(delta, delta);
+    float3 proj = delta * (lenSq > 1e-6 ? rcp(lenSq) : 0.0);
+    float off = dot(referenceColor - decodedLow, proj);
+    uint4 q0 = AstcQuantizeQ12UnitQuad(saturate(r0 * proj.r + g0 * proj.g + b0 * proj.b + off));
+    uint4 q1 = AstcQuantizeQ12UnitQuad(saturate(r1 * proj.r + g1 * proj.g + b1 * proj.b + off));
+    uint4 q2 = AstcQuantizeQ12UnitQuad(saturate(r2 * proj.r + g2 * proj.g + b2 * proj.b + off));
+    uint4 q3 = AstcQuantizeQ12UnitQuad(saturate(r3 * proj.r + g3 * proj.g + b3 * proj.b + off));
+    uint4 block = AstcPackQ12Codes16(
+        uint4(q0.wz, q1.wz), uint4(q0.xy, q1.xy),
+        uint4(q2.wz, q3.wz), uint4(q2.xy, q3.xy));
+    block.x |= epX;
+    block.y = epY;
+    block.z |= epZ;
+    return block;
+#endif
+}
+#endif
+#else
 uint4 AstcEncodeHdrFast4x4(uint2 basePixel)
 {
     float4 firstColor = 0.0;
@@ -1208,5 +1911,5 @@ uint4 AstcEncodeHdrFast4x4(uint2 basePixel)
     return AstcAssembleBlock(basePixel.x, basePixel.y, effectiveMode, candidate);
 #endif
 }
-
+#endif
 #endif

@@ -8,6 +8,16 @@ float3 AstcFetchHdr4Rgb(uint index)
     return float3(pixel.x & 0xFFFFu, pixel.x >> 16u, pixel.y & 0xFFFFu);
 }
 
+#if defined(HDR_HALF_SOURCE)
+float3 AstcHdr4RgbToLns(float3 color)
+{
+    uint3 raw = asuint(color);
+    float3 x = (float3)(raw - 0x38000000u) * (1.0 / 4096.0);
+    float3 f = frac(x * (1.0 / 2048.0));
+    float3 hump = min(min(f * (2048.0 / 3.0), 128.0), (1.0 - f) * 409.6);
+    return raw >= 0x38800000u ? (x + hump + 1.0) : (color * 33554432.0);
+}
+#else
 float3 AstcHdr4RgbToLns(float3 color)
 {
     // Input is already finite and clamped to the supported HDR range.
@@ -33,8 +43,9 @@ float3 AstcHdr4RgbToLns(float3 color)
     float3 lns = clamp(mantissaLns + exponentLns * 2048.0 + 1.0, 0.0, 65535.0);
     return lns * float3(color > (1.0 / 67108864.0));
 }
+#endif
 
-#if !defined(SHADER_API_VULKAN)
+#if !defined(SHADER_API_VULKAN) && !defined(SHADER_API_GLES3)
 uint AstcHdr4Q12DecodedWeight(uint rank)
 {
     uint reflected = min(rank, 11u - rank);
@@ -47,7 +58,7 @@ uint AstcHdr4Q12Weight(uint index, float3 projection, float offset)
 {
     float weight = saturate(dot(AstcFetchHdr4Rgb(index), projection) + offset);
     float scaled = weight * 64.0;
-#if defined(SHADER_API_VULKAN)
+#if defined(SHADER_API_VULKAN) || defined(SHADER_API_GLES3)
     bool upper = scaled >= 32.0;
     float folded = min(scaled, 64.0 - scaled);
     // Midpoints for the lower decoded weights (0, 5, 11, 17, 23, 28).
@@ -65,34 +76,32 @@ uint AstcHdr4Q12Weight(uint index, float3 projection, float offset)
     bool upper = rank != reflected;
 #endif
     // Q12 uses mirrored lower-half ranks and two binary bits per trit.
-    uint group = reflected / 3u;
+    uint group = reflected >= 3u ? 1u : 0u;
     return group * 2u + (reflected - group * 3u) * 4u + (uint)upper;
+}
+
+uint AstcPackQ12Group5(uint a, uint b, uint c, uint d, uint e)
+{
+    uint trits = AstcPack5Trits(a >> 2u, b >> 2u, c >> 2u, d >> 2u, e >> 2u);
+    return (a & 3u) | ((trits & 3u) << 2u)
+         | ((b & 3u) << 4u) | ((trits & 12u) << 4u)
+         | ((c & 3u) << 8u) | ((trits & 16u) << 6u)
+         | ((d & 3u) << 11u) | ((trits & 96u) << 8u)
+         | ((e & 3u) << 15u) | ((trits & 128u) << 10u);
 }
 
 uint4 AstcPackHdr4Q12Weights(float3 projection, float offset)
 {
-    uint4 weights = 0u;
-    [loop] for (uint group = 0u; group < 3u; ++group)
-    {
-        uint first = group * 5u;
-        uint a = AstcHdr4Q12Weight(first, projection, offset);
-        uint b = AstcHdr4Q12Weight(first + 1u, projection, offset);
-        uint c = AstcHdr4Q12Weight(first + 2u, projection, offset);
-        uint d = AstcHdr4Q12Weight(first + 3u, projection, offset);
-        uint e = AstcHdr4Q12Weight(first + 4u, projection, offset);
-        uint trits = AstcPack5Trits(a >> 2u, b >> 2u, c >> 2u, d >> 2u, e >> 2u);
-        // Each group has two weight bits per code and 2, 2, 1, 2, 1 trit bits.
-        uint packed = (a & 3u) | ((trits & 3u) << 2u)
-                    | ((b & 3u) << 4u) | ((trits & 12u) << 4u)
-                    | ((c & 3u) << 8u) | ((trits & 16u) << 6u)
-                    | ((d & 3u) << 11u) | ((trits & 96u) << 8u)
-                    | ((e & 3u) << 15u) | ((trits & 128u) << 10u);
-        AstcWriteBits128(weights, group * 18u, 18u, packed);
-    }
-    uint last = AstcHdr4Q12Weight(15u, projection, offset);
-    uint trit = AstcPack5Trits(last >> 2u, 0u, 0u, 0u, 0u);
-    AstcWriteBits128(weights, 54u, 4u, (last & 3u) | ((trit & 3u) << 2u));
-    return AstcReverse128(weights);
+    uint c[16];
+    [unroll] for (uint i = 0u; i < 16u; ++i)
+        c[i] = AstcHdr4Q12Weight(i, projection, offset);
+    uint g0 = AstcPackQ12Group5(c[0], c[1], c[2], c[3], c[4]);
+    uint g1 = AstcPackQ12Group5(c[5], c[6], c[7], c[8], c[9]);
+    uint g2 = AstcPackQ12Group5(c[10], c[11], c[12], c[13], c[14]);
+    uint tail = (c[15] & 3u) | ((AstcPack5Trits(c[15] >> 2u, 0u, 0u, 0u, 0u) & 3u) << 2u);
+    uint lo = g0 | (g1 << 18u);
+    uint hi = (g1 >> 14u) | (g2 << 4u) | (tail << 22u);
+    return uint4(0u, 0u, reversebits(hi), reversebits(lo));
 }
 
 // Select the most precise CEM 11 delta representation that can hold the rounded endpoints.
@@ -113,25 +122,30 @@ bool AstcHdr4FindDelta(float3 low, float3 high, out uint major, out uint mode, o
     int2 colorDelta = base - b.gb;
     int span = base - a.r;
     int2 slope = a.r - a.gb - colorDelta;
-
-    [loop] for (uint i = 0u; i < 8u; ++i)
+    int colorMax = max(colorDelta.x, colorDelta.y);
+    int slopeMin = min(slope.x, slope.y), slopeMax = max(slope.x, slope.y);
+    if (span < 0)
+        return false;
+    bool4 upper = (colorMax <= int4(63, 127, 126, 510)) &
+        (span <= int4(127, 127, 510, 126)) &
+        (slopeMin >= int4(-32, -16, -65, -33)) &
+        (slopeMax <= int4(31, 15, 62, 30));
+    bool4 lower = (colorMax <= int4(509, 253, 2043, 1019)) &
+        (span <= int4(509, 509, 507, 507)) &
+        (slopeMin >= int4(-130, -258, -260, -516)) &
+        (slopeMax <= int4(125, 253, 251, 507));
+    uint modeMask = dot((uint4)upper, uint4(128u, 64u, 32u, 16u)) |
+                    dot((uint4)lower, uint4(8u, 4u, 2u, 1u));
+    if (modeMask != 0u)
     {
-        mode = 7u - i;
+        mode = (uint)firstbithigh(modeMask);
         shift = (mode >> 1u) ^ 3u;
-        uint gbBits = (mode == 1u || mode == 4u) ? 8u : ((mode == 0u || mode == 3u || mode == 6u) ? 7u : 6u);
-        uint spanBits = (mode == 5u) ? 8u : ((mode == 2u || mode == 3u || mode == 6u || mode == 7u) ? 7u : 6u);
         slopeBits = (mode == 0u || mode == 2u) ? 7u : ((mode == 4u || mode == 6u) ? 5u : 6u);
-        int roundOffset = (int)((1u << shift) >> 1u);
-        baseCode = min((int)((1u << (12u - shift)) - 1u), (base + roundOffset) >> (int)shift);
-        colorCode = (colorDelta + roundOffset) >> (int)shift;
-        spanCode = (span + roundOffset) >> (int)shift;
-        slopeCode = (slope + roundOffset) >> (int)shift;
-        int slopeLimit = (int)(1u << (slopeBits - 1u));
-        if (any(colorCode < 0) || any(colorCode >= (int)(1u << gbBits)) ||
-            spanCode < 0 || spanCode >= (int)(1u << spanBits) ||
-            any(slopeCode < -slopeLimit) || any(slopeCode >= slopeLimit))
-            continue;
-
+        int rounding = (int)((1u << shift) >> 1u);
+        baseCode = min((int)((1u << (12u - shift)) - 1u), (base + rounding) >> (int)shift);
+        colorCode = (colorDelta + rounding) >> (int)shift;
+        spanCode = (span + rounding) >> (int)shift;
+        slopeCode = (slope + rounding) >> (int)shift;
         return true;
     }
     return false;
@@ -379,6 +393,14 @@ bool AstcFastWideDualChannel(float3 variance, float3 covariance, out uint separa
     return separateChannel < 3u;
 }
 
+uint AstcFastQueueQ4(float value, out uint level)
+{
+    float target = saturate(value) * 64.0;
+    uint rank = (uint)(target > 10.5) + (uint)(target >= 32.0) + (uint)(target >= 53.5);
+    level = rank * 21u + (rank >> 1u);
+    return rank;
+}
+
 uint2 AstcFastFitDualWeights(inout float3 low, inout float3 high, float3 separate, bool refit)
 {
     if (max(low.r, max(low.g, low.b)) > max(high.r, max(high.g, high.b)))
@@ -402,9 +424,8 @@ uint2 AstcFastFitDualWeights(inout float3 low, inout float3 high, float3 separat
         float3 pixel = AstcFetchHdr4Rgb(i);
         float3 centered = pixel - decodedLow;
         uint decodedWeight, decodedSeparate;
-        uint symbol = AstcQuantizeWeight(saturate(dot(centered, direction)), ASTC_QUANT_4, decodedWeight);
-        uint symbolSeparate = AstcQuantizePow2Weight(saturate(dot(centered, separate) * separateScale), 3u, 2u,
-            decodedSeparate);
+        uint symbol = AstcFastQueueQ4(dot(centered, direction), decodedWeight);
+        uint symbolSeparate = AstcFastQueueQ4(dot(centered, separate) * separateScale, decodedSeparate);
         if (refit)
         {
             float3 t = lerp((float)decodedWeight * (1.0 / 64.0),
@@ -613,9 +634,11 @@ uint4 AstcAssembleHdr4Rgb(float3 sumLns, float3 minLns, float3 maxLns)
             block = AstcPackHdr4Q12Weights(projection, offset);
             block.x |= 0x251u;
         }
-        block.x |= 11u << 13u;
-        [unroll] for (uint c = 0u; c < 6u; ++c)
-            AstcWriteBits128(block, 17u + 8u * c, 8u, g_AstcHdrWork[c].x);
+        uint a = g_AstcHdrWork[0].x, b = g_AstcHdrWork[1].x, c = g_AstcHdrWork[2].x;
+        uint d = g_AstcHdrWork[3].x, e = g_AstcHdrWork[4].x, f = g_AstcHdrWork[5].x;
+        block.x |= (11u << 13u) | (a << 17u) | (b << 25u);
+        block.y = (b >> 7u) | (c << 1u) | (d << 9u) | (e << 17u) | (f << 25u);
+        block.z |= f >> 7u;
         return block;
     }
 
@@ -634,16 +657,24 @@ uint4 AstcAssembleHdr4Rgb(float3 sumLns, float3 minLns, float3 maxLns)
     float3 projectionAxis = direction * (lengthSquared > 1e-6 ? 1.0 / lengthSquared : 0.0);
     float bias = -dot(quantizedLow, projectionAxis);
     uint lowWeightBits = 0u, highWeightBits = 0u;
-    [loop] for (uint w = 0; w < 16u; ++w)
+    [unroll] for (uint pair = 0u; pair < 8u; ++pair)
     {
-        float3 p = AstcFetchHdr4Rgb(w);
-        float t = saturate(dot(p, projectionAxis) + bias);
-        uint unused;
-        uint weight = AstcQuantizePow2Weight(t, 15u, 4u, unused);
-        if (w < 8u)
-            lowWeightBits |= weight << (4u * w);
+        uint4 packedPair = g_AstcPackedBlock[pair];
+        float3 lo = float3(packedPair.x & 65535u, packedPair.x >> 16u, packedPair.y & 65535u);
+        float3 hi = float3(packedPair.z & 65535u, packedPair.z >> 16u, packedPair.w & 65535u);
+        float2 t = saturate(float2(dot(lo, projectionAxis), dot(hi, projectionAxis)) + bias) * 64.0;
+        uint2 upper = (uint2)(t >= 32.0);
+        float2 folded = min(t, 64.0 - t);
+        uint2 rank = min((uint2)((folded + 2.0) * 0.25), 7u);
+        float2 top = (float2)rank * 4.0 - 2.0 + (float2)(rank >= 4u) * 0.5 + (float2)(rank >= 5u) * 0.5;
+        rank -= (uint2)(folded <= top);
+        rank ^= upper * 15u;
+        uint duo = (rank.y << 4u) | rank.x;
+        uint shift = (pair & 3u) * 8u;
+        if (pair < 4u)
+            lowWeightBits |= duo << shift;
         else
-            highWeightBits |= weight << (4u * (w - 8u));
+            highWeightBits |= duo << shift;
     }
 
     uint4 firstCodes = uint4(lowCodes.r, highCodes.r, lowCodes.g, highCodes.g);
@@ -655,13 +686,10 @@ uint4 AstcAssembleHdr4Rgb(float3 sumLns, float3 minLns, float3 maxLns)
     uint4 packed = (firstCodes & 63u) | (uint4(3u, 3u, 1u, 3u) &
         (firstTrits >> uint4(0u, 2u, 4u, 5u))) << 6u;
     uint4 block = uint4(0x242u | (11u << 13u), 0u, reversebits(highWeightBits), reversebits(lowWeightBits));
-    // Six Q192 symbols begin at bit 17. Each has six payload bits and one or two trit bits.
-    AstcWriteBits128(block, 17u, 8u, packed.x);
-    AstcWriteBits128(block, 25u, 8u, packed.y);
-    AstcWriteBits128(block, 33u, 7u, packed.z);
-    AstcWriteBits128(block, 40u, 8u, packed.w);
-    AstcWriteBits128(block, 48u, 7u, (penultimate & 63u) | (((firstTrits >> 7u) & 1u) << 6u));
-    AstcWriteBits128(block, 55u, 8u, (last & 63u) | ((lastTrit & 3u) << 6u));
+    block.x |= (packed.x << 17u) | (packed.y << 25u);
+    block.y = (packed.y >> 7u) | (packed.z << 1u) | (packed.w << 8u) |
+        (((penultimate & 63u) | ((firstTrits >> 1u) & 64u)) << 16u) |
+        (((last & 63u) | ((lastTrit & 3u) << 6u)) << 23u);
     return block;
 }
 

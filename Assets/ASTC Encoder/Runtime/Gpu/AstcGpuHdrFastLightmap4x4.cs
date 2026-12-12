@@ -8,7 +8,7 @@ namespace Aperture.Astcenc.Runtime
     {
         private static readonly int s_HdrFastLightmapRejected = Shader.PropertyToID("_HdrFastLightmapRejected");
         private static ComputeShader s_HdrFastLightmapEncoder, s_HdrFastLightmapRoute;
-        private static int s_HdrFastLightmapClassify, s_HdrFastLightmapEncode, s_HdrFastLightmapResolve;
+        private static int s_HdrFastLightmapClassify, s_HdrFastLightmapEncode, s_HdrFastLightmapEncodeMip0, s_HdrFastLightmapEncodeFast, s_HdrFastLightmapResolve, s_HdrFastLightmapResolveFast;
         private static bool s_HdrFastLightmapLoadAttempted;
 
         private static bool EnsureHdrFastLightmapLoaded()
@@ -22,7 +22,10 @@ namespace Aperture.Astcenc.Runtime
                 s_HdrFastLightmapClassify = FindSupportedHdrKernel(s_HdrFastLightmapRoute,
                     gles ? "ClassifyFastLightmap" : "ClassifyHdrRoute");
                 s_HdrFastLightmapEncode = FindSupportedHdrKernel(s_HdrFastLightmapEncoder, "EncodeFastLightmap");
+                s_HdrFastLightmapEncodeMip0 = FindSupportedHdrKernel(s_HdrFastLightmapEncoder, "EncodeFastLightmapMip0");
+                s_HdrFastLightmapEncodeFast = FindSupportedHdrKernel(s_HdrFastLightmapEncoder, "EncodeFastLightmapFast");
                 s_HdrFastLightmapResolve = FindSupportedHdrKernel(s_HdrFastLightmapEncoder, "ResolveFastLightmap");
+                s_HdrFastLightmapResolveFast = FindSupportedHdrKernel(s_HdrFastLightmapEncoder, "ResolveFastLightmapFast");
             }
 
             return s_HdrFastLightmapClassify >= 0 && s_HdrFastLightmapEncode >= 0 && s_HdrFastLightmapResolve >= 0;

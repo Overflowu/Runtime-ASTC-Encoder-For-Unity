@@ -1,7 +1,9 @@
+#pragma use_dxc
 #pragma kernel EncodeBoundedMedium TEST_DUAL_MEDIUM CLASSIFY_ALPHA
 #pragma kernel EncodeFixedWeightMedium TEST_DUAL_MEDIUM CLASSIFY_ALPHA ASTC_HDR_FIXED_MEDIUM_WEIGHT
 #pragma kernel EncodeTextureBrightTail TEST_DUAL_MEDIUM CLASSIFY_ALPHA ASTC_HDR_BRIGHT_TAIL_PRIMARY
-#pragma kernel EncodeSelectiveRefinement TEST_DUAL_MEDIUM CLASSIFY_ALPHA ASTC_HDR_BRIGHT_TAIL_PRIMARY ASTC_HDR_SELECTIVE_MEDIUM
+#pragma kernel EncodeSelectiveRefinement TEST_DUAL_MEDIUM CLASSIFY_ALPHA ASTC_HDR_FIXED_MEDIUM_WEIGHT ASTC_HDR_BRIGHT_TAIL_PRIMARY ASTC_HDR_SELECTIVE_MEDIUM
+#pragma kernel EncodeSelectiveCommandMedium TEST_DUAL_MEDIUM CLASSIFY_ALPHA ASTC_HDR_FIXED_MEDIUM_WEIGHT ASTC_HDR_BRIGHT_TAIL_PRIMARY ASTC_HDR_SELECTIVE_COMMAND
 #pragma kernel ResetTextureBrightTail ASTC_HDR_BRIGHT_TAIL_RESET
 #pragma kernel ApplyTextureBrightTail ASTC_HDR_BRIGHT_TAIL_APPLY
 #pragma kernel ApplyDirectBrightTail ASTC_HDR_BRIGHT_TAIL_APPLY ASTC_HDR_BRIGHT_TAIL_DIRECT
@@ -110,6 +112,17 @@ float3 FetchRgb(uint index)
     float importance;
     return AstcFetchWorkingPixel(0, 0, index & 3u, index >> 2u, ASTC_EFF_HDR_RGB, importance).rgb;
 }
+
+#if defined(ASTC_HDR_SELECTIVE_MEDIUM) || defined(ASTC_HDR_SELECTIVE_COMMAND)
+float3 AstcHdr4RgbToLnsFast(float3 color)
+{
+    uint3 raw = asuint(color);
+    float3 x = (float3)(raw - 0x38000000u) * (1.0 / 4096.0);
+    float3 f = frac(x * (1.0 / 2048.0));
+    float3 hump = min(min(f * (2048.0 / 3.0), 128.0), (1.0 - f) * 409.6);
+    return raw >= 0x38800000u ? (x + hump + 1.0) : (color * 33554432.0);
+}
+#endif
 
 #if defined(ASTC_HDR_FIXED_MEDIUM_WEIGHT)
 uint HdrMediumWeight(float fraction, uint quant, out uint decoded)
@@ -420,7 +433,11 @@ uint4 EncodeOpaqueHdr(uint2 blockPosition, bool thorough)
             first = raw;
         rawMin = min(rawMin, raw);
         rawMax = max(rawMax, raw);
+#if defined(ASTC_HDR_SELECTIVE_MEDIUM) || defined(ASTC_HDR_SELECTIVE_COMMAND)
+        float4 lns = float4(AstcHdr4RgbToLnsFast(raw), 65535.0);
+#else
         float4 lns = AstcFloatToLns4(float4(raw, 1.0));
+#endif
         uint2 packed = AstcPackRgba16(lns);
         if ((i & 1u) == 0u)
             g_AstcPackedBlock[i >> 1u].xy = packed;
@@ -500,6 +517,20 @@ void EncodeSelectiveRefinement(uint3 id : SV_DispatchThreadID)
     uint index = _SelectiveWork.Load(20u + 4u * id.x);
 #endif
     uint2 pos = uint2(index % _AstcBlockCountX, index / _AstcBlockCountX);
+    uint4 fitted = EncodeOpaqueHdr(pos, false);
+    if (fitted.x != 0u)
+        _AstcDestTex[pos] = fitted;
+}
+#elif defined(ASTC_HDR_SELECTIVE_COMMAND)
+Texture2D<uint> _CommandSelectiveWork;
+
+[numthreads(64, 1, 1)]
+void EncodeSelectiveCommandMedium(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _CommandSelectiveWork.Load(int3(0, 0, 0)))
+        return;
+    uint ordinal = _CommandSelectiveWork.Load(int3(id.x & 255u, 1u + (id.x >> 8u), 0));
+    uint2 pos = uint2(ordinal & 255u, ordinal >> 8u);
     uint4 fitted = EncodeOpaqueHdr(pos, false);
     if (fitted.x != 0u)
         _AstcDestTex[pos] = fitted;

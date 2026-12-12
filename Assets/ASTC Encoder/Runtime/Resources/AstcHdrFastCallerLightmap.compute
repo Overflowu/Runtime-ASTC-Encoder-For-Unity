@@ -1,5 +1,7 @@
 #pragma only_renderers vulkan gles3
-#pragma kernel Encode ASTC_HDR_VARIANT ASTC_FAST_ONLY ASTC_DUAL_FIXED_PACK ASTC_HDR_FAST_LIGHTMAP
+#pragma use_dxc
+#pragma kernel Encode ASTC_HDR_VARIANT ASTC_FAST_ONLY ASTC_DUAL_FIXED_PACK ASTC_HDR_FAST_LIGHTMAP ASTC_HDR_MIP0
+#pragma kernel EncodeFast ASTC_HDR_VARIANT ASTC_FAST_ONLY ASTC_DUAL_FIXED_PACK ASTC_HDR_FAST_LIGHTMAP ASTC_HDR_MIP0 FAST_HDR_ULTRA
 #define BLOCK_X 4
 #define BLOCK_Y 4
 #define ASTC_THREADS_Y 8
@@ -8,14 +10,19 @@
 #include "../Gpu/Shaders/AstcGpuHdrFastQueue4x4.hlsl"
 #include "../Gpu/Shaders/AstcGpuHdrFastLightmap4x4.hlsl"
 
+// Stage1B-v40
 Texture2D<uint> _FastCommandRoute;
 RWTexture2D<uint> _FastCommandRepairWrite;
-[numthreads(8, 8, 1)]
-void Encode(uint3 id : SV_DispatchThreadID)
+[numthreads(16, 8, 1)]
+#if defined(FAST_HDR_ULTRA)
+void EncodeFast(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
+#else
+void Encode(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
+#endif
 {
-    if (_FastCommandRoute.Load(int3(0, 0, 0)) != 0u || id.x >= _AstcBlockCountX || id.y >= _AstcBlockCountY)
+    if (_FastCommandRoute.Load(int3(0, 0, 0)) != 0u)
         return;
-    uint4 block = AstcEncodeHdrFastLightmap(id.xy * 4u);
+    uint4 block = AstcEncodeHdrFastLightmap(id.xy * 4u, lane);
     if (block.x != 0u)
     {
         _AstcDestTex[id.xy] = block;

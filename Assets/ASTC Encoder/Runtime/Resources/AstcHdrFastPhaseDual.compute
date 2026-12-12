@@ -1,4 +1,5 @@
 #pragma only_renderers vulkan gles3
+#pragma use_dxc
 #pragma kernel ApplyHdrFastDual ASTC_HDR_VARIANT ASTC_FAST_ONLY ASTC_DUAL_QUEUE_REFINE ASTC_DIRECT_ENDPOINT_RANK
 
 #define BLOCK_X 4
@@ -38,9 +39,10 @@ void EncodeHdrFastQueue(uint3 id : SV_DispatchThreadID)
     }
 }
 #elif defined(ASTC_DUAL_QUEUE_REFINE)
+// Stage1B-v35
 ByteAddressBuffer _HdrFastWorkItems;
 
-[numthreads(64, 1, 1)]
+[numthreads(128, 1, 1)]
 void ApplyHdrFastDual(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= _HdrFastWorkItems.Load(12u))

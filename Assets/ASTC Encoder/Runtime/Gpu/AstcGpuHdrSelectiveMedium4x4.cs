@@ -40,7 +40,11 @@ namespace Aperture.Astcenc.Runtime
 
             int queueWords = k_HdrFastQueueHeaderWords + (int)blocks;
             int selectiveWords = (gles ? k_GlesSelectiveMediumHeaderWords : k_SelectiveMediumHeaderWords) + (int)blocks;
-            return RentHdrArguments(queueWords, selectiveWords, gles ? queueWords : 0);
+            bool useFastPhases = IsHdrFastPhasesExtent(source.width, source.height) &&
+                EnsureHdrFastPhasesLoaded() && EnsureHdrFastLightmapLoaded();
+            int fastRouteWords = Mathf.Max(gles ? queueWords : 0, useFastPhases ? k_HdrFastPhasesRouteWords : 0);
+            return RentHdrArguments(queueWords, Mathf.Max(selectiveWords, queueWords),
+                fastRouteWords, useFastPhases ? queueWords : 0);
         }
 
         private static bool EnsureHdrSelectiveMediumLoaded()
@@ -83,6 +87,9 @@ namespace Aperture.Astcenc.Runtime
             cmd.SetComputeBufferParam(selector, s_SelectiveMediumEnvironment, s_SelectiveMediumWork, selected);
             cmd.SetComputeBufferParam(selector, s_SelectiveMediumLightmap, s_SelectiveMediumWork, selected);
             var primary = s_HdrFourPrimary;
+            bool useFastPhases = stripProfile == null && arguments.HdrFastAlpha != null &&
+                IsHdrFastPhasesExtent(width, height) && sourceMip == 0 && mode == k_ModeHdrRgba &&
+                EnsureHdrFastPhasesLoaded() && EnsureHdrFastLightmapLoaded();
             if (gles)
             {
                 var seed = new RenderTargetIdentifier(s_SelectiveMediumSeed);
@@ -94,19 +101,32 @@ namespace Aperture.Astcenc.Runtime
                 cmd.SetComputeBufferParam(selector, s_SelectiveMediumLightmap, s_SelectiveMediumAlphaQueue, arguments.FastRoute);
                 cmd.SetComputeTextureParam(selector, s_SelectiveMediumEnvironment, s_SelectiveMediumSeedInput, seed);
                 cmd.SetComputeTextureParam(selector, s_SelectiveMediumLightmap, s_SelectiveMediumSeedInput, seed);
-                timestamp?.RecordStart(cmd);
-                if (stripProfile != null)
-                    ResetHdrMediumStrip(cmd, stripProfile, columns, rows, counter, arguments, gles);
-                else
+                if (useFastPhases)
+                {
+                    TryRecordHdrFastPhases(cmd, source, GraphicsFormat.R16G16B16A16_SFloat, seed, width, height,
+                        sourceMip, columns, rows, AstcEnumValues.Block4x4, mode, timestamp, arguments, fastOnly: false);
                     cmd.DispatchCompute(selector, s_SelectiveMediumClassify, 1, 1, 1);
-                RecordHdrFastQueuePasses(cmd, source, seed, width, height, sourceMip, columns, rows, mode, arguments.Buffer);
+                }
+                else
+                {
+                    timestamp?.RecordStart(cmd);
+                    if (stripProfile != null)
+                        ResetHdrMediumStrip(cmd, stripProfile, columns, rows, counter, arguments, gles);
+                    else
+                        cmd.DispatchCompute(selector, s_SelectiveMediumClassify, 1, 1, 1);
+                    RecordHdrFastQueuePasses(cmd, source, seed, width, height, sourceMip, columns, rows, mode, arguments.Buffer);
+                }
                 cmd.DispatchCompute(selector, s_SelectiveMediumEnvironment, selected, k_GlesSelectiveEnvironmentOffset);
                 cmd.DispatchCompute(selector, s_SelectiveMediumLightmap, selected, k_GlesSelectiveLightmapOffset);
                 cmd.ReleaseTemporaryRT(s_SelectiveMediumSeed);
             }
             else
             {
-                RecordHdrFastQueue(cmd, source, output, width, height, sourceMip, columns, rows, mode, timestamp, arguments.Buffer);
+                if (useFastPhases)
+                    TryRecordHdrFastPhases(cmd, source, GraphicsFormat.R16G16B16A16_SFloat, output, width, height,
+                        sourceMip, columns, rows, AstcEnumValues.Block4x4, mode, timestamp, arguments, fastOnly: false);
+                else
+                    RecordHdrFastQueue(cmd, source, output, width, height, sourceMip, columns, rows, mode, timestamp, arguments.Buffer);
                 if (stripProfile != null)
                     ResetHdrMediumStrip(cmd, stripProfile, columns, rows, counter, arguments, gles);
                 else

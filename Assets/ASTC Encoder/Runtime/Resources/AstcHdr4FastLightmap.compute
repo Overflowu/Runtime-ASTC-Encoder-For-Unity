@@ -1,7 +1,11 @@
 #pragma only_renderers vulkan gles3
+#pragma use_dxc
 #pragma kernel ClassifyFastLightmap ASTC_HDR_VARIANT ASTC_FAST_ONLY ASTC_HDR_FAST_LIGHTMAP_CLASSIFY
 #pragma kernel EncodeFastLightmap ASTC_HDR_VARIANT ASTC_FAST_ONLY ASTC_DUAL_FIXED_PACK ASTC_HDR_FAST_LIGHTMAP
+#pragma kernel EncodeFastLightmapMip0 ASTC_HDR_VARIANT ASTC_FAST_ONLY ASTC_DUAL_FIXED_PACK ASTC_HDR_FAST_LIGHTMAP ASTC_HDR_MIP0
+#pragma kernel EncodeFastLightmapFast ASTC_HDR_VARIANT ASTC_FAST_ONLY ASTC_DUAL_FIXED_PACK ASTC_HDR_FAST_LIGHTMAP ASTC_HDR_MIP0 FAST_HDR_ULTRA
 #pragma kernel ResolveFastLightmap ASTC_HDR_VARIANT ASTC_FAST_ONLY ASTC_DUAL_QUEUE_PRIMARY ASTC_DUAL_FIXED_PACK ASTC_DUAL_DIRECT_RANK ASTC_HDR_REUSE_RAW_BOUNDS ASTC_HDR_LNS_HINGES ASTC_HDR_INTEGER_MANTISSA ASTC_HDR_PAIRED_SWEEPS
+#pragma kernel ResolveFastLightmapFast ASTC_HDR_VARIANT ASTC_FAST_ONLY ASTC_DUAL_FIXED_PACK ASTC_DUAL_DIRECT_RANK ASTC_HDR_REUSE_RAW_BOUNDS ASTC_HDR_LNS_HINGES ASTC_HDR_INTEGER_MANTISSA ASTC_HDR_PAIRED_SWEEPS ASTC_HDR_RESOLVE_FAST
 
 #define BLOCK_X 4
 #define BLOCK_Y 4
@@ -13,6 +17,7 @@
 #if defined(ASTC_HDR_FAST_LIGHTMAP_CLASSIFY)
 RWByteAddressBuffer _HdrRouteArgs;
 RWByteAddressBuffer _HdrFastQueue;
+// Stage1B-v11
 RWByteAddressBuffer _HdrFastLightmapRejected;
 groupshared uint lightmapVotes[64];
 
@@ -55,8 +60,34 @@ void ClassifyFastLightmap(uint3 thread : SV_GroupThreadID, uint index : SV_Group
 #elif defined(ASTC_HDR_FAST_LIGHTMAP)
 #include "../Gpu/Shaders/AstcGpuHdrFastLightmap4x4.hlsl"
 
+// Stage1B-v40
 RWByteAddressBuffer _HdrFastLightmapRejected;
 
+#if defined(ASTC_HDR_MIP0)
+[numthreads(16, 8, 1)]
+#if defined(FAST_HDR_ULTRA)
+void EncodeFastLightmapFast(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
+#else
+void EncodeFastLightmapMip0(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
+#endif
+{
+    uint4 block = AstcEncodeHdrFastLightmap(id.xy * 4u, lane);
+    if (block.x != 0u)
+    {
+        _AstcDestTex[id.xy] = block;
+        return;
+    }
+
+    uint slot;
+    _HdrFastLightmapRejected.InterlockedAdd(12u, 1u, slot);
+    _HdrFastLightmapRejected.Store(16u + slot * 4u, id.y * _AstcBlockCountX + id.x);
+    if ((slot & 63u) == 0u)
+    {
+        uint previous;
+        _HdrFastLightmapRejected.InterlockedMax(0u, (slot >> 6u) + 1u, previous);
+    }
+}
+#else
 [numthreads(8, 8, 1)]
 void EncodeFastLightmap(uint3 id : SV_DispatchThreadID)
 {
@@ -78,6 +109,20 @@ void EncodeFastLightmap(uint3 id : SV_DispatchThreadID)
         uint previous;
         _HdrFastLightmapRejected.InterlockedMax(0u, (slot >> 6u) + 1u, previous);
     }
+}
+#endif
+#elif defined(ASTC_HDR_RESOLVE_FAST)
+ByteAddressBuffer _HdrFastLightmapRejected;
+
+[numthreads(64, 1, 1)]
+void ResolveFastLightmapFast(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _HdrFastLightmapRejected.Load(12u))
+        return;
+
+    uint index = _HdrFastLightmapRejected.Load(16u + id.x * 4u);
+    uint2 pos = uint2(index % _AstcBlockCountX, index / _AstcBlockCountX);
+    _AstcDestTex[pos] = AstcEncodeHdrFast4x4(pos * 4u);
 }
 #else
 ByteAddressBuffer _HdrFastLightmapRejected;

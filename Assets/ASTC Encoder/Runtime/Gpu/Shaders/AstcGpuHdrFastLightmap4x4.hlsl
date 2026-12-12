@@ -1,11 +1,11 @@
 // The source is binary16 and already sanitized to the supported finite HDR range.
 float3 AstcLightmapRgbToLns(float3 rgb)
 {
-    uint3 bits = f32tof16(rgb);
-    float3 fraction = (float3)((bits & 1023u) << 1u);
-    float3 exponent = (float3)(bits >> 10u);
-    float3 mantissa = min(min(fraction * (4.0 / 3.0), fraction + 128.0), (fraction + 512.0) * (4.0 / 5.0));
-    return (mantissa + exponent * 2048.0 + 1.0) * float3(bits != 0u);
+    float3 v = max(rgb, 3.0517578125e-5);
+    float3 e = (float3)asuint(v) * (1.0 / 8388608.0) - 112.0;
+    float3 f = frac(e);
+    float3 hump1 = min(min(f * (2048.0 / 3.0) + 1.0, 129.0), 410.6 - f * 409.6);
+    return e * 2048.0 + hump1;
 }
 
 // These three CEM 11 delta modes cover the narrow Lightmap representation.
@@ -15,8 +15,8 @@ bool AstcFindLightmapDelta(float3 low, float3 high, out uint major, out uint mod
     major = mode = shift = slopeBits = 0u;
     baseCode = spanCode = 0;
     colorCode = slopeCode = 0;
-    int3 e0 = (int3)min(floor(low * (1.0 / 16.0) + 0.5), 4095.0);
-    int3 e1 = (int3)min(floor(high * (1.0 / 16.0) + 0.5), 4095.0);
+    int3 e0 = (int3)min(low * (1.0 / 16.0) + 0.5, 4095.0);
+    int3 e1 = (int3)min(high * (1.0 / 16.0) + 0.5, 4095.0);
     if (max(e1.r, max(e1.g, e1.b)) < max(e0.r, max(e0.g, e0.b)))
         return false;
 
@@ -27,7 +27,6 @@ bool AstcFindLightmapDelta(float3 low, float3 high, out uint major, out uint mod
     int2 colorDelta = base - b.gb;
     int span = base - a.r;
     int2 slope = a.r - a.gb - colorDelta;
-#if defined(SHADER_API_GLES3)
     int chroma = max(colorDelta.x, colorDelta.y);
     int slopeMin = min(slope.x, slope.y), slopeMax = max(slope.x, slope.y);
     if (span < 0 || span > 127)
@@ -46,217 +45,296 @@ bool AstcFindLightmapDelta(float3 low, float3 high, out uint major, out uint mod
     spanCode = (span + (int)roundOffset) >> shift;
     slopeCode = (slope + (int)roundOffset) >> shift;
     return true;
-#else
-    static const uint modes[3] = { 7u, 6u, 4u };
-    [unroll] for (uint i = 0u; i < 3u; ++i)
-    {
-        mode = modes[i];
-        shift = (mode >> 1u) ^ 3u;
-        uint colorBits = mode == 4u ? 8u : mode == 6u ? 7u : 6u;
-        uint spanBits = mode == 4u ? 6u : 7u;
-        slopeBits = mode == 7u ? 6u : 5u;
-        int roundOffset = (int)((1u << shift) >> 1u);
-        baseCode = min((int)((1u << (12u - shift)) - 1u), (base + roundOffset) >> (int)shift);
-        colorCode = (colorDelta + roundOffset) >> (int)shift;
-        spanCode = (span + roundOffset) >> (int)shift;
-        slopeCode = (slope + roundOffset) >> (int)shift;
-        int slopeLimit = (int)(1u << (slopeBits - 1u));
-        if (any(colorCode < 0) || any(colorCode >= (int)(1u << colorBits)) ||
-            spanCode < 0 || spanCode >= (int)(1u << spanBits) ||
-            any(slopeCode < -slopeLimit) || any(slopeCode >= slopeLimit))
-            continue;
-
-        return true;
-    }
-    return false;
-#endif
 }
 
-void AstcQuantizeLightmapQ256(float3 low, float3 high, out float3 decodedLow, out float3 decodedHigh)
+void AstcQuantizeLightmapQ256(float3 low, float3 high, out float3 decodedLow, out float3 decodedHigh,
+    out uint3 epLo, out uint3 epHi)
 {
-    const float3 reciprocal = float3(1.0 / 256.0, 1.0 / 256.0, 1.0 / 512.0);
-    const float3 limit = float3(255.0, 255.0, 127.0);
-    uint3 directLow = (uint3)min(floor(low * reciprocal + 0.5), limit);
-    uint3 directHigh = (uint3)min(floor(high * reciprocal + 0.5), limit);
-    decodedLow = (float3)(directLow << uint3(8u, 8u, 9u));
-    decodedHigh = (float3)(directHigh << uint3(8u, 8u, 9u));
-    g_AstcHdrWork[0].x = directLow.r;
-    g_AstcHdrWork[1].x = directHigh.r;
-    g_AstcHdrWork[2].x = directLow.g;
-    g_AstcHdrWork[3].x = directHigh.g;
-    g_AstcHdrWork[4].x = directLow.b | 128u;
-    g_AstcHdrWork[5].x = directHigh.b | 128u;
-
+#if defined(FAST_HDR_ULTRA)
+    int3 q0 = (int3)min(low * (1.0 / 32.0) + 0.5, 2047.0);
+    int3 q1 = (int3)min(high * (1.0 / 32.0) + 0.5, 2047.0);
+    uint major = (q1.g >= max(q1.r, q1.b)) ? 1u : (q1.b > max(q1.r, q1.g)) ? 2u : 0u;
+    int3 qa = major == 0u ? q0 : major == 1u ? q0.grb : q0.bgr;
+    int3 qb = major == 0u ? q1 : major == 1u ? q1.grb : q1.bgr;
+    int baseCode = qb.r;
+    int2 colorCode = baseCode - qb.gb;
+    int spanCode = baseCode - qa.r;
+    int2 slopeCode = (qa.r - qa.gb) - colorCode;
+    [branch] if (max(q1.r, max(q1.g, q1.b)) >= max(q0.r, max(q0.g, q0.b)) &&
+        spanCode >= 0 && spanCode <= 63 &&
+        all(colorCode >= 0) && all(colorCode <= 255) &&
+        all(slopeCode >= -16) && all(slopeCode <= 15))
+    {
+        decodedLow = (float3)clamp(q0 * 32, 0, 65520);
+        decodedHigh = (float3)clamp(q1 * 32, 0, 65520);
+        uint a = (uint)baseCode, b0 = (uint)colorCode.x, b1 = (uint)colorCode.y;
+        uint c = (uint)spanCode, d0 = (uint)slopeCode.x & 31u, d1 = (uint)slopeCode.y & 31u;
+        epLo = uint3(
+            a & 255u,
+            b0 & 127u,
+            ((major & 1u) << 7u) | ((b0 >> 1u) & 64u) | ((a >> 4u) & 32u) | d0);
+        epHi = uint3(
+            ((a >> 2u) & 64u) | (c & 63u),
+            128u | (b1 & 127u),
+            ((major << 6u) & 128u) | ((b1 >> 1u) & 64u) | ((a >> 5u) & 32u) | d1);
+    }
+    else
+    {
+        const float3 reciprocal = float3(1.0 / 256.0, 1.0 / 256.0, 1.0 / 512.0);
+        const float3 limit = float3(255.0, 255.0, 127.0);
+        uint3 directLow = (uint3)min(low * reciprocal + 0.5, limit);
+        uint3 directHigh = (uint3)min(high * reciprocal + 0.5, limit);
+        decodedLow = (float3)(directLow << uint3(8u, 8u, 9u));
+        decodedHigh = (float3)(directHigh << uint3(8u, 8u, 9u));
+        epLo = uint3(directLow.r, directLow.g, directLow.b | 128u);
+        epHi = uint3(directHigh.r, directHigh.g, directHigh.b | 128u);
+    }
+#else
     uint major, mode, shift, slopeBits;
     int baseCode, spanCode;
     int2 colorCode, slopeCode;
-    if (!AstcFindLightmapDelta(low, high, major, mode, shift, baseCode, colorCode, spanCode, slopeCode, slopeBits))
-        return;
-
-    int3 reconstructedHigh = baseCode - int3(0, colorCode);
-    int3 reconstructedLow = reconstructedHigh - spanCode - int3(0, slopeCode);
-    int stepLns = (int)(16u << shift);
-    float3 candidateLow = (float3)clamp(reconstructedLow * stepLns, 0, 65520);
-    float3 candidateHigh = (float3)clamp(reconstructedHigh * stepLns, 0, 65520);
-    candidateLow = major == 0u ? candidateLow : major == 1u ? candidateLow.grb : candidateLow.bgr;
-    candidateHigh = major == 0u ? candidateHigh : major == 1u ? candidateHigh.grb : candidateHigh.bgr;
-    float3 directErrorLow = decodedLow - low, directErrorHigh = decodedHigh - high;
-    float3 deltaErrorLow = candidateLow - low, deltaErrorHigh = candidateHigh - high;
-    if (dot(deltaErrorLow, deltaErrorLow) + dot(deltaErrorHigh, deltaErrorHigh) <
-        dot(directErrorLow, directErrorLow) + dot(directErrorHigh, directErrorHigh))
+    [branch] if (AstcFindLightmapDelta(low, high, major, mode, shift, baseCode, colorCode, spanCode, slopeCode, slopeBits))
     {
-        uint slopeMask = (1u << slopeBits) - 1u;
-#if defined(SHADER_API_GLES3)
+        int3 reconstructedHigh = baseCode - int3(0, colorCode);
+        int3 reconstructedLow = reconstructedHigh - spanCode - int3(0, slopeCode);
+        int stepLns = mode == 4u ? 32 : 16;
+        float3 cLow = (float3)clamp(reconstructedLow * stepLns, 0, 65520);
+        float3 cHigh = (float3)clamp(reconstructedHigh * stepLns, 0, 65520);
+        decodedLow = major == 0u ? cLow : major == 1u ? cLow.grb : cLow.bgr;
+        decodedHigh = major == 0u ? cHigh : major == 1u ? cHigh.grb : cHigh.bgr;
+        uint slopeMask = mode == 7u ? 63u : 31u;
         uint a = (uint)baseCode, b0 = (uint)colorCode.x, b1 = (uint)colorCode.y;
         uint c = (uint)spanCode, d0 = (uint)slopeCode.x & slopeMask, d1 = (uint)slopeCode.y & slopeMask;
         uint2 extraB = mode == 7u ? uint2(a >> 9u, a >> 10u) : uint2(b0 >> 6u, b1 >> 6u);
         uint2 extraD = mode == 4u ? uint2(b0 >> 7u, b1 >> 7u) : uint2(a >> 11u, c >> 6u);
         uint2 extraA = mode == 7u ? uint2(d0 >> 5u, d1 >> 5u) : uint2(a >> 9u, a >> 10u);
-        g_AstcHdrWork[0].x = a & 255u;
-        g_AstcHdrWork[1].x = ((mode & 1u) << 7u) | ((a >> 2u) & 64u) | (c & 63u);
-        g_AstcHdrWork[2].x = ((mode << 6u) & 128u) | ((extraB.x & 1u) << 6u) | (b0 & 63u);
-        g_AstcHdrWork[3].x = ((mode << 5u) & 128u) | ((extraB.y & 1u) << 6u) | (b1 & 63u);
-        g_AstcHdrWork[4].x = ((major & 1u) << 7u) | ((extraD.x & 1u) << 6u) | ((extraA.x & 1u) << 5u) | (d0 & 31u);
-        g_AstcHdrWork[5].x = ((major << 6u) & 128u) | ((extraD.y & 1u) << 6u) | ((extraA.y & 1u) << 5u) | (d1 & 31u);
-#else
-        AstcPackHdrRgbDeltaMode(major, mode, (uint)baseCode, (uint)colorCode.x, (uint)colorCode.y,
-            (uint)spanCode, (uint)slopeCode.x & slopeMask, (uint)slopeCode.y & slopeMask);
-        [unroll] for (uint endpoint = 0u; endpoint < 6u; ++endpoint)
-            g_AstcHdrWork[endpoint].x = g_AstcHdrWork[endpoint].y;
-#endif
-        decodedLow = candidateLow;
-        decodedHigh = candidateHigh;
+        epLo = uint3(
+            a & 255u,
+            ((mode << 6u) & 128u) | ((extraB.x & 1u) << 6u) | (b0 & 63u),
+            ((major & 1u) << 7u) | ((extraD.x & 1u) << 6u) | ((extraA.x & 1u) << 5u) | (d0 & 31u));
+        epHi = uint3(
+            ((mode & 1u) << 7u) | ((a >> 2u) & 64u) | (c & 63u),
+            ((mode << 5u) & 128u) | ((extraB.y & 1u) << 6u) | (b1 & 63u),
+            ((major << 6u) & 128u) | ((extraD.y & 1u) << 6u) | ((extraA.y & 1u) << 5u) | (d1 & 31u));
     }
+    else
+    {
+        const float3 reciprocal = float3(1.0 / 256.0, 1.0 / 256.0, 1.0 / 512.0);
+        const float3 limit = float3(255.0, 255.0, 127.0);
+        uint3 directLow = (uint3)min(low * reciprocal + 0.5, limit);
+        uint3 directHigh = (uint3)min(high * reciprocal + 0.5, limit);
+        decodedLow = (float3)(directLow << uint3(8u, 8u, 9u));
+        decodedHigh = (float3)(directHigh << uint3(8u, 8u, 9u));
+        epLo = uint3(directLow.r, directLow.g, directLow.b | 128u);
+        epHi = uint3(directHigh.r, directHigh.g, directHigh.b | 128u);
+    }
+#endif
 }
 
-uint4 AstcPackLightmapQ32(float3 projection, float offset)
+uint3 AstcQuantizeLightmapQ32Line(float4 s32)
 {
-    float4 rows[4];
-    float horizontal = 0.0;
-    [unroll] for (uint y = 0u; y < 4u; ++y)
-    {
-        uint index = y * 4u;
-        rows[y] = saturate(float4(dot(AstcFetchHdr4Rgb(index), projection),
-            dot(AstcFetchHdr4Rgb(index + 1u), projection), dot(AstcFetchHdr4Rgb(index + 2u), projection),
-            dot(AstcFetchHdr4Rgb(index + 3u), projection)) + offset);
-        horizontal += abs(rows[y].w - rows[y].x);
-    }
-    float4 vertical = abs(rows[3] - rows[0]);
+    float3 u = float3(s32.x, (s32.y + s32.z) * 0.5, s32.w);
+#if defined(FAST_HDR_ULTRA)
+    return (uint3)(u + 0.5);
+#else
+    uint3 upper = (uint3)(u >= 16.0);
+    float3 folded = min(u, 32.0 - u);
+    return min((uint3)(folded + 0.5), 15u) ^ (upper * 31u);
+#endif
+}
+
+uint AstcPackLightmapDelta10(float3 d)
+{
+    uint3 q = (uint3)clamp(d * 0.5 + 512.5, 0.0, 1023.0);
+    return q.r | (q.g << 10u) | (q.b << 20u);
+}
+
+float4 AstcDotLightmapRow32(uint4 rowPx, float3 proj64, float off32)
+{
+    uint4 b = rowPx >> 20u;
+    uint4 g = (rowPx >> 10u) & 1023u;
+    uint4 r = rowPx & 1023u;
+    return clamp((float4)r * proj64.r + (float4)g * proj64.g + (float4)b * proj64.b + off32, 0.0, 32.0);
+}
+
+uint4 AstcPackLightmapQ32Rows(float4 r0, float4 r1, float4 r2, float4 r3)
+{
+    float horizontal = abs(r0.w - r0.x) + abs(r1.w - r1.x) + abs(r2.w - r2.x) + abs(r3.w - r3.x);
+    float4 vertical = abs(r3 - r0);
     bool reduceY = horizontal >= ((vertical.x + vertical.y) + vertical.z) + vertical.w;
-    uint4 ranks;
-    [unroll] for (uint i = 0u; i < 4u; ++i)
-    {
-        float4 samples = reduceY ? float4(rows[0][i], rows[1][i], rows[2][i], rows[3][i]) : rows[i];
-        uint3 code = uint3(AstcHdrQ32Rank(samples.x), AstcHdrQ32Rank((samples.y + samples.z) * 0.5),
-            AstcHdrQ32Rank(samples.w));
-        ranks[i] = code.x | (code.y << 5u) | (code.z << 10u);
-    }
+    uint3 c0 = AstcQuantizeLightmapQ32Line(reduceY ? float4(r0.x, r1.x, r2.x, r3.x) : r0);
+    uint3 c1 = AstcQuantizeLightmapQ32Line(reduceY ? float4(r0.y, r1.y, r2.y, r3.y) : r1);
+    uint3 c2 = AstcQuantizeLightmapQ32Line(reduceY ? float4(r0.z, r1.z, r2.z, r3.z) : r2);
+    uint3 c3 = AstcQuantizeLightmapQ32Line(reduceY ? float4(r0.w, r1.w, r2.w, r3.w) : r3);
 
     uint lowBits, highBits;
-    if (reduceY)
+    [branch] if (reduceY)
     {
-        const uint4 shifts = uint4(0u, 5u, 10u, 15u);
-        uint4 a = (ranks & 31u) << shifts;
-        uint4 b = ((ranks >> 5u) & 31u) << shifts;
-        uint4 c = (ranks >> 10u) << shifts;
-        uint packedA = a.x | a.y | a.z | a.w;
-        uint packedB = b.x | b.y | b.z | b.w;
-        uint packedC = c.x | c.y | c.z | c.w;
+        uint packedA = c0.x | (c1.x << 5u) | (c2.x << 10u) | (c3.x << 15u);
+        uint packedB = c0.y | (c1.y << 5u) | (c2.y << 10u) | (c3.y << 15u);
+        uint packedC = c0.z | (c1.z << 5u) | (c2.z << 10u) | (c3.z << 15u);
         lowBits = packedA | (packedB << 20u);
         highBits = (packedB >> 12u) | (packedC << 8u);
     }
     else
     {
-        lowBits = ranks.x | (ranks.y << 15u) | (ranks.z << 30u);
-        highBits = (ranks.z >> 2u) | (ranks.w << 13u);
+        uint l0 = c0.x | (c0.y << 5u) | (c0.z << 10u);
+        uint l1 = c1.x | (c1.y << 5u) | (c1.z << 10u);
+        uint l2 = c2.x | (c2.y << 5u) | (c2.z << 10u);
+        uint l3 = c3.x | (c3.y << 5u) | (c3.z << 10u);
+        lowBits = l0 | (l1 << 15u) | (l2 << 30u);
+        highBits = (l2 >> 2u) | (l3 << 13u);
     }
     return uint4(reduceY ? 0x233u : 0x3dfu, 0u, reversebits(highBits), reversebits(lowBits));
 }
 
-uint4 AstcEncodeHdrFastLightmap(uint2 basePixel)
+uint4 AstcPackLightmapQ32(uint4 p0, uint4 p1, uint4 p2, uint4 p3, float3 projStep, float offStep)
 {
-    float4 firstColor = 0.0, minColor = 65504.0, maxColor = 0.0;
-    float3 sumLns = 0.0;
-#if defined(SHADER_API_GLES3)
-    [loop] for (uint pair = 0u; pair < 8u; ++pair)
-    {
-        uint2 pos = basePixel + uint2((pair & 1u) * 2u, pair >> 1u);
-        uint2 next = pos + uint2(1u, 0u);
-        float4 a = _AstcSourceTex.Load(int3(pos, _AstcMipLevel));
-        float4 b = _AstcSourceTex.Load(int3(next, _AstcMipLevel));
-        a = a > 0.0 ? min(a, 65504.0) : 0.0;
-        b = b > 0.0 ? min(b, 65504.0) : 0.0;
-        if (pair == 0u)
-            firstColor = a;
-        minColor = min(minColor, min(a, b));
-        maxColor = max(maxColor, max(a, b));
-        float3 x = AstcLightmapRgbToLns(a.rgb), y = AstcLightmapRgbToLns(b.rgb);
-        uint3 lo = (uint3)floor(x + 0.5), hi = (uint3)floor(y + 0.5);
-        g_AstcPackedBlock[pair] = uint4(lo.r | (lo.g << 16u), lo.b, hi.r | (hi.g << 16u), hi.b);
-        sumLns += x;
-        sumLns += y;
-    }
-#else
-    uint2 viewportEnd = uint2(_AstcSrcWidth, _AstcSrcHeight) - 1u;
-    [loop] for (uint index = 0u; index < 16u; ++index)
-    {
-        uint2 pos = min(basePixel + uint2(index & 3u, index >> 2u), viewportEnd);
-        float4 color = _AstcSourceTex.Load(int3(pos, _AstcMipLevel));
-        color = float4(color.r > 0.0 ? min(color.r, 65504.0) : 0.0,
-            color.g > 0.0 ? min(color.g, 65504.0) : 0.0,
-            color.b > 0.0 ? min(color.b, 65504.0) : 0.0,
-            color.a > 0.0 ? min(color.a, 65504.0) : 0.0);
-        if (index == 0u)
-            firstColor = color;
-        minColor = min(minColor, color);
-        maxColor = max(maxColor, color);
+    float3 proj64 = projStep * 32.0;
+    float off32 = offStep * 32.0;
+    return AstcPackLightmapQ32Rows(
+        AstcDotLightmapRow32(p0, proj64, off32),
+        AstcDotLightmapRow32(p1, proj64, off32),
+        AstcDotLightmapRow32(p2, proj64, off32),
+        AstcDotLightmapRow32(p3, proj64, off32));
+}
 
-        float3 lns = AstcLightmapRgbToLns(color.rgb);
-        uint2 packed = AstcPackRgba16(float4(lns, 0.0));
-        uint slot = index >> 1u;
-        if ((index & 1u) == 0u)
-            g_AstcPackedBlock[slot].xy = packed;
-        else
-            g_AstcPackedBlock[slot].zw = packed;
-        sumLns += lns;
+#if defined(ASTC_HDR_MIP0)
+SamplerState sampler_AstcSourceTex;
+
+float4 AstcLightmapLns4(float4 c)
+{
+    float4 e0 = (float4)asuint(max(c, 3.0517578125e-5)) * (1.0 / 8388608.0);
+    float4 f = frac(e0);
+    float4 hump1 = min(min(f * (2048.0 / 3.0) - 229375.0, -229247.0),
+        -228965.4 - f * 409.6);
+    return e0 * 2048.0 + hump1;
+}
+
+float AstcLightmapMin4(float4 v)
+{
+    float2 m = min(v.xy, v.zw);
+    return min(m.x, m.y);
+}
+
+float AstcLightmapMax4(float4 v)
+{
+    float2 m = max(v.xy, v.zw);
+    return max(m.x, m.y);
+}
+
+uint4 AstcEncodeHdrFastLightmap(uint2 basePixel, uint lane)
+{
+    float2 invSize = rcp(float2(_AstcSrcWidth, _AstcSrcHeight));
+    float2 uv0 = (float2(basePixel) + float2(1.0, 1.0)) * invSize;
+    float2 uv1 = uv0 + float2(2.0 * invSize.x, 0.0);
+    float2 uv2 = uv0 + float2(0.0, 2.0 * invSize.y);
+    float2 uv3 = uv0 + 2.0 * invSize;
+
+    float4 r0 = _AstcSourceTex.GatherRed(sampler_AstcSourceTex, uv0);
+    float4 r1 = _AstcSourceTex.GatherRed(sampler_AstcSourceTex, uv1);
+    float4 r2 = _AstcSourceTex.GatherRed(sampler_AstcSourceTex, uv2);
+    float4 r3 = _AstcSourceTex.GatherRed(sampler_AstcSourceTex, uv3);
+    float4 g0 = _AstcSourceTex.GatherGreen(sampler_AstcSourceTex, uv0);
+    float4 g1 = _AstcSourceTex.GatherGreen(sampler_AstcSourceTex, uv1);
+    float4 g2 = _AstcSourceTex.GatherGreen(sampler_AstcSourceTex, uv2);
+    float4 g3 = _AstcSourceTex.GatherGreen(sampler_AstcSourceTex, uv3);
+    float4 b0 = _AstcSourceTex.GatherBlue(sampler_AstcSourceTex, uv0);
+    float4 b1 = _AstcSourceTex.GatherBlue(sampler_AstcSourceTex, uv1);
+    float4 b2 = _AstcSourceTex.GatherBlue(sampler_AstcSourceTex, uv2);
+    float4 b3 = _AstcSourceTex.GatherBlue(sampler_AstcSourceTex, uv3);
+
+#if defined(FAST_HDR_ULTRA)
+    float4 a0 = _AstcSourceTex.GatherAlpha(sampler_AstcSourceTex, uv0);
+    float4 a1 = _AstcSourceTex.GatherAlpha(sampler_AstcSourceTex, uv1);
+    float4 a2 = _AstcSourceTex.GatherAlpha(sampler_AstcSourceTex, uv2);
+    float4 a3 = _AstcSourceTex.GatherAlpha(sampler_AstcSourceTex, uv3);
+    float a0w = a0.w;
+    float minA = AstcLightmapMin4(min(min(a0, a1), min(a2, a3)));
+    float maxA = AstcLightmapMax4(max(max(a0, a1), max(a2, a3)));
+    bool opaque = (minA >= 0.999 && maxA <= 1.001);
+#else
+    bool opaque = true;
+    float minA = 1.0, maxA = 1.0, a0w = 1.0;
+    if (_AstcMode != ASTC_MODE_HDR_RGB)
+    {
+        float4 a0 = _AstcSourceTex.GatherAlpha(sampler_AstcSourceTex, uv0);
+        float4 a1 = _AstcSourceTex.GatherAlpha(sampler_AstcSourceTex, uv1);
+        float4 a2 = _AstcSourceTex.GatherAlpha(sampler_AstcSourceTex, uv2);
+        float4 a3 = _AstcSourceTex.GatherAlpha(sampler_AstcSourceTex, uv3);
+        a0w = a0.w;
+        minA = AstcLightmapMin4(min(min(a0, a1), min(a2, a3)));
+        maxA = AstcLightmapMax4(max(max(a0, a1), max(a2, a3)));
+        opaque = (minA >= 0.999 && maxA <= 1.001);
     }
 #endif
 
-    bool opaque = _AstcMode == ASTC_MODE_HDR_RGB || (minColor.a >= 0.999 && maxColor.a <= 1.001);
-    float4 colorSpan = maxColor - minColor;
-    float4 constantTolerance = max(abs(maxColor) * 1e-4, 1e-5);
-    if (all(colorSpan.rgb <= constantTolerance.rgb) && (opaque || colorSpan.a <= constantTolerance.a))
-    {
-        return AstcEncodeVoidExtentHDR(uint4(AstcFloatToHalfU16(firstColor.r), AstcFloatToHalfU16(firstColor.g),
-            AstcFloatToHalfU16(firstColor.b), opaque ? 0x3C00u : AstcFloatToHalfU16(firstColor.a)));
-    }
+    float3 minRaw = float3(
+        AstcLightmapMin4(min(min(r0, r1), min(r2, r3))),
+        AstcLightmapMin4(min(min(g0, g1), min(g2, g3))),
+        AstcLightmapMin4(min(min(b0, b1), min(b2, b3))));
+    float3 maxRaw = float3(
+        AstcLightmapMax4(max(max(r0, r1), max(r2, r3))),
+        AstcLightmapMax4(max(max(g0, g1), max(g2, g3))),
+        AstcLightmapMax4(max(max(b0, b1), max(b2, b3))));
+    float3 minLns = AstcLightmapRgbToLns(minRaw);
+    float3 maxLns = AstcLightmapRgbToLns(maxRaw);
+    float3 span = maxLns - minLns;
 
-    float3 minLns = AstcLightmapRgbToLns(minColor.rgb);
-    float3 span = AstcLightmapRgbToLns(maxColor.rgb) - minLns;
+    float alphaTol = max(abs(maxA) * 1e-4, 1e-5);
+    [branch] if (all(span <= 0.25) && (opaque || (maxA - minA) <= alphaTol))
+    {
+        float4 firstColor = clamp(float4(r0.w, g0.w, b0.w, a0w), 0.0, 65504.0);
+        return AstcEncodeVoidExtentHDR(uint4(AstcFloatToHalfU16(firstColor.r),
+            AstcFloatToHalfU16(firstColor.g), AstcFloatToHalfU16(firstColor.b),
+            opaque ? 0x3C00u : AstcFloatToHalfU16(firstColor.a)));
+    }
     if (!opaque || any(span > 1024.0))
         return 0u;
 
-    // Fit RGB against the pixel's widest channel in one sweep of the packed tile.
-    float3 mean = sumLns * (1.0 / 16.0);
-    uint major = span.r >= max(span.g, span.b) ? 0u : span.g >= span.b ? 1u : 2u;
-    float sumScalar = 0.0, sumSquared = 0.0;
-    float3 sumCross = 0.0;
-    [loop] for (uint pair = 0u; pair < 8u; ++pair)
-    {
-        uint4 packed = g_AstcPackedBlock[pair];
-        float3 first = float3(packed.x & 65535u, packed.x >> 16u, packed.y & 65535u) - minLns;
-        float3 second = float3(packed.z & 65535u, packed.z >> 16u, packed.w & 65535u) - minLns;
-        float a = first[major], b = second[major];
-        sumScalar += a + b;
-        sumSquared += a * a + b * b;
-        sumCross += a * first + b * second;
-    }
-    float scalarMean = sumScalar * (1.0 / 16.0);
-    float3 centeredMean = mean - minLns;
-    float variance = sumSquared - sumScalar * scalarMean;
-    float3 slope = (sumCross - sumScalar * centeredMean) / max(variance, 1.0);
-    float3 low = clamp(mean - slope * scalarMean, 0.0, 65535.0);
-    float3 high = clamp(low + slope * span[major], 0.0, 65535.0);
+    r0 = AstcLightmapLns4(r0); g0 = AstcLightmapLns4(g0); b0 = AstcLightmapLns4(b0);
+    r1 = AstcLightmapLns4(r1); g1 = AstcLightmapLns4(g1); b1 = AstcLightmapLns4(b1);
+    r2 = AstcLightmapLns4(r2); g2 = AstcLightmapLns4(g2); b2 = AstcLightmapLns4(b2);
+    r3 = AstcLightmapLns4(r3); g3 = AstcLightmapLns4(g3); b3 = AstcLightmapLns4(b3);
+
+#if defined(FAST_HDR_ULTRA)
+    float4 du0 = r0 + g0 + b0;
+    float4 du1 = r1 + g1 + b1;
+    float4 du2 = r2 + g2 + b2;
+    float4 du3 = r3 + g3 + b3;
+    float minLuma = minLns.r + minLns.g + minLns.b;
+    float4 mr0 = float4(r0.wy, r1.wy) - minLns.r;
+    float4 mg0 = float4(g0.wy, g1.wy) - minLns.g;
+    float4 mb0 = float4(b0.wy, b1.wy) - minLns.b;
+    float4 mr1 = float4(r2.wy, r3.wy) - minLns.r;
+    float4 mg1 = float4(g2.wy, g3.wy) - minLns.g;
+    float4 mb1 = float4(b2.wy, b3.wy) - minLns.b;
+    float4 du0_m = float4(du0.wy, du1.wy) - minLuma;
+    float4 du1_m = float4(du2.wy, du3.wy) - minLuma;
+    float3 sumD = float3(dot(mr0, 1.0) + dot(mr1, 1.0), dot(mg0, 1.0) + dot(mg1, 1.0), dot(mb0, 1.0) + dot(mb1, 1.0));
+    float3 lumaCross = float3(dot(mr0, du0_m) + dot(mr1, du1_m), dot(mg0, du0_m) + dot(mg1, du1_m), dot(mb0, du0_m) + dot(mb1, du1_m));
+    float lumaSquare = dot(du0_m, du0_m) + dot(du1_m, du1_m);
+#else
+    float4 mr0 = float4(r0.wy, r1.wy) - minLns.r;
+    float4 mg0 = float4(g0.wy, g1.wy) - minLns.g;
+    float4 mb0 = float4(b0.wy, b1.wy) - minLns.b;
+    float4 mr1 = float4(r2.wy, r3.wy) - minLns.r;
+    float4 mg1 = float4(g2.wy, g3.wy) - minLns.g;
+    float4 mb1 = float4(b2.wy, b3.wy) - minLns.b;
+    float4 du0_m = mr0 + mg0 + mb0;
+    float4 du1_m = mr1 + mg1 + mb1;
+    float3 sumD = float3(dot(mr0, 1.0) + dot(mr1, 1.0), dot(mg0, 1.0) + dot(mg1, 1.0), dot(mb0, 1.0) + dot(mb1, 1.0));
+    float3 lumaCross = float3(dot(mr0, du0_m) + dot(mr1, du1_m), dot(mg0, du0_m) + dot(mg1, du1_m), dot(mb0, du0_m) + dot(mb1, du1_m));
+    float lumaSquare = dot(du0_m, du0_m) + dot(du1_m, du1_m);
+#endif
+
+    float3 mean = minLns + sumD * (1.0 / 8.0);
+    float centerShift3 = (sumD.r + sumD.g + sumD.b) * (1.0 / 8.0);
+    float variance9 = lumaSquare - (8.0 * centerShift3) * centerShift3;
+    float3 slope3 = (lumaCross - sumD * centerShift3) / max(variance9, 9.0);
+    float center3 = mean.r + mean.g + mean.b;
+    float3 low = clamp(mean + slope3 * ((minLns.r + minLns.g + minLns.b) - center3), 0.0, 65535.0);
+    float3 high = clamp(mean + slope3 * ((maxLns.r + maxLns.g + maxLns.b) - center3), 0.0, 65535.0);
     if (max(low.r, max(low.g, low.b)) > max(high.r, max(high.g, high.b)))
     {
         float3 swap = low;
@@ -265,22 +343,128 @@ uint4 AstcEncodeHdrFastLightmap(uint2 basePixel)
     }
 
     float3 decodedLow, decodedHigh;
-    AstcQuantizeLightmapQ256(low, high, decodedLow, decodedHigh);
+    uint3 epLo, epHi;
+    AstcQuantizeLightmapQ256(low, high, decodedLow, decodedHigh, epLo, epHi);
+    uint epX = (11u << 13u) | (epLo.r << 17u) | (epHi.r << 25u);
+    uint epY = (epHi.r >> 7u) | (epLo.g << 1u) | (epHi.g << 9u) | (epLo.b << 17u) | (epHi.b << 25u);
+    uint epZ = epHi.b >> 7u;
+
+#if defined(FAST_HDR_ULTRA)
+    float d0 = decodedLow.r + decodedLow.g + decodedLow.b;
+    float d1 = decodedHigh.r + decodedHigh.g + decodedHigh.b;
+    float width = d1 - d0;
+    float lumaScale = abs(width) > 3.0 ? rcp(width) : 0.0;
+    float lumaBias = -d0 * lumaScale;
+    float4 q0 = saturate(du0 * lumaScale + lumaBias) * 31.0;
+    float4 q1 = saturate(du1 * lumaScale + lumaBias) * 31.0;
+    float4 q2 = saturate(du2 * lumaScale + lumaBias) * 31.0;
+    float4 q3 = saturate(du3 * lumaScale + lumaBias) * 31.0;
+#else
     float3 delta = decodedHigh - decodedLow;
     float lengthSquared = dot(delta, delta);
     float3 projection = delta * (lengthSquared > 1e-6 ? 1.0 / lengthSquared : 0.0);
     float offset = -dot(decodedLow, projection);
-    uint4 block = AstcPackLightmapQ32(projection, offset);
-#if defined(SHADER_API_GLES3)
-    uint a = g_AstcHdrWork[0].x, b = g_AstcHdrWork[1].x, c = g_AstcHdrWork[2].x;
-    uint d = g_AstcHdrWork[3].x, e = g_AstcHdrWork[4].x, f = g_AstcHdrWork[5].x;
+    float4 q0 = saturate(r0 * projection.r + g0 * projection.g + b0 * projection.b + offset) * 32.0;
+    float4 q1 = saturate(r1 * projection.r + g1 * projection.g + b1 * projection.b + offset) * 32.0;
+    float4 q2 = saturate(r2 * projection.r + g2 * projection.g + b2 * projection.b + offset) * 32.0;
+    float4 q3 = saturate(r3 * projection.r + g3 * projection.g + b3 * projection.b + offset) * 32.0;
+#endif
+    uint4 block = AstcPackLightmapQ32Rows(
+        float4(q0.wz, q1.wz), float4(q0.xy, q1.xy),
+        float4(q2.wz, q3.wz), float4(q2.xy, q3.xy));
+    block.x |= epX;
+    block.y = epY;
+    block.z |= epZ;
+    return block;
+}
+#else
+uint4 AstcLoadLightmapRow(uint2 rp, bool isFirstRow, inout float4 firstColor, inout float minA, inout float maxA,
+    inout float3 minLns, inout float3 maxLns, inout float3 firstLns,
+    inout float3 sumD, inout float3 lumaCross, inout float lumaSquare)
+{
+    float4 a0 = _AstcSourceTex.Load(int3(rp, _AstcMipLevel));
+    float4 a1 = _AstcSourceTex.Load(int3(rp + uint2(1u, 0u), _AstcMipLevel));
+    float4 a2 = _AstcSourceTex.Load(int3(rp + uint2(2u, 0u), _AstcMipLevel));
+    float4 a3 = _AstcSourceTex.Load(int3(rp + uint2(3u, 0u), _AstcMipLevel));
+    minA = min(minA, min(min(a0.a, a1.a), min(a2.a, a3.a)));
+    maxA = max(maxA, max(max(a0.a, a1.a), max(a2.a, a3.a)));
+
+    float3 p0 = AstcLightmapRgbToLns(a0.rgb);
+    float3 p1 = AstcLightmapRgbToLns(a1.rgb);
+    float3 p2 = AstcLightmapRgbToLns(a2.rgb);
+    float3 p3 = AstcLightmapRgbToLns(a3.rgb);
+    if (isFirstRow)
+    {
+        firstColor = a0;
+        firstLns = p0;
+    }
+    minLns = min(minLns, min(min(p0, p1), min(p2, p3)));
+    maxLns = max(maxLns, max(max(p0, p1), max(p2, p3)));
+    float3 d0 = p0 - firstLns, d1 = p1 - firstLns, d2 = p2 - firstLns, d3 = p3 - firstLns;
+    float du0 = d0.r + d0.g + d0.b;
+    float du1 = d1.r + d1.g + d1.b;
+    float du2 = d2.r + d2.g + d2.b;
+    float du3 = d3.r + d3.g + d3.b;
+    sumD += (d0 + d1) + (d2 + d3);
+    lumaCross += (d0 * du0 + d1 * du1) + (d2 * du2 + d3 * du3);
+    lumaSquare += (du0 * du0 + du1 * du1) + (du2 * du2 + du3 * du3);
+    return uint4(AstcPackLightmapDelta10(d0), AstcPackLightmapDelta10(d1),
+        AstcPackLightmapDelta10(d2), AstcPackLightmapDelta10(d3));
+}
+
+uint4 AstcEncodeHdrFastLightmap(uint2 basePixel)
+{
+    float3 minLns = 65535.0, maxLns = 0.0;
+    float3 firstLns = 0.0;
+    float3 sumD = 0.0, lumaCross = 0.0;
+    float lumaSquare = 0.0;
+    float4 firstColor = 0.0;
+    float minA = 65504.0, maxA = 0.0;
+    uint4 p0 = AstcLoadLightmapRow(basePixel, true, firstColor, minA, maxA, minLns, maxLns, firstLns, sumD, lumaCross, lumaSquare);
+    uint4 p1 = AstcLoadLightmapRow(basePixel + uint2(0u, 1u), false, firstColor, minA, maxA, minLns, maxLns, firstLns, sumD, lumaCross, lumaSquare);
+    uint4 p2 = AstcLoadLightmapRow(basePixel + uint2(0u, 2u), false, firstColor, minA, maxA, minLns, maxLns, firstLns, sumD, lumaCross, lumaSquare);
+    uint4 p3 = AstcLoadLightmapRow(basePixel + uint2(0u, 3u), false, firstColor, minA, maxA, minLns, maxLns, firstLns, sumD, lumaCross, lumaSquare);
+
+    bool opaque = _AstcMode == ASTC_MODE_HDR_RGB || (minA >= 0.999 && maxA <= 1.001);
+    float alphaTol = max(abs(maxA) * 1e-4, 1e-5);
+    [branch] if (all(maxLns - minLns <= 0.25) && (opaque || (maxA - minA) <= alphaTol))
+    {
+        firstColor = clamp(firstColor, 0.0, 65504.0);
+        return AstcEncodeVoidExtentHDR(uint4(AstcFloatToHalfU16(firstColor.r), AstcFloatToHalfU16(firstColor.g),
+            AstcFloatToHalfU16(firstColor.b), opaque ? 0x3C00u : AstcFloatToHalfU16(firstColor.a)));
+    }
+
+    float3 span = maxLns - minLns;
+    if (!opaque || any(span > 1024.0))
+        return 0u;
+
+    float3 mean = firstLns + sumD * (1.0 / 16.0);
+    float centerShift3 = (sumD.r + sumD.g + sumD.b) * (1.0 / 16.0);
+    float variance9 = lumaSquare - (16.0 * centerShift3) * centerShift3;
+    float3 slope3 = (lumaCross - sumD * centerShift3) / max(variance9, 9.0);
+    float center3 = mean.r + mean.g + mean.b;
+    float3 low = clamp(mean + slope3 * ((minLns.r + minLns.g + minLns.b) - center3), 0.0, 65535.0);
+    float3 high = clamp(mean + slope3 * ((maxLns.r + maxLns.g + maxLns.b) - center3), 0.0, 65535.0);
+    if (max(low.r, max(low.g, low.b)) > max(high.r, max(high.g, high.b)))
+    {
+        float3 swap = low;
+        low = high;
+        high = swap;
+    }
+
+    float3 decodedLow, decodedHigh;
+    uint3 epLo, epHi;
+    AstcQuantizeLightmapQ256(low, high, decodedLow, decodedHigh, epLo, epHi);
+    float3 delta = decodedHigh - decodedLow;
+    float lengthSquared = dot(delta, delta);
+    float3 projection = delta * (lengthSquared > 1e-6 ? 1.0 / lengthSquared : 0.0);
+    float offset = -dot(decodedLow, projection);
+    uint4 block = AstcPackLightmapQ32(p0, p1, p2, p3, projection * 2.0, offset + dot(firstLns - 1024.0, projection));
+    uint a = epLo.r, b = epHi.r, c = epLo.g;
+    uint d = epHi.g, e = epLo.b, f = epHi.b;
     block.x |= (11u << 13u) | (a << 17u) | (b << 25u);
     block.y = (b >> 7u) | (c << 1u) | (d << 9u) | (e << 17u) | (f << 25u);
     block.z |= f >> 7u;
-#else
-    block.x |= 11u << 13u;
-    [unroll] for (uint c = 0u; c < 6u; ++c)
-        AstcWriteBits128(block, 17u + 8u * c, 8u, g_AstcHdrWork[c].x);
-#endif
     return block;
 }
+#endif

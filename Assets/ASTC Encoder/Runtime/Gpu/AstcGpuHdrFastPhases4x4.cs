@@ -15,9 +15,11 @@ namespace Aperture.Astcenc.Runtime
         private static readonly int s_HdrFastPhasesRejectedQueue = Shader.PropertyToID("_HdrLightmapRejected");
         private static readonly int s_HdrFastPhasesAlphaWork = Shader.PropertyToID("_AlphaWorkItems");
         private static ComputeShader s_HdrFastPhasesClassifier, s_HdrFastPhasesPrimary, s_HdrFastPhasesDual, s_HdrFastPhasesAlpha;
-        private static int s_HdrFastPhasesClassify, s_HdrFastPhasesOneFormat, s_HdrFastPhasesMixedFormat;
+        private static int s_HdrFastPhasesClassify, s_HdrFastPhasesOneFormat, s_HdrFastPhasesMixedFormat, s_HdrFastPhasesOneFast, s_HdrFastPhasesMixedFast;
         private static int s_HdrFastPhasesApplyDual, s_HdrFastPhasesApplyAlpha;
         private static bool s_HdrFastPhasesLoadAttempted, s_HdrFastPhasesSupported;
+        private static readonly HdrArguments[] s_GlesCallerHdrFastIndirectRing = new HdrArguments[3];
+        private static int s_GlesCallerHdrFastIndirectCursor;
 
         private static bool IsHdrFastPhasesExtent(int width, int height) =>
             width == k_HdrFastPhasesSize && height == k_HdrFastPhasesSize;
@@ -37,23 +39,103 @@ namespace Aperture.Astcenc.Runtime
                 s_HdrFastPhasesClassify = FindSupportedHdrKernel(s_HdrFastPhasesClassifier, "ClassifyAnalyticHdrFastRoute");
                 s_HdrFastPhasesOneFormat = FindSupportedHdrKernel(s_HdrFastPhasesPrimary, "EncodeOneFormat");
                 s_HdrFastPhasesMixedFormat = FindSupportedHdrKernel(s_HdrFastPhasesPrimary, "EncodeMixedFormat");
+                s_HdrFastPhasesOneFast = FindSupportedHdrKernel(s_HdrFastPhasesPrimary, "EncodeOneFast");
+                s_HdrFastPhasesMixedFast = FindSupportedHdrKernel(s_HdrFastPhasesPrimary, "EncodeMixedFast");
                 s_HdrFastPhasesApplyDual = FindSupportedHdrKernel(s_HdrFastPhasesDual, "ApplyHdrFastDual");
                 s_HdrFastPhasesApplyAlpha = FindSupportedHdrKernel(s_HdrFastPhasesAlpha, "ApplyAlpha");
                 s_HdrFastPhasesSupported = s_HdrFastPhasesClassify >= 0 && s_HdrFastPhasesOneFormat >= 0 &&
-                    s_HdrFastPhasesMixedFormat >= 0 && s_HdrFastPhasesApplyDual >= 0 && s_HdrFastPhasesApplyAlpha >= 0;
+                    s_HdrFastPhasesMixedFormat >= 0 && s_HdrFastPhasesOneFast >= 0 && s_HdrFastPhasesMixedFast >= 0 &&
+                    s_HdrFastPhasesApplyDual >= 0 && s_HdrFastPhasesApplyAlpha >= 0;
             }
             return s_HdrFastPhasesSupported;
+        }
+
+        private static HdrArguments GetGlesCallerHdrFastIndirectArguments(int columns, int rows)
+        {
+#if UNITY_2022_3_OR_NEWER
+            if (SystemInfo.graphicsDeviceType != GraphicsDeviceType.OpenGLES3 ||
+                !SystemInfo.supportsIndirectArgumentsBuffer)
+                return null;
+
+            const ComputeBufferType indirectType = ComputeBufferType.Raw | ComputeBufferType.IndirectArguments;
+            int queueWords = k_HdrFastQueueHeaderWords + columns * rows;
+            int slot = s_GlesCallerHdrFastIndirectCursor;
+            s_GlesCallerHdrFastIndirectCursor = (slot + 1) % s_GlesCallerHdrFastIndirectRing.Length;
+            var existing = s_GlesCallerHdrFastIndirectRing[slot];
+            if (existing != null &&
+                HasCapacity(existing.FastRoute, k_HdrFastPhasesRouteWords) &&
+                HasCapacity(existing.Buffer, queueWords) &&
+                HasCapacity(existing.SelectiveWork, queueWords) &&
+                HasCapacity(existing.HdrFastAlpha, queueWords))
+                return existing;
+
+            var cached = existing ?? new HdrArguments();
+            try
+            {
+                if (!HasCapacity(cached.FastRoute, k_HdrFastPhasesRouteWords))
+                {
+                    var route = new ComputeBuffer(k_HdrFastPhasesRouteWords, sizeof(uint), indirectType);
+                    cached.FastRoute?.Dispose();
+                    cached.FastRoute = route;
+                }
+                if (!HasCapacity(cached.Buffer, queueWords))
+                {
+                    var buffer = new ComputeBuffer(queueWords, sizeof(uint), indirectType);
+                    cached.Buffer?.Dispose();
+                    cached.Buffer = buffer;
+                }
+                if (!HasCapacity(cached.SelectiveWork, queueWords))
+                {
+                    var selective = new ComputeBuffer(queueWords, sizeof(uint), indirectType);
+                    cached.SelectiveWork?.Dispose();
+                    cached.SelectiveWork = selective;
+                }
+                if (!HasCapacity(cached.HdrFastAlpha, queueWords))
+                {
+                    var alpha = new ComputeBuffer(queueWords, sizeof(uint), indirectType);
+                    cached.HdrFastAlpha?.Dispose();
+                    cached.HdrFastAlpha = alpha;
+                }
+                s_GlesCallerHdrFastIndirectRing[slot] = cached;
+                return cached;
+            }
+            catch
+            {
+                if (existing == null)
+                {
+                    cached.FastRoute?.Dispose();
+                    cached.Buffer?.Dispose();
+                    cached.SelectiveWork?.Dispose();
+                    cached.HdrFastAlpha?.Dispose();
+                }
+                return null;
+            }
+#else
+            return null;
+#endif
         }
 
         private static void ReleaseHdrFastPhases()
         {
             s_HdrFastPhasesLoadAttempted = s_HdrFastPhasesSupported = false;
             s_HdrFastPhasesClassifier = s_HdrFastPhasesPrimary = s_HdrFastPhasesDual = s_HdrFastPhasesAlpha = null;
+            for (int i = 0; i < s_GlesCallerHdrFastIndirectRing.Length; ++i)
+            {
+                var entry = s_GlesCallerHdrFastIndirectRing[i];
+                if (entry == null)
+                    continue;
+                entry.FastRoute?.Dispose();
+                entry.Buffer?.Dispose();
+                entry.SelectiveWork?.Dispose();
+                entry.HdrFastAlpha?.Dispose();
+                s_GlesCallerHdrFastIndirectRing[i] = null;
+            }
+            s_GlesCallerHdrFastIndirectCursor = 0;
         }
 
         private static bool TryRecordHdrFastPhases(CommandBuffer cmd, RenderTargetIdentifier source, GraphicsFormat sourceFormat,
             RenderTargetIdentifier output, int width, int height, int sourceMip, int columns, int rows,
-            BlockSize blockSize, uint mode, AstcGpuTimestamp timestamp, HdrArguments arguments)
+            BlockSize blockSize, uint mode, AstcGpuTimestamp timestamp, HdrArguments arguments, bool fastOnly = true)
         {
             // The measured route is for mip zero in a full FP16 image. Generated and supplied lower mips use their regular path.
             int queueWords = k_HdrFastQueueHeaderWords + columns * rows;
@@ -62,7 +144,8 @@ namespace Aperture.Astcenc.Runtime
                 !IsHdrFastPhasesExtent(width, height) || columns != width / 4 || rows != height / 4 ||
                 !HasCapacity(arguments.FastRoute, k_HdrFastPhasesRouteWords) ||
                 !HasCapacity(arguments.Buffer, queueWords) || !HasCapacity(arguments.SelectiveWork, queueWords) ||
-                !HasCapacity(arguments.HdrFastAlpha, queueWords) || !EnsureHdrFastPhasesLoaded() || !EnsureHdrFastLightmapLoaded())
+                !HasCapacity(arguments.HdrFastAlpha, queueWords) || !EnsureHdrFastPhasesLoaded() ||
+                !EnsureHdrFastLightmapLoaded() || s_HdrFastLightmapEncodeMip0 < 0 || s_HdrFastLightmapEncodeFast < 0 || s_HdrFastLightmapResolveFast < 0)
                 return false;
 
             var classifier = s_HdrFastPhasesClassifier;
@@ -82,29 +165,42 @@ namespace Aperture.Astcenc.Runtime
             cmd.SetComputeBufferParam(classifier, s_HdrFastPhasesClassify, s_HdrRouteArguments, route);
             cmd.DispatchCompute(classifier, s_HdrFastPhasesClassify, 1, 1, 1);
 
-            BindHdrFourPass(cmd, primary, s_HdrFastPhasesOneFormat, source, output, width, height, sourceMip, columns, rows, 0u, mode);
-            BindHdrFourPass(cmd, primary, s_HdrFastPhasesMixedFormat, source, output, width, height, sourceMip, columns, rows, 0u, mode);
-            cmd.SetComputeBufferParam(primary, s_HdrFastPhasesOneFormat, s_HdrFastPhasesDualQueue, dualQueue);
-            cmd.SetComputeBufferParam(primary, s_HdrFastPhasesMixedFormat, s_HdrFastPhasesDualQueue, dualQueue);
-            cmd.SetComputeBufferParam(primary, s_HdrFastPhasesOneFormat, s_HdrFastPhasesAlphaQueue, alphaQueue);
-            cmd.SetComputeBufferParam(primary, s_HdrFastPhasesMixedFormat, s_HdrFastPhasesAlphaQueue, alphaQueue);
-            cmd.DispatchCompute(primary, s_HdrFastPhasesOneFormat, route, k_HdrFastPhasesOneFormatOffset);
-            cmd.DispatchCompute(primary, s_HdrFastPhasesMixedFormat, route, k_HdrFastPhasesMixedFormatOffset);
+            int oneKernel = fastOnly ? s_HdrFastPhasesOneFast : s_HdrFastPhasesOneFormat;
+            int mixedKernel = fastOnly ? s_HdrFastPhasesMixedFast : s_HdrFastPhasesMixedFormat;
+            int lightmapKernel = fastOnly ? s_HdrFastLightmapEncodeFast : s_HdrFastLightmapEncodeMip0;
+            BindHdrFourPass(cmd, primary, oneKernel, source, output, width, height, sourceMip, columns, rows, 0u, mode);
+            BindHdrFourPass(cmd, primary, mixedKernel, source, output, width, height, sourceMip, columns, rows, 0u, mode);
+            cmd.SetComputeBufferParam(primary, oneKernel, s_HdrFastPhasesAlphaQueue, rejected);
+            cmd.SetComputeBufferParam(primary, mixedKernel, s_HdrFastPhasesAlphaQueue, rejected);
+            if (!fastOnly)
+            {
+                cmd.SetComputeBufferParam(primary, oneKernel, s_HdrFastPhasesDualQueue, dualQueue);
+                cmd.SetComputeBufferParam(primary, mixedKernel, s_HdrFastPhasesDualQueue, dualQueue);
+            }
+            cmd.DispatchCompute(primary, oneKernel, route, k_HdrFastPhasesOneFormatOffset);
+            cmd.DispatchCompute(primary, mixedKernel, route, k_HdrFastPhasesMixedFormatOffset);
 
-            BindHdrFourPass(cmd, lightmap, s_HdrFastLightmapEncode, source, output, width, height, sourceMip, columns, rows, 0u, mode);
-            cmd.SetComputeBufferParam(lightmap, s_HdrFastLightmapEncode, s_HdrFastLightmapRejected, rejected);
-            cmd.DispatchCompute(lightmap, s_HdrFastLightmapEncode, route, k_LightmapDispatchOffset);
-            BindHdrFourPass(cmd, lightmap, s_HdrFastLightmapResolve, source, output, width, height, sourceMip, columns, rows, 0u, mode);
-            cmd.SetComputeBufferParam(lightmap, s_HdrFastLightmapResolve, s_HdrFastLightmapRejected, rejected);
-            cmd.SetComputeBufferParam(lightmap, s_HdrFastLightmapResolve, s_HdrFastQueueOutput, dualQueue);
-            cmd.DispatchCompute(lightmap, s_HdrFastLightmapResolve, rejected, 0);
+            BindHdrFourPass(cmd, lightmap, lightmapKernel, source, output, width, height, sourceMip, columns, rows, 0u, mode);
+            cmd.SetComputeBufferParam(lightmap, lightmapKernel, s_HdrFastLightmapRejected, rejected);
+            cmd.DispatchCompute(lightmap, lightmapKernel, route, k_LightmapDispatchOffset);
 
-            BindHdrFourPass(cmd, s_HdrFastPhasesDual, s_HdrFastPhasesApplyDual, source, output, width, height, sourceMip, columns, rows, 0u, mode);
-            cmd.SetComputeBufferParam(s_HdrFastPhasesDual, s_HdrFastPhasesApplyDual, s_HdrFastQueueInput, dualQueue);
-            cmd.DispatchCompute(s_HdrFastPhasesDual, s_HdrFastPhasesApplyDual, dualQueue, 0);
-            BindHdrFourPass(cmd, s_HdrFastPhasesAlpha, s_HdrFastPhasesApplyAlpha, source, output, width, height, sourceMip, columns, rows, 0u, mode);
-            cmd.SetComputeBufferParam(s_HdrFastPhasesAlpha, s_HdrFastPhasesApplyAlpha, s_HdrFastPhasesAlphaWork, alphaQueue);
-            cmd.DispatchCompute(s_HdrFastPhasesAlpha, s_HdrFastPhasesApplyAlpha, alphaQueue, 0);
+            if (fastOnly)
+            {
+                BindHdrFourPass(cmd, lightmap, s_HdrFastLightmapResolveFast, source, output, width, height, sourceMip, columns, rows, 0u, mode);
+                cmd.SetComputeBufferParam(lightmap, s_HdrFastLightmapResolveFast, s_HdrFastLightmapRejected, rejected);
+                cmd.DispatchCompute(lightmap, s_HdrFastLightmapResolveFast, rejected, 0);
+            }
+            else
+            {
+                BindHdrFourPass(cmd, lightmap, s_HdrFastLightmapResolve, source, output, width, height, sourceMip, columns, rows, 0u, mode);
+                cmd.SetComputeBufferParam(lightmap, s_HdrFastLightmapResolve, s_HdrFastLightmapRejected, rejected);
+                cmd.SetComputeBufferParam(lightmap, s_HdrFastLightmapResolve, s_HdrFastQueueOutput, dualQueue);
+                cmd.DispatchCompute(lightmap, s_HdrFastLightmapResolve, rejected, 0);
+
+                BindHdrFourPass(cmd, s_HdrFastPhasesDual, s_HdrFastPhasesApplyDual, source, output, width, height, sourceMip, columns, rows, 0u, mode);
+                cmd.SetComputeBufferParam(s_HdrFastPhasesDual, s_HdrFastPhasesApplyDual, s_HdrFastQueueInput, dualQueue);
+                cmd.DispatchCompute(s_HdrFastPhasesDual, s_HdrFastPhasesApplyDual, dualQueue, 0);
+            }
             return true;
         }
     }

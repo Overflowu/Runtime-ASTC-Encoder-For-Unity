@@ -12,7 +12,7 @@ namespace Aperture.Astcenc.Runtime
         private static readonly int s_FastCommandRepairWrite = Shader.PropertyToID("_FastCommandRepairWrite");
         private static readonly int s_FastCommandDual = Shader.PropertyToID("_FastCommandDual");
         private static readonly int s_FastCommandDualWrite = Shader.PropertyToID("_FastCommandDualWrite");
-        private static CommandHdrKernel[] s_FastCommandPasses;
+        private static CommandHdrKernel[] s_FastCommandPasses, s_FastCommandUltraPasses;
 
         private static bool TryRecordCommandLocalHdrFast(CommandBuffer cmd, RenderTargetIdentifier source,
             GraphicsFormat format, RenderTargetIdentifier output, int width, int height, int sourceMip,
@@ -20,7 +20,21 @@ namespace Aperture.Astcenc.Runtime
         {
             if (!CanUseFastCaller(format, width, height, sourceMip, columns, rows, block, mode))
                 return false;
-            var passes = GetFastCallerPasses();
+            if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.OpenGLES3)
+            {
+                var glesArguments = GetGlesCallerHdrFastIndirectArguments(columns, rows);
+                if (glesArguments != null &&
+                    TryRecordHdrFastPhases(cmd, source, format, output, width, height, sourceMip,
+                        columns, rows, block, mode, timer, glesArguments))
+                {
+#if ASTC_GPU_ACCEPTANCE
+                    if (timer != null)
+                        timer.CommandLocalHdrProbeRecorded = true;
+#endif
+                    return true;
+                }
+            }
+            var passes = GetFastCallerUltraPasses();
             if (passes == null)
                 return false;
 
@@ -70,6 +84,18 @@ namespace Aperture.Astcenc.Runtime
             return passes;
         }
 
+        private static CommandHdrKernel[] GetFastCallerUltraPasses()
+        {
+            var passes = s_FastCommandUltraPasses ??= LoadCommandHdrKernels(
+                ("AstcHdrFastCallerRoute", "Classify"), ("AstcHdrFastCallerOne", "EncodeFast"),
+                ("AstcHdrFastCallerMixed", "EncodeFast"), ("AstcHdrFastCallerLightmap", "EncodeFast"),
+                ("AstcHdrFastCallerRepair", "Repair"), ("AstcHdrFastCallerDual", "Dual"));
+            foreach (var pass in passes)
+                if (pass.Index < 0)
+                    return null;
+            return passes;
+        }
+
         private static void RecordFastCallerProfile(CommandBuffer cmd, CommandHdrKernel classifier, RenderTargetIdentifier source,
             int width, int height, int sourceMip, int columns, int rows, uint mode,
             RenderTargetIdentifier route, RenderTargetIdentifier repair, RenderTargetIdentifier dual)
@@ -100,10 +126,12 @@ namespace Aperture.Astcenc.Runtime
                     cmd.SetComputeTextureParam(pass.Shader, pass.Index, s_FastCommandRepair, repair);
                 if (i != 3)
                     cmd.SetComputeTextureParam(pass.Shader, pass.Index, i < 5 ? s_FastCommandDualWrite : s_FastCommandDual, dual);
-                if (i >= 4)
-                    cmd.DispatchCompute(pass.Shader, pass.Index, (columns * rows + 63) / 64, 1, 1);
+                if (i == 4)
+                    cmd.DispatchCompute(pass.Shader, pass.Index, 1, 1, 1);
+                else if (i > 4)
+                    cmd.DispatchCompute(pass.Shader, pass.Index, 8, 1, 1);
                 else
-                    cmd.DispatchCompute(pass.Shader, pass.Index, (columns + 7) / 8, (rows + 7) / 8, 1);
+                    cmd.DispatchCompute(pass.Shader, pass.Index, (columns + 15) / 16, (rows + 7) / 8, 1);
             }
         }
     }

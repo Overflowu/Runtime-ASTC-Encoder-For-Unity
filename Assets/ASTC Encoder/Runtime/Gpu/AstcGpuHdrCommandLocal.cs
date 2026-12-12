@@ -15,6 +15,8 @@ namespace Aperture.Astcenc.Runtime
         private static readonly int s_CommandHdrFast = Shader.PropertyToID("_AstcCommandHdrFast");
         private static readonly int s_CommandHdrCount = Shader.PropertyToID("_HdrFastLocalCount");
         private static readonly int s_CommandHdrQueue = Shader.PropertyToID("_HdrFastLocalQueue");
+        private static readonly int s_CommandSelectiveWork = Shader.PropertyToID("_CommandSelectiveWork");
+        private static readonly int s_CommandSelectiveWorkWrite = Shader.PropertyToID("_CommandSelectiveWorkWrite");
 
         private sealed class CommandHdrKernel
         {
@@ -29,6 +31,7 @@ namespace Aperture.Astcenc.Runtime
         }
 
         private static CommandHdrKernel[] s_CommandHdrCommon, s_CommandHdrThorough, s_CommandHdrMedium;
+        private static CommandHdrKernel[] s_CommandSelectiveMediumPasses;
         private static CommandHdrKernel s_CommandHdrThoroughFixedTrials;
         private static CommandHdrKernel[] s_CommandHdrMediumConditional;
         private static CommandHdrKernel s_GuardedMediumEnvironment, s_GuardedMediumFixedQ4;
@@ -48,10 +51,106 @@ namespace Aperture.Astcenc.Runtime
 
         private static void ReleaseCommandLocalHdr()
         {
-            s_CommandHdrCommon = s_CommandHdrThorough = s_CommandHdrMedium = s_FastCommandPasses = null;
+            s_CommandHdrCommon = s_CommandHdrThorough = s_CommandHdrMedium = s_FastCommandPasses = s_FastCommandUltraPasses = null;
+            s_CommandSelectiveMediumPasses = null;
             s_CommandHdrThoroughFixedTrials = null;
             s_CommandHdrMediumConditional = null;
             s_GuardedMediumEnvironment = s_GuardedMediumFixedQ4 = null;
+        }
+
+        private static CommandHdrKernel[] GetSelectiveCommandMediumPasses()
+        {
+            var passes = s_CommandSelectiveMediumPasses ??= LoadCommandHdrKernels(
+                ("AstcHdrCommandMedium", "ResetCommandSelective"),
+                ("AstcHdrCommandMedium", "ResolveCommandLightmap"),
+                ("AstcHdrCommandMedium", "SelectCommandEnvironment"),
+                ("AstcHdr4TexturePrimary", "EncodeSelectiveCommandMedium"),
+                ("AstcHdrCommandMediumDeliver", "RefineAlphaCommandMedium"));
+            foreach (var pass in passes)
+                if (pass.Index < 0)
+                    return null;
+            return passes;
+        }
+
+        private static bool TryRecordCommandLocalHdrSelectiveMedium(CommandBuffer cmd, RenderTargetIdentifier source,
+            GraphicsFormat format, RenderTargetIdentifier output, int width, int height, int sourceMip,
+            int columns, int rows, BlockSize block, uint mode, AstcGpuTimestamp timer)
+        {
+            if (sourceMip != 0 || !CanUseFastCaller(format, width, height, 0, columns, rows, block, mode) ||
+                !CanUseHdrFourTiers(block, 1u, mode) || s_HdrBrightTailApplyDirect < 0)
+                return false;
+            var fastPasses = GetFastCallerPasses();
+            var mediumPasses = GetSelectiveCommandMediumPasses();
+            if (fastPasses == null || mediumPasses == null)
+                return false;
+
+            int groupsX = (columns + 7) / 8, groupsY = (rows + 7) / 8;
+            int groups1D = (columns * rows + 63) / 64;
+            var route = AllocateInt(s_FastCommandRoute, 1, 1);
+            var repair = AllocateInt(s_FastCommandRepair, columns, rows + 1);
+            var dual = AllocateInt(s_FastCommandDual, columns, rows + 1);
+            var initialDescriptor = CreateBlockRTDescriptor(columns, rows);
+            cmd.GetTemporaryRT(s_CommandHdrInitial, initialDescriptor, FilterMode.Point);
+            var initial = new RenderTargetIdentifier(s_CommandHdrInitial);
+            var selWork = AllocateInt(s_CommandSelectiveWork, columns, rows + 1);
+            var tailCount = AllocateInt(s_HdrBrightTailCounter, 1, 1);
+            cmd.GetTemporaryRT(s_HdrBrightTailWork, CreateBlockRTDescriptor(columns * 2, rows), FilterMode.Point);
+            var tailWork = new RenderTargetIdentifier(s_HdrBrightTailWork);
+
+#if ASTC_GPU_ACCEPTANCE
+            if (timer != null)
+                timer.CommandLocalHdrProbeRecorded = true;
+#endif
+            timer?.RecordStart(cmd);
+            RecordFastCallerProfile(cmd, fastPasses[0], source, width, height, 0, columns, rows, mode, route, repair, dual);
+            RecordFastCallerPasses(cmd, fastPasses, source, initial, width, height, 0, columns, rows, mode, route, repair, dual);
+            cmd.ReleaseTemporaryRT(s_FastCommandDual);
+
+            cmd.SetComputeTextureParam(mediumPasses[0].Shader, mediumPasses[0].Index, s_CommandSelectiveWorkWrite, selWork);
+            cmd.SetComputeTextureParam(mediumPasses[0].Shader, mediumPasses[0].Index, s_HdrBrightTailCounter, tailCount);
+            cmd.DispatchCompute(mediumPasses[0].Shader, mediumPasses[0].Index, 1, 1, 1);
+
+            BindHdrFourPass(cmd, mediumPasses[1].Shader, mediumPasses[1].Index, source, output, width, height, 0, columns, rows, 1u, mode);
+            cmd.SetComputeTextureParam(mediumPasses[1].Shader, mediumPasses[1].Index, s_FastCommandRoute, route);
+            cmd.SetComputeTextureParam(mediumPasses[1].Shader, mediumPasses[1].Index, s_LightmapEndpointInput, initial);
+            cmd.DispatchCompute(mediumPasses[1].Shader, mediumPasses[1].Index, groupsX, groupsY, 1);
+
+            BindHdrFourPass(cmd, mediumPasses[2].Shader, mediumPasses[2].Index, source, output, width, height, 0, columns, rows, 1u, mode);
+            cmd.SetComputeTextureParam(mediumPasses[2].Shader, mediumPasses[2].Index, s_FastCommandRoute, route);
+            cmd.SetComputeTextureParam(mediumPasses[2].Shader, mediumPasses[2].Index, s_LightmapEndpointInput, initial);
+            cmd.SetComputeTextureParam(mediumPasses[2].Shader, mediumPasses[2].Index, s_CommandSelectiveWorkWrite, selWork);
+            cmd.DispatchCompute(mediumPasses[2].Shader, mediumPasses[2].Index, groupsX, groupsY, 1);
+
+            BindHdrFourPass(cmd, mediumPasses[3].Shader, mediumPasses[3].Index, source, output, width, height, 0, columns, rows, 1u, mode);
+            cmd.SetComputeTextureParam(mediumPasses[3].Shader, mediumPasses[3].Index, s_CommandSelectiveWork, selWork);
+            cmd.SetComputeTextureParam(mediumPasses[3].Shader, mediumPasses[3].Index, s_HdrBrightTailCounter, tailCount);
+            cmd.SetComputeTextureParam(mediumPasses[3].Shader, mediumPasses[3].Index, s_HdrBrightTailWork, tailWork);
+            cmd.DispatchCompute(mediumPasses[3].Shader, mediumPasses[3].Index, groups1D, 1, 1);
+
+            BindHdrFourPass(cmd, s_HdrFourPrimary, s_HdrBrightTailApplyDirect, source, output, width, height, 0, columns, rows, 1u, mode);
+            cmd.SetComputeTextureParam(s_HdrFourPrimary, s_HdrBrightTailApplyDirect, s_HdrBrightTailCounterInput, tailCount);
+            cmd.SetComputeTextureParam(s_HdrFourPrimary, s_HdrBrightTailApplyDirect, s_HdrBrightTailWorkInput, tailWork);
+            cmd.DispatchCompute(s_HdrFourPrimary, s_HdrBrightTailApplyDirect, groups1D, 1, 1);
+
+            BindHdrFourPass(cmd, mediumPasses[4].Shader, mediumPasses[4].Index, source, output, width, height, 0, columns, rows, 1u, mode);
+            cmd.SetComputeTextureParam(mediumPasses[4].Shader, mediumPasses[4].Index, s_FastCommandRepair, repair);
+            cmd.SetComputeTextureParam(mediumPasses[4].Shader, mediumPasses[4].Index, s_LightmapEndpointInput, initial);
+            cmd.DispatchCompute(mediumPasses[4].Shader, mediumPasses[4].Index, groups1D, 1, 1);
+
+            cmd.ReleaseTemporaryRT(s_HdrBrightTailWork);
+            cmd.ReleaseTemporaryRT(s_HdrBrightTailCounter);
+            cmd.ReleaseTemporaryRT(s_CommandSelectiveWork);
+            cmd.ReleaseTemporaryRT(s_CommandHdrInitial);
+            cmd.ReleaseTemporaryRT(s_FastCommandRepair);
+            cmd.ReleaseTemporaryRT(s_FastCommandRoute);
+            return true;
+
+            RenderTargetIdentifier AllocateInt(int id, int w, int h)
+            {
+                var descriptor = new RenderTextureDescriptor(w, h, GraphicsFormat.R32_UInt, 0) { enableRandomWrite = true };
+                cmd.GetTemporaryRT(id, descriptor, FilterMode.Point);
+                return new RenderTargetIdentifier(id);
+            }
         }
 
         private static CommandHdrKernel[] LoadCommandHdrKernels(params (string resource, string kernel)[] entries)
@@ -76,6 +175,9 @@ namespace Aperture.Astcenc.Runtime
             if (tier == 0u)
                 return TryRecordCommandLocalHdrFast(cmd, source, format, output, width, height, sourceMip,
                     columns, rows, block, mode, timer);
+            if (tier == 1u && TryRecordCommandLocalHdrSelectiveMedium(cmd, source, format, output, width, height,
+                sourceMip, columns, rows, block, mode, timer))
+                return true;
 
             long count = (long)columns * rows;
             if (block != AstcEnumValues.Block4x4 || (tier != 1u && tier != 2u) ||

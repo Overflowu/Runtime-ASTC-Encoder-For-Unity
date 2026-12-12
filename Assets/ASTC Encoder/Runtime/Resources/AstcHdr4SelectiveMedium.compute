@@ -1,4 +1,5 @@
 #pragma only_renderers vulkan gles3
+#pragma use_dxc
 #pragma kernel SelectHdrRoute ASTC_HDR_SELECTIVE_MEDIUM
 #pragma kernel SelectHdrEnvironment ASTC_HDR_SELECTIVE_MEDIUM
 #pragma kernel RefitHdrLightmap ASTC_HDR_SELECTIVE_MEDIUM ASTC_REFIT_QUADRATIC_GUARD
@@ -180,7 +181,7 @@ void SelectHdrEnvironment(uint3 id : SV_DispatchThreadID)
         error += dot(delta, delta);
     }
     // The four corner samples estimate the error over sixteen texels.
-    if (error <= 0.0625)
+    if (error <= 0.055)
         return;
 
     uint slot;
