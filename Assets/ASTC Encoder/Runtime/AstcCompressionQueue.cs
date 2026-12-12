@@ -231,6 +231,7 @@ namespace Aperture.Astcenc.Runtime
             bool submittedDirectBatch = false;
             UnityEngine.Rendering.CommandBuffer batchCmd = null;
             List<(PendingJob Job, Texture2D Result)> batchedResults = null;
+            List<AstcGlesMipTailTransfer> batchGlesTails = null;
             AstcGpuBackend.HdrArguments batchHdrArguments = null;
             AstcGpuBackend.HdrArguments batchLdrTierArguments = null;
             AstcGpuBackend.HdrArguments batchHdrFastArguments = null;
@@ -271,7 +272,8 @@ namespace Aperture.Astcenc.Runtime
                             nextGpu.Options.GenerateMipmaps,
                             out GraphicsFormat astcFormat,
                             out int mipCount,
-                            out bool willGenMips))
+                            out bool willGenMips,
+                            allowGlesTail: true))
                     {
 #if UNITY_2022_1_OR_NEWER
                         TextureCreationFlags flags = TextureCreationFlags.DontInitializePixels | TextureCreationFlags.DontUploadUponCreate;
@@ -283,11 +285,13 @@ namespace Aperture.Astcenc.Runtime
 
                         var dst = new Texture2D(nextGpu.Source.width, nextGpu.Source.height, astcFormat, mipCount, flags);
                         AstcGpuBackend.HdrArguments arguments = null;
+                        AstcGlesMipTailTransfer glesTail = null;
                         try
                         {
                             dst.name = nextGpu.Source.name;
                             dst.Apply(false, true);
 
+                            glesTail = AstcGpuBackend.CreateGlesTailTransfer(dst, nextGpu.Options.BlockSize);
                             if (batchCmd == null)
                             {
                                 batchCmd = new UnityEngine.Rendering.CommandBuffer { name = "AstcQueueBatch" };
@@ -328,7 +332,8 @@ namespace Aperture.Astcenc.Runtime
                                     throw new InvalidOperationException("The HDR Fast queue evidence requires Mip 0.");
                                 AstcGpuBackend.Encode(batchCmd, nextGpu.Source, dst, nextGpu.Options.TextureType,
                                     nextGpu.Options.BlockSize, nextGpu.Options.Quality, 0, 0, 0, 0,
-                                    nextGpu.Options.UseAlphaWeight, captureBlocks: capture, hdrArguments: arguments);
+                                    nextGpu.Options.UseAlphaWeight, captureBlocks: capture, glesTail: glesTail,
+                                    hdrArguments: arguments);
                             }
                             else
 #endif
@@ -342,11 +347,18 @@ namespace Aperture.Astcenc.Runtime
                                 mipCount,
                                 nextGpu.Options.UseAlphaWeight,
                                 willGenMips,
+                                glesTail: glesTail,
                                 hdrArguments: arguments);
+                            if (glesTail != null)
+                            {
+                                batchGlesTails ??= new List<AstcGlesMipTailTransfer>();
+                                batchGlesTails.Add(glesTail);
+                            }
                             batchedResults.Add((nextGpu, dst));
                         }
                         catch (Exception ex)
                         {
+                            glesTail?.CancelUnsubmitted();
                             UnityEngine.Object.DestroyImmediate(dst);
                             nextGpu.SetException(ex);
                             if (arguments != null)
@@ -365,6 +377,12 @@ namespace Aperture.Astcenc.Runtime
                     AstcGpuBackend.ExecuteOwnedCompression(batchCmd, batchHdrArguments, batchLdrTierArguments,
                         batchHdrFastArguments);
                     submittedDirectBatch = true;
+                    if (batchGlesTails != null)
+                    {
+                        for (int i = 0; i < batchGlesTails.Count; i++)
+                            batchGlesTails[i].Dispose();
+                        batchGlesTails.Clear();
+                    }
                     for (int i = 0; i < batchedResults.Count; i++)
                     {
                         var (job, tex) = batchedResults[i];
@@ -389,6 +407,16 @@ namespace Aperture.Astcenc.Runtime
             }
             finally
             {
+                if (batchGlesTails != null)
+                {
+                    for (int i = 0; i < batchGlesTails.Count; i++)
+                    {
+                        if (submittedDirectBatch)
+                            batchGlesTails[i].Dispose();
+                        else
+                            batchGlesTails[i].CancelUnsubmitted();
+                    }
+                }
                 batchCmd?.Release();
                 AstcGpuBackend.ReleaseUnsubmittedHdrArguments(batchHdrArguments);
                 AstcGpuBackend.ReleaseUnsubmittedHdrArguments(batchLdrTierArguments);

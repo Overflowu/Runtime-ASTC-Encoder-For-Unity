@@ -102,6 +102,11 @@ namespace Aperture.Astcenc.Runtime
         private static readonly int s_PropBlockCountX = Shader.PropertyToID("_AstcBlockCountX");
         private static readonly int s_PropBlockCountY = Shader.PropertyToID("_AstcBlockCountY");
         private static readonly int s_PropBufferBlockOffset = Shader.PropertyToID("_AstcBufferBlockOffset");
+        private static readonly int s_PropFullCols = Shader.PropertyToID("_AstcFullCols");
+        private static readonly int s_PropFullRows = Shader.PropertyToID("_AstcFullRows");
+        private static readonly int s_PropHasRight = Shader.PropertyToID("_AstcHasRight");
+        private static readonly int s_PropHasBottom = Shader.PropertyToID("_AstcHasBottom");
+        private static readonly int s_PropHasCorner = Shader.PropertyToID("_AstcHasCorner");
         private static readonly int s_PropMode = Shader.PropertyToID("_AstcMode");
         private static readonly int s_PropIsSRGB = Shader.PropertyToID("_AstcIsSRGB");
         private static readonly int s_PropUseAlphaWeight = Shader.PropertyToID("_AstcUseAlphaWeight");
@@ -141,6 +146,7 @@ namespace Aperture.Astcenc.Runtime
         private static ComputeShader s_CopyShader;
         private static bool s_CopyShaderLoadAttempted;
         private static int s_CopyKernel;
+        private static int s_CopyEdgeKernel = -1;
         private static ComputeShader s_FullGridWeights;
         private static int s_RefineFiveKernel;
         private static int s_RefineSixKernel;
@@ -307,34 +313,24 @@ namespace Aperture.Astcenc.Runtime
         // Android's region copy checks the rounded ASTC block extent against the logical mip size.
         private static bool RequiresAlignedDirectCopy => Application.platform == RuntimePlatform.Android;
 
-        // The Vulkan whole-subresource copy accepts a single ASTC block for these square tail mips.
+        // Vulkan's whole-subresource copy accepts non-block-aligned extents for all ASTC mip dimensions.
         private static bool CanCopyAndroidMipTail(int width, int height, BlockSize blockSize) =>
-            blockSize == AstcEnumValues.Block4x4 && width == height && (width == 1 || width == 2) &&
             SystemInfo.graphicsDeviceType == GraphicsDeviceType.Vulkan;
 
-        private static int GetGlesTailMip(int width, int height, int mipCount, BlockSize blockSize, GraphicsFormat format)
+        private static bool CanUseGlesEdgeTransfer(int width, int height, int mipCount, BlockSize blockSize, GraphicsFormat format)
         {
-            if (blockSize != AstcEnumValues.Block4x4 || width != height || mipCount <= 1 ||
-                !AstcGlesMipTailTransfer.IsAvailable || !CanUseDirectCopy(width, height, 1, blockSize, format) ||
-                !EnsureCopyShaderLoaded())
-                return -1;
-            for (int mip = 1; mip < mipCount; mip++)
-            {
-                int size = Math.Max(1, width >> mip);
-                if (size <= 2)
-                    return mip;
-                if (size % 4 != 0)
-                    return -1;
-            }
-            return -1;
+            return width > 0 && height > 0 && mipCount > 0 &&
+                (SystemInfo.copyTextureSupport & CopyTextureSupport.RTToTexture) != 0 &&
+                IsSampleSupported(format) &&
+                AstcGlesMipTailTransfer.NeedsTransfer(width, height, mipCount, blockSize, format) &&
+                EnsureCopyShaderLoaded() && s_CopyEdgeKernel >= 0;
         }
 
-        internal static AstcGlesMipTailTransfer CreateGlesTailTransfer(Texture2D destination, BlockSize blockSize)
-        {
-            int firstMip = GetGlesTailMip(destination.width, destination.height, destination.mipmapCount,
-                blockSize, destination.graphicsFormat);
-            return firstMip >= 0 ? new AstcGlesMipTailTransfer(destination, firstMip) : null;
-        }
+        internal static AstcGlesMipTailTransfer CreateGlesTailTransfer(Texture2D destination, BlockSize blockSize) =>
+            CanUseGlesEdgeTransfer(destination.width, destination.height, destination.mipmapCount,
+                blockSize, destination.graphicsFormat)
+                ? new AstcGlesMipTailTransfer(destination, blockSize)
+                : null;
 
         internal static GraphicsFormat ResolveTargetAstcFormat(GraphicsFormat sourceFormat, TextureType textureType, BlockSize blockSize, out bool isSRGB, out bool isHdr)
         {
@@ -476,6 +472,7 @@ namespace Aperture.Astcenc.Runtime
             }
 
             s_CopyKernel = s_CopyShader.FindKernel("CopyTexToBuf");
+            s_CopyEdgeKernel = s_CopyShader.HasKernel("CopyEdgeBlocks") ? s_CopyShader.FindKernel("CopyEdgeBlocks") : -1;
             return true;
         }
 
@@ -1172,6 +1169,7 @@ namespace Aperture.Astcenc.Runtime
             Array.Clear(s_HdrShaders, 0, s_HdrShaders.Length);
             Array.Clear(s_HdrLoadAttempted, 0, s_HdrLoadAttempted.Length);
             s_CopyShader = null;
+            s_CopyEdgeKernel = -1;
             s_CopyShaderLoadAttempted = false;
             s_MipShader = null;
             s_MipKernelNormal2x2 = -1;
@@ -1308,17 +1306,34 @@ namespace Aperture.Astcenc.Runtime
                 timestamp.RecordBeforeCopy(cmd);
             bool copyToTailBuffer = glesTail != null && glesTail.IncludesMip(destinationMip);
             if (!copyToTailBuffer)
+            {
                 CopyEncodedBlocks(cmd, blocks, columns, rows, destination, destinationSlice, destinationMip, x, y);
+            }
+            else
+            {
+                int fullCols = glesTail.FullCols(destinationMip);
+                int fullRows = glesTail.FullRows(destinationMip);
+                if (fullCols > 0 && fullRows > 0)
+                    cmd.CopyTexture(blocks, 0, 0, 0, 0, fullCols, fullRows, destination, destinationSlice, destinationMip, x, y);
+                int edgeCount = glesTail.EdgeCount(destinationMip);
+                cmd.SetComputeTextureParam(s_CopyShader, s_CopyEdgeKernel, s_PropSrcBlockTex, blocks);
+                cmd.SetComputeBufferParam(s_CopyShader, s_CopyEdgeKernel, s_PropDestBuffer, glesTail.Buffer);
+                cmd.SetComputeIntParam(s_CopyShader, s_PropBufferBlockOffset, glesTail.BlockOffset(destinationMip));
+                cmd.SetComputeIntParam(s_CopyShader, s_PropFullCols, fullCols);
+                cmd.SetComputeIntParam(s_CopyShader, s_PropFullRows, fullRows);
+                cmd.SetComputeIntParam(s_CopyShader, s_PropHasRight, glesTail.HasRight(destinationMip) ? 1 : 0);
+                cmd.SetComputeIntParam(s_CopyShader, s_PropHasBottom, glesTail.HasBottom(destinationMip) ? 1 : 0);
+                cmd.SetComputeIntParam(s_CopyShader, s_PropHasCorner, glesTail.HasCorner(destinationMip) ? 1 : 0);
+                cmd.DispatchCompute(s_CopyShader, s_CopyEdgeKernel, (edgeCount + 63) / 64, 1, 1);
+            }
             timestamp?.RecordEnd(cmd);
-            if (captureBlocks != null || copyToTailBuffer)
+            if (captureBlocks != null)
             {
                 cmd.SetComputeTextureParam(s_CopyShader, s_CopyKernel, s_PropSrcBlockTex, blocks);
-                cmd.SetComputeBufferParam(s_CopyShader, s_CopyKernel, s_PropDestBuffer,
-                    copyToTailBuffer ? glesTail.Buffer : captureBlocks);
+                cmd.SetComputeBufferParam(s_CopyShader, s_CopyKernel, s_PropDestBuffer, captureBlocks);
                 cmd.SetComputeIntParam(s_CopyShader, s_PropBlockCountX, columns);
                 cmd.SetComputeIntParam(s_CopyShader, s_PropBlockCountY, rows);
-                cmd.SetComputeIntParam(s_CopyShader, s_PropBufferBlockOffset,
-                    copyToTailBuffer ? glesTail.BlockOffset(destinationMip) : 0);
+                cmd.SetComputeIntParam(s_CopyShader, s_PropBufferBlockOffset, 0);
                 cmd.DispatchCompute(s_CopyShader, s_CopyKernel, (columns + 7) / 8, (rows + 7) / 8, 1);
             }
             if (refinementKernel >= 0 || refineEndpoint)
@@ -1854,8 +1869,15 @@ namespace Aperture.Astcenc.Runtime
                 RecordOrmWeatheredFour(cmd, refineSource, tempRT, mipW, mipH, blockCountX, blockCountY,
                     qualityTier, timestamp, hdrArguments);
             else if (destination is Texture2D && CanSelectBlocks(source.graphicsFormat, textureType, useAlphaWeight, blockSize, qualityTier, mipW, mipH))
-                RecordBlockSelection(cmd, refineSource, needsSliceExtract ? 0 : sourceMip, tempRT, destination, destMip, destX, destY,
+            {
+                bool useScratchDecode = glesTail != null && glesTail.IncludesMip(destMip);
+                Texture selectTarget = useScratchDecode ? GetSelectionScratch(blockSize, blockCountX, blockCountY) : destination;
+                int selectMip = useScratchDecode ? 0 : destMip;
+                int selectX = useScratchDecode ? 0 : destX;
+                int selectY = useScratchDecode ? 0 : destY;
+                RecordBlockSelection(cmd, refineSource, needsSliceExtract ? 0 : sourceMip, tempRT, selectTarget, selectMip, selectX, selectY,
                     mipW, mipH, blockCountX, blockCountY, blockSize, qualityTier, mode, refinementKernel, timestamp);
+            }
             else if (!TryRecordOrmFour(cmd, refineSource, source.graphicsFormat, tempRT, mipW, mipH,
                 needsSliceExtract ? 0 : sourceMip, blockCountX, blockCountY, textureType, useAlphaWeight,
                 blockSize, qualityTier, mode, timestamp) &&
@@ -2076,7 +2098,7 @@ namespace Aperture.Astcenc.Runtime
             }
             s_HdrJoinedFusedMip1 = false;
             Encode(cmd, source, dst, textureType, blockSize, quality, 0, 0, 0, 0, useAlphaWeight,
-                hdrArguments: hdrArguments, generatedFourTrials: generatedFourTrials, naturalGenerated: naturalGenerated,
+                glesTail: glesTail, hdrArguments: hdrArguments, generatedFourTrials: generatedFourTrials, naturalGenerated: naturalGenerated,
                 fuseHdrMip1: fuseHdrMip1);
             bool fusedHdrMip1Recorded = s_HdrJoinedFusedMip1;
             if (fuseHdrMip1 && !fusedHdrMip1Recorded)
@@ -2194,8 +2216,13 @@ namespace Aperture.Astcenc.Runtime
                 bool encodeIsSRGB = isSRGB && textureType != TextureType.Normal;
                 cmd.GetTemporaryRT(s_PropTempBlocksRT, CreateBlockRTDescriptor(blockCountX, blockCountY), FilterMode.Point);
                 if (CanSelectBlocks(source.graphicsFormat, textureType, useAlphaWeight, blockSize, qualityTier, mipW, mipH))
-                    RecordBlockSelection(cmd, currMipRT, 0, tempBlocksRT, dst, mip, 0, 0, mipW, mipH,
+                {
+                    bool useScratchDecode = glesTail != null && glesTail.IncludesMip(mip);
+                    Texture selectTarget = useScratchDecode ? GetSelectionScratch(blockSize, blockCountX, blockCountY) : dst;
+                    int selectMip = useScratchDecode ? 0 : mip;
+                    RecordBlockSelection(cmd, currMipRT, 0, tempBlocksRT, selectTarget, selectMip, 0, 0, mipW, mipH,
                         blockCountX, blockCountY, blockSize, qualityTier, mode, refinementKernel);
+                }
                 else if (!TryRecordOrmFour(cmd, currMipRT, source.graphicsFormat, tempBlocksRT, mipW, mipH,
                     0, blockCountX, blockCountY, textureType, useAlphaWeight, blockSize, qualityTier, mode) &&
                     !TryRecordHdrFourTiers(cmd, currMipRT, currMipDescriptor.graphicsFormat, tempBlocksRT, mipW, mipH, 0,
@@ -2268,7 +2295,7 @@ namespace Aperture.Astcenc.Runtime
 
             mipCount = ResolveEffectiveMipCount(source, includeMipmaps, generateMipmaps, out willGenMips);
             return CanUseDirectCopy(source.width, source.height, mipCount, blockSize, astcFormat) ||
-                (allowGlesTail && GetGlesTailMip(source.width, source.height, mipCount, blockSize, astcFormat) >= 0);
+                (allowGlesTail && CanUseGlesEdgeTransfer(source.width, source.height, mipCount, blockSize, astcFormat));
         }
 
         internal static Texture2D CompressToTexture(
@@ -2304,8 +2331,8 @@ namespace Aperture.Astcenc.Runtime
             int mipCount = ResolveEffectiveMipCount(source, includeMipmaps, generateMipmaps, out bool willGenMips);
 
             // Fast zero-readback path (including GPU-generated mipmaps) when all mip dimensions align cleanly and GPU natively samples ASTC
-            int glesFirstMip = GetGlesTailMip(source.width, source.height, mipCount, blockSize, astcFormat);
-            if (CanUseDirectCopy(source.width, source.height, mipCount, blockSize, astcFormat) || glesFirstMip >= 0)
+            bool needsGlesEdgeTransfer = CanUseGlesEdgeTransfer(source.width, source.height, mipCount, blockSize, astcFormat);
+            if (CanUseDirectCopy(source.width, source.height, mipCount, blockSize, astcFormat) || needsGlesEdgeTransfer)
             {
 #if UNITY_2022_1_OR_NEWER
                 TextureCreationFlags flags = TextureCreationFlags.DontInitializePixels | TextureCreationFlags.DontUploadUponCreate;
@@ -2326,8 +2353,8 @@ namespace Aperture.Astcenc.Runtime
                     dst.name = source.name;
                     dst.Apply(false, true);
 
-                    if (glesFirstMip >= 0)
-                        glesTail = new AstcGlesMipTailTransfer(dst, glesFirstMip);
+                    if (needsGlesEdgeTransfer)
+                        glesTail = new AstcGlesMipTailTransfer(dst, blockSize);
                     uint tier = MapQualityTier(quality);
                     hdrArguments = isHdr
                         ? (textureType == TextureType.Default && !useAlphaWeight ? RentOwnedHdrArguments(source, blockSize, tier) : null)
@@ -2429,7 +2456,7 @@ namespace Aperture.Astcenc.Runtime
 
             // Zero-readback GPU-only path (including generated mipmaps) is already non-blocking on the CPU.
             if (CanUseDirectCopy(width, height, mipCount, blockSize, astcFormat) ||
-                GetGlesTailMip(width, height, mipCount, blockSize, astcFormat) >= 0)
+                CanUseGlesEdgeTransfer(width, height, mipCount, blockSize, astcFormat))
             {
                 return CompressToTexture(source, textureType, blockSize, quality, includeMipmaps, useAlphaWeight, generateMipmaps);
             }

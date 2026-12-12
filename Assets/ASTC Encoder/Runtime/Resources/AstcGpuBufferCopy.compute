@@ -1,4 +1,5 @@
 #pragma kernel CopyTexToBuf
+#pragma kernel CopyEdgeBlocks
 
 Texture2D<uint4> _AstcSrcBlockTex;
 RWStructuredBuffer<uint4> _AstcDestBuffer;
@@ -6,6 +7,11 @@ RWStructuredBuffer<uint4> _AstcDestBuffer;
 uint _AstcBlockCountX;
 uint _AstcBlockCountY;
 uint _AstcBufferBlockOffset;
+uint _AstcFullCols;
+uint _AstcFullRows;
+uint _AstcHasRight;
+uint _AstcHasBottom;
+uint _AstcHasCorner;
 
 [numthreads(8, 8, 1)]
 void CopyTexToBuf(uint3 id : SV_DispatchThreadID)
@@ -15,4 +21,26 @@ void CopyTexToBuf(uint3 id : SV_DispatchThreadID)
 
     uint outIdx = _AstcBufferBlockOffset + id.y * _AstcBlockCountX + id.x;
     _AstcDestBuffer[outIdx] = _AstcSrcBlockTex.Load(int3(id.xy, 0));
+}
+
+[numthreads(64, 1, 1)]
+void CopyEdgeBlocks(uint3 id : SV_DispatchThreadID)
+{
+    uint rightCount = _AstcHasRight != 0u ? _AstcFullRows : 0u;
+    uint bottomCount = _AstcHasBottom != 0u ? _AstcFullCols : 0u;
+    uint cornerCount = _AstcHasCorner != 0u ? 1u : 0u;
+    uint total = rightCount + bottomCount + cornerCount;
+    uint i = id.x;
+    if (i >= total)
+        return;
+
+    int2 coord;
+    if (i < rightCount)
+        coord = int2((int)_AstcFullCols, (int)i);
+    else if (i < rightCount + bottomCount)
+        coord = int2((int)(i - rightCount), (int)_AstcFullRows);
+    else
+        coord = int2((int)_AstcFullCols, (int)_AstcFullRows);
+
+    _AstcDestBuffer[_AstcBufferBlockOffset + i] = _AstcSrcBlockTex.Load(int3(coord, 0));
 }

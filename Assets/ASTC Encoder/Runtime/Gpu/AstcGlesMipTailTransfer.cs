@@ -19,14 +19,21 @@ namespace Aperture.Astcenc.Runtime
         private readonly Texture2D m_Destination;
         private readonly ComputeBuffer m_Buffer;
         private readonly uint m_Id;
-        private readonly int m_FirstMip;
+        private readonly int[] m_Offsets;
+        private readonly int[] m_EdgeCounts;
+        private readonly int[] m_FullCols;
+        private readonly int[] m_FullRows;
+        private readonly bool[] m_HasRight;
+        private readonly bool[] m_HasBottom;
+        private readonly bool[] m_HasCorner;
         private bool m_Retained;
 
         [DllImport(Library)] [return: MarshalAs(UnmanagedType.I1)]
         private static extern bool AstcGlesMipTailCallbacks(out IntPtr copy, out IntPtr poll);
 
         [DllImport(Library)]
-        private static extern uint AstcGlesMipTailCreate(uint texture, uint buffer, uint format, int mip, int size, int count);
+        private static extern uint AstcGlesMipTailCreateGeneral(uint texture, uint buffer, uint format,
+            int blockWidth, int blockHeight, int texWidth, int texHeight, int mipCount);
 
         [DllImport(Library)] private static extern int AstcGlesMipTailStatus(uint id);
         [DllImport(Library)] private static extern int AstcGlesMipTailSubmissionStatus(uint id);
@@ -46,18 +53,106 @@ namespace Aperture.Astcenc.Runtime
             }
         }
 
-        internal AstcGlesMipTailTransfer(Texture2D destination, int firstMip)
+        internal static bool TryGetGlAstcFormat(BlockSize blockSize, bool srgb, out uint glFormat)
+        {
+            glFormat = 0;
+            if (!Encoder.GetBlockSize(blockSize, out uint bx, out uint by, out _))
+                return false;
+            uint linear = (bx, by) switch
+            {
+                (4u, 4u) => 0x93B0u,
+                (5u, 4u) => 0x93B1u,
+                (5u, 5u) => 0x93B2u,
+                (6u, 5u) => 0x93B3u,
+                (6u, 6u) => 0x93B4u,
+                (8u, 5u) => 0x93B5u,
+                (8u, 6u) => 0x93B6u,
+                (8u, 8u) => 0x93B7u,
+                (10u, 5u) => 0x93B8u,
+                (10u, 6u) => 0x93B9u,
+                (10u, 8u) => 0x93BAu,
+                (10u, 10u) => 0x93BBu,
+                (12u, 10u) => 0x93BCu,
+                (12u, 12u) => 0x93BDu,
+                _ => 0u
+            };
+            if (linear == 0u)
+                return false;
+            glFormat = srgb ? linear + 0x20u : linear;
+            return true;
+        }
+
+        internal static bool NeedsTransfer(int width, int height, int mipCount, BlockSize blockSize, GraphicsFormat format)
+        {
+            if (width <= 0 || height <= 0 || mipCount <= 0 || !IsAvailable ||
+                !Encoder.GetBlockSize(blockSize, out uint bx, out uint by, out _) ||
+                !TryGetGlAstcFormat(blockSize, GraphicsFormatUtility.IsSRGBFormat(format), out _))
+                return false;
+
+            for (int mip = 0; mip < mipCount; mip++)
+            {
+                int mipW = Math.Max(1, width >> mip);
+                int mipH = Math.Max(1, height >> mip);
+                if (mipW % (int)bx != 0 || mipH % (int)by != 0)
+                    return true;
+            }
+            return false;
+        }
+
+        internal AstcGlesMipTailTransfer(Texture2D destination, BlockSize blockSize)
         {
             m_Destination = destination;
-            m_FirstMip = firstMip;
-            int count = destination.mipmapCount - firstMip;
-            m_Buffer = new ComputeBuffer(count, BlockBytes, ComputeBufferType.Structured);
+            if (!Encoder.GetBlockSize(blockSize, out uint ubx, out uint uby, out _))
+                throw new ArgumentException($"Unsupported ASTC block size: {blockSize}", nameof(blockSize));
+            if (!TryGetGlAstcFormat(blockSize, GraphicsFormatUtility.IsSRGBFormat(destination.graphicsFormat), out uint glFormat))
+                throw new NotSupportedException($"Unsupported GLES ASTC format: {destination.graphicsFormat}");
+
+            int bx = (int)ubx, by = (int)uby;
+            int mipCount = destination.mipmapCount;
+            m_Offsets = new int[mipCount];
+            m_EdgeCounts = new int[mipCount];
+            m_FullCols = new int[mipCount];
+            m_FullRows = new int[mipCount];
+            m_HasRight = new bool[mipCount];
+            m_HasBottom = new bool[mipCount];
+            m_HasCorner = new bool[mipCount];
+
+            int totalEdgeBlocks = 0;
+            for (int mip = 0; mip < mipCount; mip++)
+            {
+                int mipW = Math.Max(1, destination.width >> mip);
+                int mipH = Math.Max(1, destination.height >> mip);
+                int fullCols = mipW / bx;
+                int fullRows = mipH / by;
+                int remW = mipW - fullCols * bx;
+                int remH = mipH - fullRows * by;
+                m_FullCols[mip] = fullCols;
+                m_FullRows[mip] = fullRows;
+                if (remW == 0 && remH == 0)
+                    continue;
+
+                bool hasRight = remW > 0 && fullRows > 0;
+                bool hasBottom = remH > 0 && fullCols > 0;
+                bool hasCorner = remW > 0 && remH > 0;
+                int count = (hasRight ? fullRows : 0) + (hasBottom ? fullCols : 0) + (hasCorner ? 1 : 0);
+                m_HasRight[mip] = hasRight;
+                m_HasBottom[mip] = hasBottom;
+                m_HasCorner[mip] = hasCorner;
+                m_Offsets[mip] = totalEdgeBlocks;
+                m_EdgeCounts[mip] = count;
+                totalEdgeBlocks += count;
+            }
+
+            if (totalEdgeBlocks <= 0)
+                throw new InvalidOperationException("GLES ASTC edge transfer created with zero unaligned blocks.");
+
+            m_Buffer = new ComputeBuffer(totalEdgeBlocks, BlockBytes, ComputeBufferType.Structured);
             try
             {
                 uint texture = checked((uint)destination.GetNativeTexturePtr().ToInt64());
                 uint buffer = checked((uint)m_Buffer.GetNativeBufferPtr().ToInt64());
-                uint format = GraphicsFormatUtility.IsSRGBFormat(destination.graphicsFormat) ? 0x93D0u : 0x93B0u;
-                m_Id = AstcGlesMipTailCreate(texture, buffer, format, firstMip, Math.Max(1, destination.width >> firstMip), count);
+                m_Id = AstcGlesMipTailCreateGeneral(texture, buffer, glFormat, bx, by,
+                    destination.width, destination.height, mipCount);
                 if (m_Id == 0)
                     throw new InvalidOperationException("GLES ASTC tail upload allocation failed.");
             }
@@ -68,8 +163,14 @@ namespace Aperture.Astcenc.Runtime
             }
         }
 
-        internal bool IncludesMip(int mip) => mip >= m_FirstMip;
-        internal int BlockOffset(int mip) => mip - m_FirstMip;
+        internal bool IncludesMip(int mip) => (uint)mip < (uint)m_EdgeCounts.Length && m_EdgeCounts[mip] > 0;
+        internal int BlockOffset(int mip) => m_Offsets[mip];
+        internal int EdgeCount(int mip) => m_EdgeCounts[mip];
+        internal int FullCols(int mip) => m_FullCols[mip];
+        internal int FullRows(int mip) => m_FullRows[mip];
+        internal bool HasRight(int mip) => m_HasRight[mip];
+        internal bool HasBottom(int mip) => m_HasBottom[mip];
+        internal bool HasCorner(int mip) => m_HasCorner[mip];
         internal ComputeBuffer Buffer => m_Buffer;
 
         internal void RecordUpload(CommandBuffer cmd) =>
