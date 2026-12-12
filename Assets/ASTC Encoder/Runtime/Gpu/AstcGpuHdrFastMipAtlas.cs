@@ -17,6 +17,128 @@ namespace Aperture.Astcenc.Runtime
         private static int s_FastAtlasGenerateKernel;
         private static bool s_FastAtlasInitialized, s_FastAtlasSupported;
 
+        private static readonly int s_HdrJoinedMip2 = Shader.PropertyToID("_AstcHdrJoinedMip2");
+        private static readonly int s_HdrJoinedMip5 = Shader.PropertyToID("_AstcHdrJoinedMip5");
+        private static readonly int s_HdrJoinedBlocks = Shader.PropertyToID("_AstcHdrJoinedBlocks");
+        private static readonly int s_HdrJoinedMip9 = Shader.PropertyToID("_AstcHdrJoinedMip9");
+        private static readonly int s_HdrJoinedMip10 = Shader.PropertyToID("_AstcHdrJoinedMip10");
+        private static ComputeShader s_HdrJoinedShader;
+        private static int s_HdrJoinedMip1Kernel = -1, s_HdrJoinedMips2To5Kernel = -1, s_HdrJoinedMips6To10Kernel = -1;
+        private static bool s_HdrJoinedAttempted, s_HdrJoinedSupported, s_HdrJoinedFusedMip1;
+
+        private static bool CanRecordUnifiedHdrMipAtlas(Texture source, TextureType type, BlockSize block, uint tier,
+            uint mode, bool alphaWeight, int mipCount, AstcGlesMipTailTransfer tail)
+        {
+            var api = SystemInfo.graphicsDeviceType;
+            if (Application.platform != RuntimePlatform.Android ||
+                (api != GraphicsDeviceType.Vulkan && api != GraphicsDeviceType.OpenGLES3) ||
+                source is not Texture2D || source.width != 1024 || source.height != 1024 || mipCount != 11 ||
+                source.graphicsFormat != GraphicsFormat.R16G16B16A16_SFloat ||
+                block != AstcEnumValues.Block4x4 || type != TextureType.Default || alphaWeight ||
+                mode != k_ModeHdrRgba || tier > 1u ||
+                !AstcStripConfig.IsHdrEnabled || !AstcStripConfig.IsQualityTierEnabled(tier) ||
+                !IsLoadStoreSupported(GraphicsFormat.R16G16B16A16_SFloat) ||
+                !IsLoadStoreSupported(GraphicsFormat.R32G32B32A32_UInt))
+                return false;
+            if (api == GraphicsDeviceType.OpenGLES3 &&
+                (tail == null || !tail.IncludesMip(9) || tail.BlockOffset(9) != 0 || tail.Buffer.count != 2))
+                return false;
+            if (!s_HdrJoinedAttempted)
+            {
+                s_HdrJoinedAttempted = true;
+                s_HdrJoinedShader = Resources.Load<ComputeShader>("AstcHdrFastJoinedAtlas");
+                s_HdrJoinedMip1Kernel = FindSupportedHdrKernel(s_HdrJoinedShader, "EncodeMip1Hdr");
+                s_HdrJoinedMips2To5Kernel = FindSupportedHdrKernel(s_HdrJoinedShader, "EncodeMips2To5Hdr");
+                s_HdrJoinedMips6To10Kernel = FindSupportedHdrKernel(s_HdrJoinedShader, "EncodeMips6To10Hdr");
+                s_HdrJoinedSupported = s_HdrJoinedMip1Kernel >= 0 && s_HdrJoinedMips2To5Kernel >= 0 &&
+                    s_HdrJoinedMips6To10Kernel >= 0;
+            }
+            return s_HdrJoinedSupported;
+        }
+
+        private static bool TryRecordUnifiedHdrMipAtlas(CommandBuffer cmd, Texture source, Texture2D destination,
+            TextureType type, BlockSize block, uint tier, uint mode, bool alphaWeight, int mipCount,
+            AstcGlesMipTailTransfer tail, bool skipMip1 = false)
+        {
+            if (!CanRecordUnifiedHdrMipAtlas(source, type, block, tier, mode, alphaWeight, mipCount, tail))
+                return false;
+
+            var shader = s_HdrJoinedShader;
+            var mip2 = new RenderTargetIdentifier(s_HdrJoinedMip2);
+            var mip5 = new RenderTargetIdentifier(s_HdrJoinedMip5);
+            var blocks = new RenderTargetIdentifier(s_HdrJoinedBlocks);
+            if (!skipMip1)
+            {
+                cmd.GetTemporaryRT(s_HdrJoinedMip2, CreateMipRTDescriptor(256, 256, true), FilterMode.Point);
+                cmd.GetTemporaryRT(s_HdrJoinedBlocks, CreateBlockRTDescriptor(128, 255), FilterMode.Point);
+            }
+            cmd.GetTemporaryRT(s_HdrJoinedMip5, CreateMipRTDescriptor(32, 32, true), FilterMode.Bilinear);
+
+            if (!skipMip1)
+            {
+                cmd.SetComputeTextureParam(shader, s_HdrJoinedMip1Kernel, s_PropSourceTex, source);
+                cmd.SetComputeTextureParam(shader, s_HdrJoinedMip1Kernel, "_Mip2Output", mip2);
+                cmd.SetComputeTextureParam(shader, s_HdrJoinedMip1Kernel, "_BlockAtlas", blocks);
+                cmd.DispatchCompute(shader, s_HdrJoinedMip1Kernel, 8, 16, 1);
+            }
+
+            cmd.SetComputeTextureParam(shader, s_HdrJoinedMips2To5Kernel, "_Mip2Input", mip2);
+            cmd.SetComputeTextureParam(shader, s_HdrJoinedMips2To5Kernel, "_Mip5Output", mip5);
+            cmd.SetComputeTextureParam(shader, s_HdrJoinedMips2To5Kernel, "_BlockAtlas", blocks);
+            cmd.DispatchCompute(shader, s_HdrJoinedMips2To5Kernel, 8, 8, 1);
+
+            bool vulkan = SystemInfo.graphicsDeviceType == GraphicsDeviceType.Vulkan;
+            var mip9 = new RenderTargetIdentifier(s_HdrJoinedMip9);
+            var mip10 = new RenderTargetIdentifier(s_HdrJoinedMip10);
+            if (vulkan)
+            {
+                cmd.GetTemporaryRT(s_HdrJoinedMip9, CreateBlockRTDescriptor(1, 1), FilterMode.Point);
+                cmd.GetTemporaryRT(s_HdrJoinedMip10, CreateBlockRTDescriptor(1, 1), FilterMode.Point);
+                cmd.SetComputeTextureParam(shader, s_HdrJoinedMips6To10Kernel, "_Mip9Block", mip9);
+                cmd.SetComputeTextureParam(shader, s_HdrJoinedMips6To10Kernel, "_Mip10Block", mip10);
+            }
+            else
+            {
+                cmd.SetComputeBufferParam(shader, s_HdrJoinedMips6To10Kernel, "_TailBlocks", tail.Buffer);
+            }
+            cmd.SetComputeTextureParam(shader, s_HdrJoinedMips6To10Kernel, "_Mip5Input", mip5);
+            cmd.SetComputeTextureParam(shader, s_HdrJoinedMips6To10Kernel, "_BlockAtlas", blocks);
+            cmd.DispatchCompute(shader, s_HdrJoinedMips6To10Kernel, 1, 1, 1);
+
+            int row = 0;
+            for (int mip = 1; mip <= 8; ++mip)
+            {
+                int columns = 256 >> mip;
+                cmd.CopyTexture(blocks, 0, 0, 0, row, columns, columns, destination, 0, mip, 0, 0);
+#if ASTC_GPU_ACCEPTANCE
+                RecordStandardChainTexture(cmd, blocks, mip, columns, columns, row);
+#endif
+                row += columns;
+            }
+            if (vulkan)
+            {
+                cmd.CopyTexture(mip9, 0, 0, destination, 0, 9);
+                cmd.CopyTexture(mip10, 0, 0, destination, 0, 10);
+#if ASTC_GPU_ACCEPTANCE
+                RecordStandardChainTexture(cmd, mip9, 9, 1, 1);
+                RecordStandardChainTexture(cmd, mip10, 10, 1, 1);
+#endif
+                cmd.ReleaseTemporaryRT(s_HdrJoinedMip10);
+                cmd.ReleaseTemporaryRT(s_HdrJoinedMip9);
+            }
+            else
+            {
+#if ASTC_GPU_ACCEPTANCE
+                RecordStandardChainTail(cmd, tail.Buffer, 9);
+#endif
+                tail.RecordUpload(cmd);
+            }
+            cmd.ReleaseTemporaryRT(s_HdrJoinedBlocks);
+            cmd.ReleaseTemporaryRT(s_HdrJoinedMip5);
+            cmd.ReleaseTemporaryRT(s_HdrJoinedMip2);
+            return true;
+        }
+
 
         private static bool CanRecordFastMipAtlas(Texture source, int mipCount, uint tier, uint mode,
             bool verifiedMipRounding, HdrArguments arguments)
@@ -53,6 +175,9 @@ namespace Aperture.Astcenc.Runtime
             s_FastAtlasInitialized = s_FastAtlasSupported = false;
             s_FastAtlasGenerate = null;
             System.Array.Clear(s_FastAtlasShaders, 0, s_FastAtlasShaders.Length);
+            s_HdrJoinedAttempted = s_HdrJoinedSupported = s_HdrJoinedFusedMip1 = false;
+            s_HdrJoinedShader = null;
+            s_HdrJoinedMip1Kernel = s_HdrJoinedMips2To5Kernel = s_HdrJoinedMips6To10Kernel = -1;
         }
 
         private static int RecordFastMipAtlas(CommandBuffer cmd, Texture source, Texture2D destination,

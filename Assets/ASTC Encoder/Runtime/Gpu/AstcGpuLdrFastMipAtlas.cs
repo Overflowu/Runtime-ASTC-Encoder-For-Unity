@@ -19,6 +19,14 @@ namespace Aperture.Astcenc.Runtime
         private static int s_LdrAtlasLargeKernel, s_LdrAtlasSmallKernel, s_LdrAtlasEncodeKernel;
         private static bool s_LdrAtlasAttempted, s_LdrAtlasSupported;
 
+        private static readonly int s_LdrJoinedMip4 = Shader.PropertyToID("_AstcJoinedMip4");
+        private static readonly int s_LdrJoinedBlocks = Shader.PropertyToID("_AstcJoinedBlocks");
+        private static readonly int s_LdrJoinedMip9 = Shader.PropertyToID("_AstcJoinedMip9");
+        private static readonly int s_LdrJoinedMip10 = Shader.PropertyToID("_AstcJoinedMip10");
+        private static ComputeShader s_LdrJoinedShader;
+        private static int s_LdrJoinedLargeSrgb = -1, s_LdrJoinedLargeLinear = -1, s_LdrJoinedSmall = -1;
+        private static bool s_LdrJoinedAttempted, s_LdrJoinedSupported;
+
 
         private static void ReleaseLdrMipAtlas()
         {
@@ -27,6 +35,112 @@ namespace Aperture.Astcenc.Runtime
             s_LdrAtlasTileGenerator = s_LdrAtlasTileEncoder = null;
             s_LdrAtlasTileSupported = s_LdrAtlasCompactMip4Supported = false;
             s_LdrAtlasCompactMip4Large = s_LdrAtlasCompactMip4Small = s_LdrAtlasCompactMip4Encode = null;
+            s_LdrJoinedAttempted = s_LdrJoinedSupported = false;
+            s_LdrJoinedShader = null;
+            s_LdrJoinedLargeSrgb = s_LdrJoinedLargeLinear = s_LdrJoinedSmall = -1;
+        }
+
+        private static bool TryRecordUnifiedLdrMipAtlas(CommandBuffer cmd, Texture source, Texture2D destination,
+            TextureType type, BlockSize block, uint tier, uint mode, bool alphaWeight, int mipCount,
+            AstcGlesMipTailTransfer tail)
+        {
+            var api = SystemInfo.graphicsDeviceType;
+            if (Application.platform != RuntimePlatform.Android ||
+                (api != GraphicsDeviceType.Vulkan && api != GraphicsDeviceType.OpenGLES3) ||
+                source is not Texture2D || source.width != 1024 || source.height != 1024 || mipCount != 11 ||
+                block != AstcEnumValues.Block4x4 || type != TextureType.Default || alphaWeight ||
+                mode != k_ModeLdrRgba || !AstcStripConfig.IsQualityTierEnabled(tier) ||
+                !IsLoadStoreSupported(GraphicsFormat.R32G32B32A32_UInt) ||
+                !IsLoadStoreSupported(GraphicsFormat.R32_UInt))
+                return false;
+
+            bool isSrgb = source.graphicsFormat == GraphicsFormat.R8G8B8A8_SRGB;
+            bool isLinear = source.graphicsFormat == GraphicsFormat.R8G8B8A8_UNorm;
+            bool tierOk = (isSrgb && (tier == 0u || (tier == 1u && api == GraphicsDeviceType.OpenGLES3))) ||
+                (isLinear && tier == 0u);
+            if (!tierOk)
+                return false;
+            if (api == GraphicsDeviceType.OpenGLES3 &&
+                (tail == null || !tail.IncludesMip(9) || tail.BlockOffset(9) != 0 || tail.Buffer.count != 2))
+                return false;
+
+            if (!s_LdrJoinedAttempted)
+            {
+                s_LdrJoinedAttempted = true;
+                s_LdrJoinedShader = Resources.Load<ComputeShader>("AstcLdrFastJoinedAtlas");
+                s_LdrJoinedLargeSrgb = FindSupportedHdrKernel(s_LdrJoinedShader, "EncodeLargeSrgb");
+                s_LdrJoinedLargeLinear = FindSupportedHdrKernel(s_LdrJoinedShader, "EncodeLargeLinear");
+                s_LdrJoinedSmall = FindSupportedHdrKernel(s_LdrJoinedShader, "EncodeSmall");
+                s_LdrJoinedSupported = s_LdrJoinedLargeSrgb >= 0 && s_LdrJoinedLargeLinear >= 0 &&
+                    s_LdrJoinedSmall >= 0;
+            }
+            if (!s_LdrJoinedSupported)
+                return false;
+
+            var shader = s_LdrJoinedShader;
+            int largeKernel = isSrgb ? s_LdrJoinedLargeSrgb : s_LdrJoinedLargeLinear;
+            var mip4 = new RenderTargetIdentifier(s_LdrJoinedMip4);
+            var blocks = new RenderTargetIdentifier(s_LdrJoinedBlocks);
+            cmd.GetTemporaryRT(s_LdrJoinedMip4, new RenderTextureDescriptor(64, 64, GraphicsFormat.R32_UInt, 0)
+            {
+                enableRandomWrite = true
+            }, FilterMode.Point);
+            cmd.GetTemporaryRT(s_LdrJoinedBlocks, CreateBlockRTDescriptor(128, 255), FilterMode.Point);
+
+            cmd.SetComputeTextureParam(shader, largeKernel, s_PropSourceTex, source);
+            cmd.SetComputeTextureParam(shader, largeKernel, "_Mip4Output", mip4);
+            cmd.SetComputeTextureParam(shader, largeKernel, "_BlockAtlas", blocks);
+            cmd.DispatchCompute(shader, largeKernel, 16, 16, 1);
+
+            bool vulkan = api == GraphicsDeviceType.Vulkan;
+            var mip9 = new RenderTargetIdentifier(s_LdrJoinedMip9);
+            var mip10 = new RenderTargetIdentifier(s_LdrJoinedMip10);
+            if (vulkan)
+            {
+                cmd.GetTemporaryRT(s_LdrJoinedMip9, CreateBlockRTDescriptor(1, 1), FilterMode.Point);
+                cmd.GetTemporaryRT(s_LdrJoinedMip10, CreateBlockRTDescriptor(1, 1), FilterMode.Point);
+                cmd.SetComputeTextureParam(shader, s_LdrJoinedSmall, "_Mip9Block", mip9);
+                cmd.SetComputeTextureParam(shader, s_LdrJoinedSmall, "_Mip10Block", mip10);
+            }
+            else
+            {
+                cmd.SetComputeBufferParam(shader, s_LdrJoinedSmall, "_TailBlocks", tail.Buffer);
+            }
+            cmd.SetComputeTextureParam(shader, s_LdrJoinedSmall, "_Mip4Input", mip4);
+            cmd.SetComputeTextureParam(shader, s_LdrJoinedSmall, "_BlockAtlas", blocks);
+            cmd.DispatchCompute(shader, s_LdrJoinedSmall, 1, 1, 1);
+
+            int row = 0;
+            for (int mip = 1; mip <= 8; ++mip)
+            {
+                int columns = 256 >> mip;
+                cmd.CopyTexture(blocks, 0, 0, 0, row, columns, columns, destination, 0, mip, 0, 0);
+#if ASTC_GPU_ACCEPTANCE
+                RecordStandardChainTexture(cmd, blocks, mip, columns, columns, row);
+#endif
+                row += columns;
+            }
+            if (vulkan)
+            {
+                cmd.CopyTexture(mip9, 0, 0, destination, 0, 9);
+                cmd.CopyTexture(mip10, 0, 0, destination, 0, 10);
+#if ASTC_GPU_ACCEPTANCE
+                RecordStandardChainTexture(cmd, mip9, 9, 1, 1);
+                RecordStandardChainTexture(cmd, mip10, 10, 1, 1);
+#endif
+                cmd.ReleaseTemporaryRT(s_LdrJoinedMip10);
+                cmd.ReleaseTemporaryRT(s_LdrJoinedMip9);
+            }
+            else
+            {
+#if ASTC_GPU_ACCEPTANCE
+                RecordStandardChainTail(cmd, tail.Buffer, 9);
+#endif
+                tail.RecordUpload(cmd);
+            }
+            cmd.ReleaseTemporaryRT(s_LdrJoinedBlocks);
+            cmd.ReleaseTemporaryRT(s_LdrJoinedMip4);
+            return true;
         }
 
         private static bool CanRecordLdrMipAtlas(Texture source, TextureType type, BlockSize block, uint tier,

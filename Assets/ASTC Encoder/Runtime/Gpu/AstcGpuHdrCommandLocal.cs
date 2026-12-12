@@ -84,11 +84,39 @@ namespace Aperture.Astcenc.Runtime
             if (fastPasses == null || mediumPasses == null)
                 return false;
 
-            int groupsX = (columns + 7) / 8, groupsY = (rows + 7) / 8;
-            int groups1D = (columns * rows + 63) / 64;
             var route = AllocateInt(s_FastCommandRoute, 1, 1);
             var repair = AllocateInt(s_FastCommandRepair, columns, rows + 1);
             var dual = AllocateInt(s_FastCommandDual, columns, rows + 1);
+
+#if ASTC_GPU_ACCEPTANCE
+            if (timer != null)
+                timer.CommandLocalHdrProbeRecorded = true;
+#endif
+            timer?.RecordStart(cmd);
+            RecordFastCallerProfile(cmd, fastPasses[0], source, width, height, 0, columns, rows, mode, route, repair, dual);
+            RecordCommandLocalHdrSelectiveMediumPasses(cmd, fastPasses, mediumPasses, source, output,
+                width, height, columns, rows, mode, route, repair, dual);
+            cmd.ReleaseTemporaryRT(s_FastCommandDual);
+            cmd.ReleaseTemporaryRT(s_FastCommandRepair);
+            cmd.ReleaseTemporaryRT(s_FastCommandRoute);
+            return true;
+
+            RenderTargetIdentifier AllocateInt(int id, int w, int h)
+            {
+                var descriptor = new RenderTextureDescriptor(w, h, GraphicsFormat.R32_UInt, 0) { enableRandomWrite = true };
+                cmd.GetTemporaryRT(id, descriptor, FilterMode.Point);
+                return new RenderTargetIdentifier(id);
+            }
+        }
+
+        private static void RecordCommandLocalHdrSelectiveMediumPasses(CommandBuffer cmd,
+            CommandHdrKernel[] fastPasses, CommandHdrKernel[] mediumPasses,
+            RenderTargetIdentifier source, RenderTargetIdentifier output,
+            int width, int height, int columns, int rows, uint mode,
+            RenderTargetIdentifier route, RenderTargetIdentifier repair, RenderTargetIdentifier dual)
+        {
+            int groupsX = (columns + 7) / 8, groupsY = (rows + 7) / 8;
+            int groups1D = (columns * rows + 63) / 64;
             var initialDescriptor = CreateBlockRTDescriptor(columns, rows);
             cmd.GetTemporaryRT(s_CommandHdrInitial, initialDescriptor, FilterMode.Point);
             var initial = new RenderTargetIdentifier(s_CommandHdrInitial);
@@ -97,14 +125,7 @@ namespace Aperture.Astcenc.Runtime
             cmd.GetTemporaryRT(s_HdrBrightTailWork, CreateBlockRTDescriptor(columns * 2, rows), FilterMode.Point);
             var tailWork = new RenderTargetIdentifier(s_HdrBrightTailWork);
 
-#if ASTC_GPU_ACCEPTANCE
-            if (timer != null)
-                timer.CommandLocalHdrProbeRecorded = true;
-#endif
-            timer?.RecordStart(cmd);
-            RecordFastCallerProfile(cmd, fastPasses[0], source, width, height, 0, columns, rows, mode, route, repair, dual);
             RecordFastCallerPasses(cmd, fastPasses, source, initial, width, height, 0, columns, rows, mode, route, repair, dual);
-            cmd.ReleaseTemporaryRT(s_FastCommandDual);
 
             cmd.SetComputeTextureParam(mediumPasses[0].Shader, mediumPasses[0].Index, s_CommandSelectiveWorkWrite, selWork);
             cmd.SetComputeTextureParam(mediumPasses[0].Shader, mediumPasses[0].Index, s_HdrBrightTailCounter, tailCount);
@@ -141,9 +162,6 @@ namespace Aperture.Astcenc.Runtime
             cmd.ReleaseTemporaryRT(s_HdrBrightTailCounter);
             cmd.ReleaseTemporaryRT(s_CommandSelectiveWork);
             cmd.ReleaseTemporaryRT(s_CommandHdrInitial);
-            cmd.ReleaseTemporaryRT(s_FastCommandRepair);
-            cmd.ReleaseTemporaryRT(s_FastCommandRoute);
-            return true;
 
             RenderTargetIdentifier AllocateInt(int id, int w, int h)
             {

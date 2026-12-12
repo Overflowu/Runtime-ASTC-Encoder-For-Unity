@@ -4,6 +4,7 @@
 #pragma kernel EncodeFastLightmap ASTC_HDR_VARIANT ASTC_FAST_ONLY ASTC_DUAL_FIXED_PACK ASTC_HDR_FAST_LIGHTMAP
 #pragma kernel EncodeFastLightmapMip0 ASTC_HDR_VARIANT ASTC_FAST_ONLY ASTC_DUAL_FIXED_PACK ASTC_HDR_FAST_LIGHTMAP ASTC_HDR_MIP0
 #pragma kernel EncodeFastLightmapFast ASTC_HDR_VARIANT ASTC_FAST_ONLY ASTC_DUAL_FIXED_PACK ASTC_HDR_FAST_LIGHTMAP ASTC_HDR_MIP0 FAST_HDR_ULTRA
+#pragma kernel EncodeFastLightmapFastMip ASTC_HDR_VARIANT ASTC_FAST_ONLY ASTC_DUAL_FIXED_PACK ASTC_HDR_FAST_LIGHTMAP ASTC_HDR_MIP0 FAST_HDR_ULTRA ASTC_FUSE_MIP1
 #pragma kernel ResolveFastLightmap ASTC_HDR_VARIANT ASTC_FAST_ONLY ASTC_DUAL_QUEUE_PRIMARY ASTC_DUAL_FIXED_PACK ASTC_DUAL_DIRECT_RANK ASTC_HDR_REUSE_RAW_BOUNDS ASTC_HDR_LNS_HINGES ASTC_HDR_INTEGER_MANTISSA ASTC_HDR_PAIRED_SWEEPS
 #pragma kernel ResolveFastLightmapFast ASTC_HDR_VARIANT ASTC_FAST_ONLY ASTC_DUAL_FIXED_PACK ASTC_DUAL_DIRECT_RANK ASTC_HDR_REUSE_RAW_BOUNDS ASTC_HDR_LNS_HINGES ASTC_HDR_INTEGER_MANTISSA ASTC_HDR_PAIRED_SWEEPS ASTC_HDR_RESOLVE_FAST
 
@@ -13,6 +14,9 @@
 #define ASTC_CUSTOM_FAST_ENTRY
 #include "../Gpu/Shaders/AstcGpuEntry.hlsl"
 #include "../Gpu/Shaders/AstcGpuHdrFastQueue4x4.hlsl"
+#if defined(ASTC_FUSE_MIP1)
+#include "../Gpu/Shaders/AstcGpuHdrFuseMip1.hlsl"
+#endif
 
 #if defined(ASTC_HDR_FAST_LIGHTMAP_CLASSIFY)
 RWByteAddressBuffer _HdrRouteArgs;
@@ -65,6 +69,28 @@ RWByteAddressBuffer _HdrFastLightmapRejected;
 
 #if defined(ASTC_HDR_MIP0)
 [numthreads(16, 8, 1)]
+#if defined(ASTC_FUSE_MIP1)
+void EncodeFastLightmapFastMip(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint lane : SV_GroupIndex)
+{
+    uint4 block = AstcEncodeHdrFastLightmap(id.xy * 4u, lane, id.xy, gtid.xy);
+    if (block.x != 0u)
+    {
+        _AstcDestTex[id.xy] = block;
+    }
+    else
+    {
+        uint slot;
+        _HdrFastLightmapRejected.InterlockedAdd(12u, 1u, slot);
+        _HdrFastLightmapRejected.Store(16u + slot * 4u, id.y * _AstcBlockCountX + id.x);
+        if ((slot & 63u) == 0u)
+        {
+            uint previous;
+            _HdrFastLightmapRejected.InterlockedMax(0u, (slot >> 6u) + 1u, previous);
+        }
+    }
+    AstcFinishFusedMip1(gid.xy, lane);
+}
+#else
 #if defined(FAST_HDR_ULTRA)
 void EncodeFastLightmapFast(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 #else
@@ -87,6 +113,7 @@ void EncodeFastLightmapMip0(uint3 id : SV_DispatchThreadID, uint lane : SV_Group
         _HdrFastLightmapRejected.InterlockedMax(0u, (slot >> 6u) + 1u, previous);
     }
 }
+#endif
 #else
 [numthreads(8, 8, 1)]
 void EncodeFastLightmap(uint3 id : SV_DispatchThreadID)

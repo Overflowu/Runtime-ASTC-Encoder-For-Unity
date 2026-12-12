@@ -32,7 +32,7 @@ namespace Aperture.Astcenc.Runtime
             height == k_HdrFastCallerStripHeight && MapQualityTier(options.Quality) == 0u &&
             options.TextureType == TextureType.Default && !options.UseAlphaWeight &&
             CanUseFastCaller(source.graphicsFormat, source.width, source.height, 0, source.width / 4, source.height / 4,
-                options.BlockSize, k_ModeHdrRgba) && GetFastCallerPasses() != null;
+                options.BlockSize, k_ModeHdrRgba) && GetFastCallerUltraPasses() != null;
 
         internal static HdrFastCallerStripRoute TryCreateHdrFastCallerStripRoute(Texture2D source)
         {
@@ -85,7 +85,7 @@ namespace Aperture.Astcenc.Runtime
         internal static void RecordHdrFastCallerStrip(CommandBuffer cmd, Texture2D source, RenderTexture strip,
             Texture2D destination, HdrFastCallerStripRoute route, int y, ComputeBuffer capture = null)
         {
-            var passes = GetFastCallerPasses();
+            var passes = GetFastCallerUltraPasses();
             if (passes == null || (capture != null && !EnsureCopyShaderLoaded()))
                 throw new NotSupportedException("The HDR Fast caller strip shaders are unavailable.");
             int columns = strip.width / 4, rows = strip.height / 4;

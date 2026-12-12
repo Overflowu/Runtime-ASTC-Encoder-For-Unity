@@ -223,7 +223,11 @@ float AstcLightmapMax4(float4 v)
     return max(m.x, m.y);
 }
 
+#if defined(ASTC_FUSE_MIP1)
+uint4 AstcEncodeHdrFastLightmap(uint2 basePixel, uint lane, uint2 blockId, uint2 gtid)
+#else
 uint4 AstcEncodeHdrFastLightmap(uint2 basePixel, uint lane)
+#endif
 {
     float2 invSize = rcp(float2(_AstcSrcWidth, _AstcSrcHeight));
     float2 uv0 = (float2(basePixel) + float2(1.0, 1.0)) * invSize;
@@ -249,6 +253,9 @@ uint4 AstcEncodeHdrFastLightmap(uint2 basePixel, uint lane)
     float4 a1 = _AstcSourceTex.GatherAlpha(sampler_AstcSourceTex, uv1);
     float4 a2 = _AstcSourceTex.GatherAlpha(sampler_AstcSourceTex, uv2);
     float4 a3 = _AstcSourceTex.GatherAlpha(sampler_AstcSourceTex, uv3);
+#if defined(ASTC_FUSE_MIP1)
+    AstcStoreFusedMip1(blockId, gtid, r0, r1, r2, r3, g0, g1, g2, g3, b0, b1, b2, b3, a0, a1, a2, a3);
+#endif
     float a0w = a0.w;
     float minA = AstcLightmapMin4(min(min(a0, a1), min(a2, a3)));
     float maxA = AstcLightmapMax4(max(max(a0, a1), max(a2, a3)));

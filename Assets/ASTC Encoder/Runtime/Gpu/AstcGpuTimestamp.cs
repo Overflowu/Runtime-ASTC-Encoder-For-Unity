@@ -178,10 +178,12 @@ namespace Aperture.Astcenc.Runtime
         public static bool TryRecordLdrStripForProbe(CommandBuffer command, Texture2D source,
             Texture2D destination, AstcCompressOptions options, int y, int height, ComputeBuffer capture)
         {
-            if (!AstcGpuBackend.TryGetLdrFourStrip(source, options, out var shader, out int kernel))
-                return false;
-            AstcGpuBackend.RecordLdrFourStrip(command, source, destination, options, shader, kernel, y, height, capture);
-            return true;
+            if (AstcGpuBackend.TryGetLdrFourStrip(source, options, out var shader, out int kernel))
+            {
+                AstcGpuBackend.RecordLdrFourStrip(command, source, destination, options, shader, kernel, y, height, capture);
+                return true;
+            }
+            return AstcGpuBackend.TryRecordHdrStripForProbe(command, source, destination, options, y, height, capture);
         }
 
         public void RecordEncodeRegion(CommandBuffer cmd, Texture source, Texture2D destination,

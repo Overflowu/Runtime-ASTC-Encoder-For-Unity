@@ -41,6 +41,56 @@ EGLContext stagingContext = EGL_NO_CONTEXT;
 PFNGLCOPYIMAGESUBDATAPROC copyImage;
 GLuint stagingTexture;
 GLenum stagingFormat;
+EGLContext gpuScratchContext = EGL_NO_CONTEXT;
+int gpuScratchState = 0;
+GLuint scratchProgram = 0;
+GLuint scratchRgba32ui = 0;
+GLuint scratchAstcLinear = 0;
+GLuint scratchAstcSrgb = 0;
+
+void ResetGpuScratchState()
+{
+    gpuScratchContext = EGL_NO_CONTEXT;
+    gpuScratchState = 0;
+    scratchProgram = 0;
+    scratchRgba32ui = 0;
+    scratchAstcLinear = 0;
+    scratchAstcSrgb = 0;
+}
+
+void DeleteGpuScratchObjects()
+{
+    if (scratchProgram)
+    {
+        glDeleteProgram(scratchProgram);
+        scratchProgram = 0;
+    }
+    if (scratchRgba32ui)
+    {
+        glDeleteTextures(1, &scratchRgba32ui);
+        scratchRgba32ui = 0;
+    }
+    if (scratchAstcLinear)
+    {
+        glDeleteTextures(1, &scratchAstcLinear);
+        scratchAstcLinear = 0;
+    }
+    if (scratchAstcSrgb)
+    {
+        glDeleteTextures(1, &scratchAstcSrgb);
+        scratchAstcSrgb = 0;
+    }
+}
+
+void ClearGlErrors()
+{
+    for (int i = 0; i < 8; ++i)
+    {
+        const GLenum error = glGetError();
+        if (error == GL_NO_ERROR || error == GL_CONTEXT_LOST)
+            break;
+    }
+}
 
 void UNITY_INTERFACE_API DeviceEvent(UnityGfxDeviceEventType event)
 {
@@ -54,9 +104,195 @@ void UNITY_INTERFACE_API DeviceEvent(UnityGfxDeviceEventType event)
         copyImage = nullptr;
         stagingTexture = 0;
         stagingFormat = 0;
+        ResetGpuScratchState();
         uploads.clear(); // EGL destroys all sync objects with the device context.
         fenceTickets.clear();
     }
+}
+
+void EnsureCopyImageProc(EGLContext context)
+{
+    if (stagingContext != context)
+    {
+        stagingContext = context;
+        copyImage = nullptr;
+        stagingTexture = 0;
+        stagingFormat = 0;
+        GLint major = 0;
+        GLint minor = 0;
+        glGetIntegerv(GL_MAJOR_VERSION, &major);
+        glGetIntegerv(GL_MINOR_VERSION, &minor);
+        if (major > 3 || (major == 3 && minor >= 2))
+            copyImage = reinterpret_cast<PFNGLCOPYIMAGESUBDATAPROC>(eglGetProcAddress("glCopyImageSubData"));
+    }
+}
+
+bool CompileScratchProgram()
+{
+    static const char* kSource = R"(#version 310 es
+layout(local_size_x = 1) in;
+layout(std430, binding = 0) readonly buffer TailSrc { uvec4 blocks[]; };
+layout(binding = 0, rgba32ui) writeonly uniform highp uimage2D dstImage;
+void main()
+{
+    uint i = gl_WorkGroupID.x;
+    imageStore(dstImage, ivec2(i, 0), blocks[i]);
+})";
+    GLuint shader = glCreateShader(GL_COMPUTE_SHADER);
+    if (!shader)
+        return false;
+    glShaderSource(shader, 1, &kSource, nullptr);
+    glCompileShader(shader);
+    GLint compiled = 0;
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &compiled);
+    if (!compiled)
+    {
+        glDeleteShader(shader);
+        return false;
+    }
+    GLuint program = glCreateProgram();
+    if (!program)
+    {
+        glDeleteShader(shader);
+        return false;
+    }
+    glAttachShader(program, shader);
+    glDeleteShader(shader);
+    glLinkProgram(program);
+    GLint linked = 0;
+    glGetProgramiv(program, GL_LINK_STATUS, &linked);
+    if (!linked)
+    {
+        glDeleteProgram(program);
+        return false;
+    }
+    scratchProgram = program;
+    return true;
+}
+
+bool CopyThroughGpuScratch(const Upload& upload)
+{
+    if (gpuScratchContext != upload.context)
+    {
+        ResetGpuScratchState();
+        gpuScratchContext = upload.context;
+    }
+    if (gpuScratchState < 0)
+        return false;
+    EnsureCopyImageProc(upload.context);
+    if (!copyImage)
+    {
+        gpuScratchState = -1;
+        return false;
+    }
+
+    GLint prevProgram = 0;
+    GLint prevTex2D = 0;
+    GLint prevSsboGeneric = 0;
+    GLint prevSsbo0 = 0;
+    GLint64 prevSsboStart0 = 0;
+    GLint64 prevSsboSize0 = 0;
+    GLint prevImgName = 0;
+    GLint prevImgLevel = 0;
+    GLint prevImgLayered = 0;
+    GLint prevImgLayer = 0;
+    GLint prevImgAccess = 0;
+    GLint prevImgFormat = 0;
+    glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex2D);
+    glGetIntegerv(GL_SHADER_STORAGE_BUFFER_BINDING, &prevSsboGeneric);
+    glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING, 0, &prevSsbo0);
+    glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_START, 0, &prevSsboStart0);
+    glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_SIZE, 0, &prevSsboSize0);
+    glGetIntegeri_v(GL_IMAGE_BINDING_NAME, 0, &prevImgName);
+    glGetIntegeri_v(GL_IMAGE_BINDING_LEVEL, 0, &prevImgLevel);
+    glGetIntegeri_v(GL_IMAGE_BINDING_LAYERED, 0, &prevImgLayered);
+    glGetIntegeri_v(GL_IMAGE_BINDING_LAYER, 0, &prevImgLayer);
+    glGetIntegeri_v(GL_IMAGE_BINDING_ACCESS, 0, &prevImgAccess);
+    glGetIntegeri_v(GL_IMAGE_BINDING_FORMAT, 0, &prevImgFormat);
+
+    bool checkErrors = (gpuScratchState == 0);
+    if (!scratchProgram && !CompileScratchProgram())
+    {
+        gpuScratchState = -1;
+        ClearGlErrors();
+        return false;
+    }
+    if (!scratchRgba32ui)
+    {
+        glGenTextures(1, &scratchRgba32ui);
+        if (!scratchRgba32ui)
+        {
+            DeleteGpuScratchObjects();
+            gpuScratchState = -1;
+            ClearGlErrors();
+            return false;
+        }
+        glBindTexture(GL_TEXTURE_2D, scratchRgba32ui);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA32UI, 2, 1);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    }
+    GLuint& scratchAstc = (upload.format == 0x93D0u) ? scratchAstcSrgb : scratchAstcLinear;
+    if (!scratchAstc)
+    {
+        glGenTextures(1, &scratchAstc);
+        if (!scratchAstc)
+        {
+            glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex2D));
+            DeleteGpuScratchObjects();
+            gpuScratchState = -1;
+            ClearGlErrors();
+            return false;
+        }
+        glBindTexture(GL_TEXTURE_2D, scratchAstc);
+        glTexStorage2D(GL_TEXTURE_2D, 1, upload.format, 4, 4);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        checkErrors = true;
+    }
+
+    glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+    glUseProgram(scratchProgram);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, upload.buffer);
+    glBindImageTexture(0, scratchRgba32ui, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA32UI);
+    glDispatchCompute(static_cast<GLuint>(upload.count), 1, 1);
+    glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+    for (int i = 0; i < upload.count; ++i)
+    {
+        const GLsizei size = upload.firstSize >> i;
+        copyImage(scratchRgba32ui, GL_TEXTURE_2D, 0, i, 0, 0,
+            scratchAstc, GL_TEXTURE_2D, 0, 0, 0, 0, 1, 1, 1);
+        copyImage(scratchAstc, GL_TEXTURE_2D, 0, 0, 0, 0,
+            upload.texture, GL_TEXTURE_2D, upload.firstMip + i, 0, 0, 0, size, size, 1);
+    }
+
+    glBindImageTexture(0, static_cast<GLuint>(prevImgName), prevImgLevel,
+        prevImgLayered ? GL_TRUE : GL_FALSE, prevImgLayer,
+        prevImgAccess ? static_cast<GLenum>(prevImgAccess) : GL_READ_ONLY,
+        prevImgFormat ? static_cast<GLenum>(prevImgFormat) : GL_RGBA8);
+    if (prevSsbo0 != 0 && prevSsboSize0 > 0)
+        glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 0, static_cast<GLuint>(prevSsbo0),
+            static_cast<GLintptr>(prevSsboStart0), static_cast<GLsizeiptr>(prevSsboSize0));
+    else
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, static_cast<GLuint>(prevSsbo0));
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, static_cast<GLuint>(prevSsboGeneric));
+    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex2D));
+    glUseProgram(static_cast<GLuint>(prevProgram));
+
+    if (checkErrors)
+    {
+        if (glGetError() == GL_NO_ERROR)
+        {
+            gpuScratchState = 1;
+            return true;
+        }
+        DeleteGpuScratchObjects();
+        gpuScratchState = -1;
+        ClearGlErrors();
+        return false;
+    }
+    return true;
 }
 
 void UploadLevels(const Upload& upload, GLuint texture, GLint firstMip)
@@ -72,17 +308,8 @@ void UploadLevels(const Upload& upload, GLuint texture, GLint firstMip)
 
 bool CopyThroughStaging(const Upload& upload)
 {
-    if (stagingContext == EGL_NO_CONTEXT)
-    {
-        stagingContext = upload.context;
-        GLint major = 0;
-        GLint minor = 0;
-        glGetIntegerv(GL_MAJOR_VERSION, &major);
-        glGetIntegerv(GL_MINOR_VERSION, &minor);
-        if (major > 3 || (major == 3 && minor >= 2))
-            copyImage = reinterpret_cast<PFNGLCOPYIMAGESUBDATAPROC>(eglGetProcAddress("glCopyImageSubData"));
-    }
-    if (stagingContext != upload.context || !copyImage)
+    EnsureCopyImageProc(upload.context);
+    if (!copyImage)
         return false;
 
     if (stagingTexture && stagingFormat != upload.format)
@@ -144,18 +371,25 @@ void UNITY_INTERFACE_API Copy(int, void* data)
         upload.status = -1;
         return;
     }
-    GLint previousTexture = 0;
-    GLint previousBuffer = 0;
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &previousTexture);
-    glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &previousBuffer);
-    glMemoryBarrier(GL_PIXEL_BUFFER_BARRIER_BIT);
-    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, upload.buffer);
-    if (!CopyThroughStaging(upload))
-        UploadLevels(upload, upload.texture, upload.firstMip);
-    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, static_cast<GLuint>(previousBuffer));
-    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previousTexture));
-    const GLenum error = glGetError();
-    upload.copyError = error == GL_NO_ERROR ? 0 : -static_cast<int>(error);
+    if (CopyThroughGpuScratch(upload))
+    {
+        upload.copyError = 0;
+    }
+    else
+    {
+        GLint previousTexture = 0;
+        GLint previousBuffer = 0;
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &previousTexture);
+        glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &previousBuffer);
+        glMemoryBarrier(GL_PIXEL_BUFFER_BARRIER_BIT);
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, upload.buffer);
+        if (!CopyThroughStaging(upload))
+            UploadLevels(upload, upload.texture, upload.firstMip);
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, static_cast<GLuint>(previousBuffer));
+        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previousTexture));
+        const GLenum error = glGetError();
+        upload.copyError = error == GL_NO_ERROR ? 0 : -static_cast<int>(error);
+    }
     upload.fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
     if (!upload.fence)
     {

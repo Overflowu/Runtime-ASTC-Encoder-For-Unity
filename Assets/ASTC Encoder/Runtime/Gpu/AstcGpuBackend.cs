@@ -1139,6 +1139,7 @@ namespace Aperture.Astcenc.Runtime
             ReleaseBlockSelection();
             ReleaseHdrFourTiers();
             ReleaseCommandLocalHdr();
+            ReleaseHdrMediumStrip();
             ReleaseHdrArguments();
             ReleaseOrmFour();
             ReleaseAlphaFour();
@@ -1729,7 +1730,8 @@ namespace Aperture.Astcenc.Runtime
             HdrArguments hdrArguments = null,
             bool callerOwnsCommand = false,
             bool generatedFourTrials = false,
-            bool naturalGenerated = false)
+            bool naturalGenerated = false,
+            bool fuseHdrMip1 = false)
         {
             if (cmd == null)
                 throw new ArgumentNullException(nameof(cmd));
@@ -1868,7 +1870,8 @@ namespace Aperture.Astcenc.Runtime
                     TryRecordCommandLocalHdr(cmd, refineSource, source.graphicsFormat, tempRT,
                         mipW, mipH, sourceMip, blockCountX, blockCountY, blockSize, qualityTier, mode, timestamp)) &&
                 !TryRecordHdrFourTiers(cmd, refineSource, source.graphicsFormat, tempRT, mipW, mipH,
-                needsSliceExtract ? 0 : sourceMip, blockCountX, blockCountY, blockSize, qualityTier, mode, timestamp, hdrArguments))
+                needsSliceExtract ? 0 : sourceMip, blockCountX, blockCountY, blockSize, qualityTier, mode, timestamp, hdrArguments,
+                fuseMip1: fuseHdrMip1))
             {
                 cmd.SetComputeTextureParam(shader, kernel, s_PropDestTex, tempRT);
 
@@ -2063,14 +2066,38 @@ namespace Aperture.Astcenc.Runtime
             bool naturalGenerated = !useAlphaWeight && glesTail != null && mipCount == 11 &&
                 HasGeneratedMediumBuffers(hdrArguments) && blockSize == AstcEnumValues.Block4x4 &&
                 CanRecordNaturalGenerated(source, textureType, qualityTier);
+            bool fuseHdrMip1 = qualityTier == 0u && hdrArguments != null &&
+                CanRecordUnifiedHdrMipAtlas(source, textureType, blockSize, qualityTier, mode, useAlphaWeight, mipCount, glesTail) &&
+                CanFuseHdrFastMip1();
+            if (fuseHdrMip1)
+            {
+                cmd.GetTemporaryRT(s_HdrJoinedMip2, CreateMipRTDescriptor(256, 256, true), FilterMode.Point);
+                cmd.GetTemporaryRT(s_HdrJoinedBlocks, CreateBlockRTDescriptor(128, 255), FilterMode.Point);
+            }
+            s_HdrJoinedFusedMip1 = false;
             Encode(cmd, source, dst, textureType, blockSize, quality, 0, 0, 0, 0, useAlphaWeight,
-                hdrArguments: hdrArguments, generatedFourTrials: generatedFourTrials, naturalGenerated: naturalGenerated);
+                hdrArguments: hdrArguments, generatedFourTrials: generatedFourTrials, naturalGenerated: naturalGenerated,
+                fuseHdrMip1: fuseHdrMip1);
+            bool fusedHdrMip1Recorded = s_HdrJoinedFusedMip1;
+            if (fuseHdrMip1 && !fusedHdrMip1Recorded)
+            {
+                cmd.ReleaseTemporaryRT(s_HdrJoinedBlocks);
+                cmd.ReleaseTemporaryRT(s_HdrJoinedMip2);
+            }
             if (generatedFourTrials)
             {
                 var counter = new RenderTargetIdentifier(s_AlphaFourCounter);
                 RecordGeneratedRoutePreparation(cmd, hdrArguments.AlphaThoroughRoutes, counter);
                 cmd.ReleaseTemporaryRT(s_AlphaFourCounter);
             }
+
+            if (TryRecordUnifiedLdrMipAtlas(cmd, source, dst, textureType, blockSize, qualityTier, mode,
+                useAlphaWeight, mipCount, glesTail))
+                return;
+
+            if (TryRecordUnifiedHdrMipAtlas(cmd, source, dst, textureType, blockSize, qualityTier, mode,
+                useAlphaWeight, mipCount, glesTail, skipMip1: fusedHdrMip1Recorded))
+                return;
 
             if (CanRecordLdrMipAtlas(source, textureType, blockSize, qualityTier, mode, useAlphaWeight, mipCount, glesTail))
             {

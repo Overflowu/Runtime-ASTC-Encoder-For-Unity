@@ -23,6 +23,8 @@ namespace Aperture.Astcenc.Runtime
             bool alphaWeight, int mipCount, bool generated, AstcGlesMipTailTransfer tail, HdrArguments primary)
         {
             var api = SystemInfo.graphicsDeviceType;
+            if (CanRecordUnifiedHdrMipAtlas(source, type, block, tier, k_ModeHdrRgba, alphaWeight, mipCount, tail))
+                return null;
             if (!generated || tier != 1u || primary?.SelectiveWork == null || mipCount != 11 ||
                 source is not Texture2D || source.width != 1024 || source.height != 1024 ||
                 Application.platform != RuntimePlatform.Android ||

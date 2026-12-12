@@ -66,7 +66,7 @@ namespace Aperture.Astcenc.Runtime
 
         private static void RecordHdrSelectiveMedium(CommandBuffer cmd, RenderTargetIdentifier source,
             RenderTargetIdentifier output, int width, int height, int sourceMip, int columns, int rows,
-            uint mode, AstcGpuTimestamp timestamp, HdrArguments arguments, RenderTexture stripProfile = null)
+            uint mode, AstcGpuTimestamp timestamp, HdrArguments arguments)
         {
             var counter = new RenderTargetIdentifier(s_HdrBrightTailCounter);
             var work = new RenderTargetIdentifier(s_HdrBrightTailWork);
@@ -87,7 +87,7 @@ namespace Aperture.Astcenc.Runtime
             cmd.SetComputeBufferParam(selector, s_SelectiveMediumEnvironment, s_SelectiveMediumWork, selected);
             cmd.SetComputeBufferParam(selector, s_SelectiveMediumLightmap, s_SelectiveMediumWork, selected);
             var primary = s_HdrFourPrimary;
-            bool useFastPhases = stripProfile == null && arguments.HdrFastAlpha != null &&
+            bool useFastPhases = arguments.HdrFastAlpha != null &&
                 IsHdrFastPhasesExtent(width, height) && sourceMip == 0 && mode == k_ModeHdrRgba &&
                 EnsureHdrFastPhasesLoaded() && EnsureHdrFastLightmapLoaded();
             if (gles)
@@ -110,10 +110,7 @@ namespace Aperture.Astcenc.Runtime
                 else
                 {
                     timestamp?.RecordStart(cmd);
-                    if (stripProfile != null)
-                        ResetHdrMediumStrip(cmd, stripProfile, columns, rows, counter, arguments, gles);
-                    else
-                        cmd.DispatchCompute(selector, s_SelectiveMediumClassify, 1, 1, 1);
+                    cmd.DispatchCompute(selector, s_SelectiveMediumClassify, 1, 1, 1);
                     RecordHdrFastQueuePasses(cmd, source, seed, width, height, sourceMip, columns, rows, mode, arguments.Buffer);
                 }
                 cmd.DispatchCompute(selector, s_SelectiveMediumEnvironment, selected, k_GlesSelectiveEnvironmentOffset);
@@ -127,10 +124,7 @@ namespace Aperture.Astcenc.Runtime
                         sourceMip, columns, rows, AstcEnumValues.Block4x4, mode, timestamp, arguments, fastOnly: false);
                 else
                     RecordHdrFastQueue(cmd, source, output, width, height, sourceMip, columns, rows, mode, timestamp, arguments.Buffer);
-                if (stripProfile != null)
-                    ResetHdrMediumStrip(cmd, stripProfile, columns, rows, counter, arguments, gles);
-                else
-                    cmd.DispatchCompute(selector, s_SelectiveMediumClassify, 1, 1, 1);
+                cmd.DispatchCompute(selector, s_SelectiveMediumClassify, 1, 1, 1);
                 cmd.DispatchCompute(selector, s_SelectiveMediumEnvironment, groupsX, groupsY, 1);
                 cmd.DispatchCompute(selector, s_SelectiveMediumLightmap, groupsX, groupsY, 1);
                 cmd.SetComputeTextureParam(primary, s_HdrBrightTailReset, s_HdrBrightTailCounter, counter);

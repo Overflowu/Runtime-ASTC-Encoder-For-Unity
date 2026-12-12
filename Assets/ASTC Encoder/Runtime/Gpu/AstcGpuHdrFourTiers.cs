@@ -106,7 +106,7 @@ namespace Aperture.Astcenc.Runtime
         private static bool TryRecordHdrFourTiers(CommandBuffer cmd, RenderTargetIdentifier source, GraphicsFormat sourceFormat,
             RenderTargetIdentifier finalBlocks, int width, int height, int sourceMip, int columns, int rows,
             BlockSize blockSize, uint qualityTier, uint mode, AstcGpuTimestamp timestamp = null,
-            HdrArguments hdrArguments = null)
+            HdrArguments hdrArguments = null, bool fuseMip1 = false)
         {
             if (mode != k_ModeHdrRgb && mode != k_ModeHdrRgba)
                 return false;
@@ -124,7 +124,7 @@ namespace Aperture.Astcenc.Runtime
             if (qualityTier == 0u && hdrArguments != null && blockCount >= k_HdrFastQueueMinimumBlocks)
             {
                 if (TryRecordHdrFastPhases(cmd, source, sourceFormat, finalBlocks, width, height, sourceMip,
-                    columns, rows, blockSize, mode, timestamp, hdrArguments))
+                    columns, rows, blockSize, mode, timestamp, hdrArguments, fuseMip1: fuseMip1))
                     return true;
                 if (!TryRecordHdrFastLightmap(cmd, source, sourceFormat, finalBlocks, width, height, sourceMip,
                     columns, rows, mode, timestamp, hdrArguments))

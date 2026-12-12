@@ -1338,7 +1338,11 @@ float4 AstcAccumOneQuadLns(float4 r, float4 g, float4 b, float3 refColor,
 }
 #endif
 
+#if defined(ASTC_FUSE_MIP1)
+uint4 AstcEncodeHdrFast4x4(uint2 basePixel, uint lane, uint2 blockId, uint2 gtid)
+#else
 uint4 AstcEncodeHdrFast4x4(uint2 basePixel, uint lane)
+#endif
 {
     float2 invSize = rcp(float2(_AstcSrcWidth, _AstcSrcHeight));
     float2 uv0 = float2(basePixel + uint2(1u, 1u)) * invSize;
@@ -1364,6 +1368,9 @@ uint4 AstcEncodeHdrFast4x4(uint2 basePixel, uint lane)
     float4 a1 = _AstcSourceTex.GatherAlpha(sampler_AstcSourceTex, uv1);
     float4 a2 = _AstcSourceTex.GatherAlpha(sampler_AstcSourceTex, uv2);
     float4 a3 = _AstcSourceTex.GatherAlpha(sampler_AstcSourceTex, uv3);
+#if defined(ASTC_FUSE_MIP1)
+    AstcStoreFusedMip1(blockId, gtid, r0, r1, r2, r3, g0, g1, g2, g3, b0, b1, b2, b3, a0, a1, a2, a3);
+#endif
     float a0w = a0.w;
     float minA = AstcEnvMin4(min(min(a0, a1), min(a2, a3)));
     float maxA = AstcEnvMax4(max(max(a0, a1), max(a2, a3)));
@@ -1537,7 +1544,11 @@ void AstcAccumMixedQuadLns(inout float4 r, inout float4 g, inout float4 b, float
     maxDu3 = max(maxDu3, AstcEnvMax4(du3));
 }
 
+#if defined(ASTC_FUSE_MIP1)
+uint4 AstcEncodeHdrFast4x4(uint2 basePixel, uint lane, uint2 blockId, uint2 gtid)
+#else
 uint4 AstcEncodeHdrFast4x4(uint2 basePixel, uint lane)
+#endif
 {
     float2 invSize = rcp(float2(_AstcSrcWidth, _AstcSrcHeight));
     float2 uv0 = float2(basePixel + uint2(1u, 1u)) * invSize;
@@ -1563,6 +1574,9 @@ uint4 AstcEncodeHdrFast4x4(uint2 basePixel, uint lane)
     float4 a1 = _AstcSourceTex.GatherAlpha(sampler_AstcSourceTex, uv1);
     float4 a2 = _AstcSourceTex.GatherAlpha(sampler_AstcSourceTex, uv2);
     float4 a3 = _AstcSourceTex.GatherAlpha(sampler_AstcSourceTex, uv3);
+#if defined(ASTC_FUSE_MIP1)
+    AstcStoreFusedMip1(blockId, gtid, r0, r1, r2, r3, g0, g1, g2, g3, b0, b1, b2, b3, a0, a1, a2, a3);
+#endif
     float a0w = a0.w;
     float minA = AstcEnvMin4(min(min(a0, a1), min(a2, a3)));
     float maxA = AstcEnvMax4(max(max(a0, a1), max(a2, a3)));

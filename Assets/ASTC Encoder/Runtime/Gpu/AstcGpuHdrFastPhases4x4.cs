@@ -15,7 +15,7 @@ namespace Aperture.Astcenc.Runtime
         private static readonly int s_HdrFastPhasesRejectedQueue = Shader.PropertyToID("_HdrLightmapRejected");
         private static readonly int s_HdrFastPhasesAlphaWork = Shader.PropertyToID("_AlphaWorkItems");
         private static ComputeShader s_HdrFastPhasesClassifier, s_HdrFastPhasesPrimary, s_HdrFastPhasesDual, s_HdrFastPhasesAlpha;
-        private static int s_HdrFastPhasesClassify, s_HdrFastPhasesOneFormat, s_HdrFastPhasesMixedFormat, s_HdrFastPhasesOneFast, s_HdrFastPhasesMixedFast;
+        private static int s_HdrFastPhasesClassify, s_HdrFastPhasesOneFormat, s_HdrFastPhasesMixedFormat, s_HdrFastPhasesOneFast, s_HdrFastPhasesMixedFast, s_HdrFastPhasesOneFastMip = -1, s_HdrFastPhasesMixedFastMip = -1;
         private static int s_HdrFastPhasesApplyDual, s_HdrFastPhasesApplyAlpha;
         private static bool s_HdrFastPhasesLoadAttempted, s_HdrFastPhasesSupported;
         private static readonly HdrArguments[] s_GlesCallerHdrFastIndirectRing = new HdrArguments[3];
@@ -41,6 +41,8 @@ namespace Aperture.Astcenc.Runtime
                 s_HdrFastPhasesMixedFormat = FindSupportedHdrKernel(s_HdrFastPhasesPrimary, "EncodeMixedFormat");
                 s_HdrFastPhasesOneFast = FindSupportedHdrKernel(s_HdrFastPhasesPrimary, "EncodeOneFast");
                 s_HdrFastPhasesMixedFast = FindSupportedHdrKernel(s_HdrFastPhasesPrimary, "EncodeMixedFast");
+                s_HdrFastPhasesOneFastMip = FindSupportedHdrKernel(s_HdrFastPhasesPrimary, "EncodeOneFastMip");
+                s_HdrFastPhasesMixedFastMip = FindSupportedHdrKernel(s_HdrFastPhasesPrimary, "EncodeMixedFastMip");
                 s_HdrFastPhasesApplyDual = FindSupportedHdrKernel(s_HdrFastPhasesDual, "ApplyHdrFastDual");
                 s_HdrFastPhasesApplyAlpha = FindSupportedHdrKernel(s_HdrFastPhasesAlpha, "ApplyAlpha");
                 s_HdrFastPhasesSupported = s_HdrFastPhasesClassify >= 0 && s_HdrFastPhasesOneFormat >= 0 &&
@@ -115,10 +117,15 @@ namespace Aperture.Astcenc.Runtime
 #endif
         }
 
+        private static bool CanFuseHdrFastMip1() =>
+            EnsureHdrFastPhasesLoaded() && EnsureHdrFastLightmapLoaded() &&
+            s_HdrFastPhasesOneFastMip >= 0 && s_HdrFastPhasesMixedFastMip >= 0 && s_HdrFastLightmapEncodeFastMip >= 0;
+
         private static void ReleaseHdrFastPhases()
         {
             s_HdrFastPhasesLoadAttempted = s_HdrFastPhasesSupported = false;
             s_HdrFastPhasesClassifier = s_HdrFastPhasesPrimary = s_HdrFastPhasesDual = s_HdrFastPhasesAlpha = null;
+            s_HdrFastPhasesOneFastMip = s_HdrFastPhasesMixedFastMip = -1;
             for (int i = 0; i < s_GlesCallerHdrFastIndirectRing.Length; ++i)
             {
                 var entry = s_GlesCallerHdrFastIndirectRing[i];
@@ -135,7 +142,8 @@ namespace Aperture.Astcenc.Runtime
 
         private static bool TryRecordHdrFastPhases(CommandBuffer cmd, RenderTargetIdentifier source, GraphicsFormat sourceFormat,
             RenderTargetIdentifier output, int width, int height, int sourceMip, int columns, int rows,
-            BlockSize blockSize, uint mode, AstcGpuTimestamp timestamp, HdrArguments arguments, bool fastOnly = true)
+            BlockSize blockSize, uint mode, AstcGpuTimestamp timestamp, HdrArguments arguments, bool fastOnly = true,
+            bool fuseMip1 = false)
         {
             // The measured route is for mip zero in a full FP16 image. Generated and supplied lower mips use their regular path.
             int queueWords = k_HdrFastQueueHeaderWords + columns * rows;
@@ -148,6 +156,7 @@ namespace Aperture.Astcenc.Runtime
                 !EnsureHdrFastLightmapLoaded() || s_HdrFastLightmapEncodeMip0 < 0 || s_HdrFastLightmapEncodeFast < 0 || s_HdrFastLightmapResolveFast < 0)
                 return false;
 
+            bool fusedMip = fuseMip1 && fastOnly && CanFuseHdrFastMip1();
             var classifier = s_HdrFastPhasesClassifier;
             var primary = s_HdrFastPhasesPrimary;
             var lightmap = s_HdrFastLightmapEncoder;
@@ -165,9 +174,9 @@ namespace Aperture.Astcenc.Runtime
             cmd.SetComputeBufferParam(classifier, s_HdrFastPhasesClassify, s_HdrRouteArguments, route);
             cmd.DispatchCompute(classifier, s_HdrFastPhasesClassify, 1, 1, 1);
 
-            int oneKernel = fastOnly ? s_HdrFastPhasesOneFast : s_HdrFastPhasesOneFormat;
-            int mixedKernel = fastOnly ? s_HdrFastPhasesMixedFast : s_HdrFastPhasesMixedFormat;
-            int lightmapKernel = fastOnly ? s_HdrFastLightmapEncodeFast : s_HdrFastLightmapEncodeMip0;
+            int oneKernel = fusedMip ? s_HdrFastPhasesOneFastMip : (fastOnly ? s_HdrFastPhasesOneFast : s_HdrFastPhasesOneFormat);
+            int mixedKernel = fusedMip ? s_HdrFastPhasesMixedFastMip : (fastOnly ? s_HdrFastPhasesMixedFast : s_HdrFastPhasesMixedFormat);
+            int lightmapKernel = fusedMip ? s_HdrFastLightmapEncodeFastMip : (fastOnly ? s_HdrFastLightmapEncodeFast : s_HdrFastLightmapEncodeMip0);
             BindHdrFourPass(cmd, primary, oneKernel, source, output, width, height, sourceMip, columns, rows, 0u, mode);
             BindHdrFourPass(cmd, primary, mixedKernel, source, output, width, height, sourceMip, columns, rows, 0u, mode);
             cmd.SetComputeBufferParam(primary, oneKernel, s_HdrFastPhasesAlphaQueue, rejected);
@@ -176,6 +185,18 @@ namespace Aperture.Astcenc.Runtime
             {
                 cmd.SetComputeBufferParam(primary, oneKernel, s_HdrFastPhasesDualQueue, dualQueue);
                 cmd.SetComputeBufferParam(primary, mixedKernel, s_HdrFastPhasesDualQueue, dualQueue);
+            }
+            if (fusedMip)
+            {
+                var mip2 = new RenderTargetIdentifier(s_HdrJoinedMip2);
+                var blocks = new RenderTargetIdentifier(s_HdrJoinedBlocks);
+                cmd.SetComputeTextureParam(primary, oneKernel, "_Mip2Output", mip2);
+                cmd.SetComputeTextureParam(primary, oneKernel, "_BlockAtlas", blocks);
+                cmd.SetComputeTextureParam(primary, mixedKernel, "_Mip2Output", mip2);
+                cmd.SetComputeTextureParam(primary, mixedKernel, "_BlockAtlas", blocks);
+                cmd.SetComputeTextureParam(lightmap, lightmapKernel, "_Mip2Output", mip2);
+                cmd.SetComputeTextureParam(lightmap, lightmapKernel, "_BlockAtlas", blocks);
+                s_HdrJoinedFusedMip1 = true;
             }
             cmd.DispatchCompute(primary, oneKernel, route, k_HdrFastPhasesOneFormatOffset);
             cmd.DispatchCompute(primary, mixedKernel, route, k_HdrFastPhasesMixedFormatOffset);
