@@ -344,7 +344,7 @@ uint AstcQuantizeColorRange(uint c8, uint q, bool min128, out uint unquantOut)
     uint rangeVal, b, t, qu;
     AstcGetQuantParams(q, rangeVal, b, t, qu);
 
-    uint resultCode;
+    uint resultCode = 0u;
     if (q == ASTC_QUANT_256)
     {
         unquantOut = c8;
@@ -382,26 +382,29 @@ uint AstcQuantizeColorRange(uint c8, uint q, bool min128, out uint unquantOut)
                 rank += (mask >> (folded & 31u)) & 1u;
                 uint code = AstcLinearToCode(rank, q) | upper;
                 unquantOut = AstcUnquantizeColor(code, q);
-                return code;
+                resultCode = code;
             }
+            else
 #endif
-            uint bestCode = 0u;
-            uint bestUq = 0u;
-            int bestErr = 10000;
-
-            [loop] for (int step = 0; step < 3; ++step)
             {
-                int dk = (step == 0) ? 0 : ((step == 1) ? -1 : 1);
-                int k = kEst + dk;
-                if (k < minK || k > maxK) continue;
-                uint code = AstcLinearToCode((uint)k, q);
-                uint uq = AstcUnquantizeColor(code, q);
-                int err = abs((int)uq - (int)c8);
-                if (err < bestErr) { bestErr = err; bestCode = code; bestUq = uq; }
-            }
+                uint bestCode = 0u;
+                uint bestUq = 0u;
+                int bestErr = 10000;
 
-            unquantOut = bestUq;
-            resultCode = bestCode;
+                [loop] for (int step = 0; step < 3; ++step)
+                {
+                    int dk = (step == 0) ? 0 : ((step == 1) ? -1 : 1);
+                    int k = kEst + dk;
+                    if (k < minK || k > maxK) continue;
+                    uint code = AstcLinearToCode((uint)k, q);
+                    uint uq = AstcUnquantizeColor(code, q);
+                    int err = abs((int)uq - (int)c8);
+                    if (err < bestErr) { bestErr = err; bestCode = code; bestUq = uq; }
+                }
+
+                unquantOut = bestUq;
+                resultCode = bestCode;
+            }
         }
     }
     return resultCode;
@@ -474,7 +477,7 @@ uint AstcQuantizeWeight(float w01, uint q, out uint unquantOut)
     AstcGetQuantParams(q, rangeVal, b, t, qu);
 
     uint maxK = rangeVal - 1u;
-    uint resultCode;
+    uint resultCode = 0u;
     if (t == 0u && qu == 0u)
     {
         resultCode = AstcQuantizePow2Weight(w01, maxK, b, unquantOut);

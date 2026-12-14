@@ -1,0 +1,1015 @@
+#pragma kernel Med6Rgba_1P_Dir_Srgb  M6_RGBA_1P_DIR=1 ASTC6_RGBA=1 ASTC6_SRGB=1
+#pragma kernel Med6Rgba_1P_Dir_Lin   M6_RGBA_1P_DIR=1 ASTC6_RGBA=1
+#pragma kernel Med6Rgba_1P_Opp_Srgb  M6_RGBA_1P_OPP=1 ASTC6_RGBA=1 ASTC6_SRGB=1
+#pragma kernel Med6Rgba_1P_Opp_Lin   M6_RGBA_1P_OPP=1 ASTC6_RGBA=1
+#pragma kernel Med6Rgba_DP_Srgb      M6_RGBA_DP=1 ASTC6_RGBA=1 ASTC6_SRGB=1
+#pragma kernel Med6Rgba_DP_Lin       M6_RGBA_DP=1 ASTC6_RGBA=1
+#pragma kernel Med6Rgba_P2_Srgb      M6_RGBA_P2=1 ASTC6_RGBA=1 ASTC6_SRGB=1 ASTC6_USE_P2=1
+#pragma kernel Med6Rgba_P2_Lin       M6_RGBA_P2=1 ASTC6_RGBA=1 ASTC6_USE_P2=1
+#pragma kernel Med6Rgba_P2_Sharp_Srgb M6_RGBA_P2_SHARP=1 ASTC6_RGBA=1 ASTC6_USE_P2=1 ASTC6_SRGB=1
+#pragma kernel Med6Rgba_P2_Sharp_Lin  M6_RGBA_P2_SHARP=1 ASTC6_RGBA=1 ASTC6_USE_P2=1
+#pragma kernel Med6Norm_DirDP        M6_NORM_DIRDP=1 ASTC6_NORM=1
+#pragma kernel Med6Norm_P2_6x6       M6_NORM_P2_66=1 ASTC6_NORM=1 ASTC6_USE_P2=1
+#pragma kernel Med6Norm_P2_HV        M6_NORM_P2_HV=1 ASTC6_NORM=1 ASTC6_USE_P2=1
+
+#include "../Gpu/Shaders/AstcGpuSixTile.hlsl"
+
+#if defined(M6_RGBA_1P_DIR)
+void Med6Rgba_1P_Dir_Impl(uint tid)
+{
+    if (tid >= _AstcQueueRead.Load(12u)) return;
+    uint packed = _AstcQueueRead.Load(16u + tid * 4u);
+    uint2 tile = uint2(packed & 0xFFFFu, packed >> 16u);
+    uint prevErr = _AstcErrorTex[tile];
+    if (prevErr == 0u) return;
+
+    float4 e0, e1, meanAll; uint minCcs, maxCcs, minA, maxA, bestCcs, metaFlags;
+    UnpackBlockMeta6(_AstcBlockMeta[tile], e0, e1, meanAll, minCcs, maxCcs, minA, maxA, bestCcs, metaFlags);
+    bool hasAlpha = (metaFlags & 1u) != 0u;
+    uint is65U = (metaFlags >> 1u) & 1u;
+    bool ambigOrient = (metaFlags & 32u) != 0u;
+    uint initCem10U = (metaFlags >> 6u) & 1u;
+    uint dirGate = (!ambigOrient) ? 32000u : 36000u;
+    if (!hasAlpha && prevErr <= dirGate) return;
+    if (hasAlpha && prevErr <= ((_AstcQuality >= 2u) ? 200u : 1400u)) return;
+
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+    uint2 origin = tile * 6u;
+    uint validW = min(6u, _AstcSrcWidth - origin.x);
+    uint validH = min(6u, _AstcSrcHeight - origin.y);
+    float nTot = (float)(validW * validH);
+    uint4 bestBlk = 0u;
+    uint wrote = 0u;
+
+    if (!hasAlpha)
+    {
+        if (_AstcQuality >= 2u || ambigOrient) return;
+        bool d65 = (is65U != 0u);
+        uint3 pr; float3 ne0, ne1; LsStatsRgb st;
+        ProjectRefitDir65Rgb(origin, last, validW, validH, d65, ASTC_QUANT_6, 3u, e0.rgb, e1.rgb, pr, ne0, ne1, st);
+        uint4 ep0 = 0u; uint2 ep1 = 0u; uint3 u0, u1; uint fl = 0u;
+        QuantRgbLut_6(ne0, ne1, ASTC_QUANT_40, 0u, ep0, ep1, u0, u1, fl);
+        uint sse = EvalLsSseRgb(st, nTot, e0.rgb, u0, u1);
+        if (sse < prevErr)
+        {
+            prevErr = sse;
+            uint4 hdr = uint4((d65 ? 0x163u : 0x06fu) | (8u << 13u), 0u, 0u, 0u);
+            PackEpQuint_6(hdr, 17u, 3u, 6u, ep0, ep1);
+            bestBlk = hdr | AstcReverse128(PackW_Trits_6(pr, 3u, 30u, true, fl));
+            wrote = 1u;
+        }
+    }
+    else
+    {
+        bool is54 = (is65U != 0u);
+        float4 dv = e1 - e0, proj = dv / max(dot(dv, dv), 1e-6);
+        uint3 pr;
+        Project1P_54(origin, last, is54, 1.0, e0, proj, ASTC_QUANT_5, 3u, pr);
+        float sw = 0, sw2 = 0;
+        float4 sp = 0, swp = 0, sp2_4 = 0;
+        [loop] for (uint yr = 0u; yr < validH; ++yr)
+        {
+            uint4 w03; uint2 w45;
+            if (is54) EvalGridRow_5x4(pr, 3u, ASTC_QUANT_5, yr, w03, w45);
+            else      EvalGridRow_4x5(pr, 3u, ASTC_QUANT_5, yr, w03, w45);
+            [loop] for (uint xr = 0u; xr < validW; ++xr)
+            {
+                float wf = (float)PickFastRowW6(w03, w45, xr) * (1.0 / 64.0);
+                float4 dp = (float4)LoadPxRgba(origin, last, xr, yr) - e0;
+                sw += wf; sw2 += wf * wf; sp += dp; swp += dp * wf; sp2_4 += dp * dp;
+            }
+        }
+        float4 ne0 = e0, ne1 = e1;
+        float dt = nTot * sw2 - sw * sw;
+        if (dt > 1e-4)
+        {
+            float4 d = (nTot * swp - sw * sp) / dt;
+            ne0 = clamp(e0 + (sp - d * sw) / nTot, 0.0, 255.0);
+            ne1 = clamp(ne0 + d, 0.0, 255.0);
+        }
+        LsStatsRgba st;
+        st.sp2 = sp2_4; st.sp = sp; st.swp = swp; st.sw = sw; st.sw2 = sw2;
+        uint4 ep0 = 0u, u0, u1; uint2 ep1 = 0u; uint fl = 0u;
+        QuantRgbaPow2_6(ne0, ne1, 8u, 0u, ep0, ep1, u0, u1, fl);
+        uint sse = EvalLsSseRgba(st, nTot, e0, u0, u1);
+        if (sse < prevErr)
+        {
+            uint4 hdr = uint4((is54 ? 0x0d2u : 0x072u) | (12u << 13u), 0u, 0u, 0u);
+            PackEpPow2_6(hdr, 17u, 8u, 8u, ep0, ep1);
+            bestBlk = hdr | AstcReverse128(PackW_Quints_6(pr, 3u, 20u, false, fl));
+            prevErr = sse;
+            wrote = 1u;
+        }
+        if (prevErr > ((_AstcQuality >= 2u) ? 500u : 1800u))
+        {
+            if (initCem10U != 0u)
+            {
+                pr = 0u;
+                ProjectRefitDir65Rgba(origin, last, validW, validH, is54, ASTC_QUANT_6, 3u, e0, e1, pr, ne0, ne1, st);
+                ep0 = 0u; ep1 = 0u; fl = 0u;
+                QuantCem10Lut_6(ne0, ne1, ASTC_QUANT_40, 0u, ep0, ep1, u0, u1, fl);
+                sse = EvalLsSseRgba(st, nTot, e0, u0, u1);
+                if (sse < prevErr)
+                {
+                    uint4 hdr = uint4((is54 ? 0x163u : 0x06fu) | (10u << 13u), 0u, 0u, 0u);
+                    PackEpQuint_6(hdr, 17u, 3u, 6u, ep0, ep1);
+                    bestBlk = hdr | AstcReverse128(PackW_Trits_6(pr, 3u, 30u, true, fl));
+                    prevErr = sse;
+                    wrote = 1u;
+                }
+            }
+            if (initCem10U == 0u || _AstcQuality >= 2u)
+            {
+                pr = 0u;
+                ProjectRefit6x6Rgba(origin, last, validW, validH, true, ASTC_QUANT_3, 2u, e0, e1, pr, ne0, ne1, st);
+                ep0 = 0u; ep1 = 0u; fl = 0u;
+                QuantRgbaLut_6(ne0, ne1, ASTC_QUANT_96, 0u, ep0, ep1, u0, u1, fl);
+                sse = EvalLsSseRgba(st, nTot, e0, u0, u1);
+                if (sse < prevErr)
+                {
+                    uint4 hdr = uint4(0x114u | (12u << 13u), 0u, 0u, 0u);
+                    PackEpTrit_6(hdr, 17u, 5u, 8u, ep0, ep1);
+                    bestBlk = hdr | AstcReverse128(PackW_Trits_6(pr, 2u, 36u, false, fl));
+                    prevErr = sse;
+                    wrote = 1u;
+                }
+            }
+        }
+    }
+    if (wrote != 0u)
+    {
+        _AstcDestTex[tile] = bestBlk;
+        _AstcErrorTex[tile] = prevErr;
+    }
+}
+    #if defined(ASTC6_SRGB)
+    [numthreads(64, 1, 1)]
+    void Med6Rgba_1P_Dir_Srgb(uint3 id : SV_DispatchThreadID) { Med6Rgba_1P_Dir_Impl(id.x); }
+    #else
+    [numthreads(64, 1, 1)]
+    void Med6Rgba_1P_Dir_Lin(uint3 id : SV_DispatchThreadID)  { Med6Rgba_1P_Dir_Impl(id.x); }
+    #endif
+#endif
+
+#if defined(M6_RGBA_1P_OPP)
+void Med6Rgba_1P_Opp_Impl(uint tid)
+{
+    if (tid >= _AstcQueueRead.Load(12u)) return;
+    uint packed = _AstcQueueRead.Load(16u + tid * 4u);
+    uint2 tile = uint2(packed & 0xFFFFu, packed >> 16u);
+    uint prevErr = _AstcErrorTex[tile];
+    if (prevErr == 0u) return;
+
+    float4 e0, e1, meanAll; uint minCcs, maxCcs, minA, maxA, bestCcs, metaFlags;
+    UnpackBlockMeta6(_AstcBlockMeta[tile], e0, e1, meanAll, minCcs, maxCcs, minA, maxA, bestCcs, metaFlags);
+    bool hasAlpha = (metaFlags & 1u) != 0u;
+    bool is65 = (metaFlags & 2u) != 0u;
+    bool ambigOrient = (metaFlags & 32u) != 0u;
+    bool initCem10 = (metaFlags & 64u) != 0u;
+    if (!hasAlpha && (_AstcQuality < 2u || prevErr <= (ambigOrient ? 10000u : 16000u))) return;
+    if (hasAlpha && (_AstcQuality < 2u || prevErr <= 500u)) return;
+
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+    uint2 origin = tile * 6u;
+    uint validW = min(6u, _AstcSrcWidth - origin.x);
+    uint validH = min(6u, _AstcSrcHeight - origin.y);
+    float nTot = (float)(validW * validH);
+
+    if (!hasAlpha)
+    {
+        bool opp65 = !is65;
+        uint3 pr; float3 ne0, ne1; LsStatsRgb st;
+        ProjectRefitDir65Rgb(origin, last, validW, validH, opp65, ASTC_QUANT_6, 3u, e0.rgb, e1.rgb, pr, ne0, ne1, st);
+        float3 baseE0 = ne0, pe1 = ne1;
+        ProjectRefitDir65Rgb(origin, last, validW, validH, opp65, ASTC_QUANT_6, 3u, baseE0, pe1, pr, ne0, ne1, st);
+        uint4 ep8_0 = 0u; uint2 ep8_1 = 0u; uint3 u8_0, u8_1; uint fl8 = 0u;
+        QuantRgbLut_6(ne0, ne1, ASTC_QUANT_40, 0u, ep8_0, ep8_1, u8_0, u8_1, fl8);
+        uint sse8 = EvalLsSseRgb(st, nTot, baseE0, u8_0, u8_1);
+        uint4 ep6_0 = 0u; uint2 ep6_1 = 0u; uint3 u6_0, u6_1; uint fl6 = 0u;
+        QuantCem6Pow2_6(ne0, ne1, 8u, 0u, ep6_0, ep6_1, u6_0, u6_1, fl6);
+        uint sse6 = EvalLsSseRgb(st, nTot, baseE0, u6_0, u6_1);
+        if (sse6 < sse8)
+        {
+            if (sse6 < prevErr)
+            {
+                uint4 hdr = uint4((opp65 ? 0x163u : 0x06fu) | (6u << 13u), 0u, 0u, 0u);
+                PackEpPow2_6(hdr, 17u, 8u, 4u, ep6_0, ep6_1);
+                _AstcDestTex[tile] = hdr | AstcReverse128(PackW_Trits_6(pr, 3u, 30u, true, fl6));
+                _AstcErrorTex[tile] = sse6;
+            }
+        }
+        else if (sse8 < prevErr)
+        {
+            uint4 hdr = uint4((opp65 ? 0x163u : 0x06fu) | (8u << 13u), 0u, 0u, 0u);
+            PackEpQuint_6(hdr, 17u, 3u, 6u, ep8_0, ep8_1);
+            _AstcDestTex[tile] = hdr | AstcReverse128(PackW_Trits_6(pr, 3u, 30u, true, fl8));
+            _AstcErrorTex[tile] = sse8;
+        }
+    }
+    else
+    {
+        if (initCem10)
+        {
+            bool opp65 = !is65;
+            uint3 pr; float4 ne0, ne1; LsStatsRgba st;
+            ProjectRefitDir65Rgba(origin, last, validW, validH, opp65, ASTC_QUANT_6, 3u, e0, e1, pr, ne0, ne1, st);
+            uint4 ep0 = 0u, u0, u1; uint2 ep1 = 0u; uint fl = 0u;
+            QuantCem10Lut_6(ne0, ne1, ASTC_QUANT_40, 0u, ep0, ep1, u0, u1, fl);
+            uint sse = EvalLsSseRgba(st, nTot, e0, u0, u1);
+            if (sse < prevErr)
+            {
+                uint4 hdr = uint4((opp65 ? 0x163u : 0x06fu) | (10u << 13u), 0u, 0u, 0u);
+                PackEpQuint_6(hdr, 17u, 3u, 6u, ep0, ep1);
+                _AstcDestTex[tile] = hdr | AstcReverse128(PackW_Trits_6(pr, 3u, 30u, true, fl));
+                _AstcErrorTex[tile] = sse;
+            }
+        }
+        else if (prevErr > ((_AstcQuality >= 2u) ? 1200u : 2400u))
+        {
+            uint3 pr; float4 ne0, ne1; LsStatsRgba st;
+            ProjectRefitDir65Rgba(origin, last, validW, validH, is65, ASTC_QUANT_4, 2u, e0, e1, pr, ne0, ne1, st);
+            uint4 ep0 = 0u, u0, u1; uint2 ep1 = 0u; uint fl = 0u;
+            QuantRgbaLut_6(ne0, ne1, ASTC_QUANT_80, 0u, ep0, ep1, u0, u1, fl);
+            uint sse = EvalLsSseRgba(st, nTot, e0, u0, u1);
+            if (sse < prevErr)
+            {
+                _AstcDestTex[tile] = Finalize1P_QuintEp_Pow2W_6(is65 ? 0x162u : 0x06eu, 12u, 4u, 8u, ep0, ep1, pr, 60u, fl);
+                _AstcErrorTex[tile] = sse;
+            }
+        }
+    }
+}
+    #if defined(ASTC6_SRGB)
+    [numthreads(64, 1, 1)]
+    void Med6Rgba_1P_Opp_Srgb(uint3 id : SV_DispatchThreadID) { Med6Rgba_1P_Opp_Impl(id.x); }
+    #else
+    [numthreads(64, 1, 1)]
+    void Med6Rgba_1P_Opp_Lin(uint3 id : SV_DispatchThreadID)  { Med6Rgba_1P_Opp_Impl(id.x); }
+    #endif
+#endif
+
+#if defined(M6_RGBA_DP)
+void Med6Rgba_DP_Impl(uint tid)
+{
+    if (tid >= _AstcQueueRead.Load(12u)) return;
+    uint packed = _AstcQueueRead.Load(16u + tid * 4u);
+    uint2 tile = uint2(packed & 0xFFFFu, packed >> 16u);
+    uint prevErr = _AstcErrorTex[tile];
+    if (prevErr == 0u) return;
+
+    float4 dE0, dE1, meanAll; uint minCcs, maxCcs, minA, maxA, bestCcs, metaFlags;
+    UnpackBlockMeta6(_AstcBlockMeta[tile], dE0, dE1, meanAll, minCcs, maxCcs, minA, maxA, bestCcs, metaFlags);
+    if ((metaFlags & 16u) == 0u) return;
+    bool hasAlpha = (metaFlags & 1u) != 0u;
+    if (prevErr <= (hasAlpha ? 2200u : ((_AstcQuality >= 2u) ? 400u : 600u))) return;
+
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+    uint2 origin = tile * 6u;
+    uint validW = min(6u, _AstcSrcWidth - origin.x);
+    uint validH = min(6u, _AstcSrcHeight - origin.y);
+    uint4 bestBlk = 0u;
+    uint wrote = 0u;
+
+    if (!hasAlpha)
+    {
+        float4 mask0 = float4(1, 1, 1, 0); SetF4(mask0, bestCcs, 0.0);
+        SetF4(dE0, bestCcs, (float)minCcs);
+        SetF4(dE1, bestCcs, (float)maxCcs);
+        float3 dv0 = (dE1.rgb - dE0.rgb) * mask0.rgb, prj0 = dv0 / max(dot(dv0, dv0), 1e-6);
+        float e0c = PickF4(dE0, bestCcs), dc1 = PickF4(dE1, bestCcs) - e0c;
+        float invC = (abs(dc1) > 1e-4) ? (1.0 / dc1) : 0.0;
+
+        uint3 pr0 = 0u, pr1 = 0u;
+        uint4 ep0 = 0u; uint2 ep1 = 0u; uint3 u0 = 0u, u1 = 0u; uint fl = 0u; uint sse = 0u;
+        if (_AstcQuality >= 2u || prevErr <= 6000u)
+        {
+            float4 bE0 = dE0, bE1 = dE1;
+            float3 base0 = dE0.rgb;
+            ProjectDP_3x3(origin, last, mask0, bE0, float4(prj0, 0), bestCcs, e0c, invC, ASTC_QUANT_16, 4u, pr0, pr1);
+            float sw0 = 0, sw20 = 0, sw1 = 0, sw21 = 0, nTot = (float)(validW * validH);
+            float3 sp = 0, swp0 = 0, sp2 = 0; float swp1C = 0;
+            [loop] for (uint yr = 0u; yr < validH; ++yr)
+            {
+                uint4 wa03, wb03; uint2 wa45, wb45;
+                EvalGridRow_3x3(pr0, 4u, ASTC_QUANT_16, yr, wa03, wa45);
+                EvalGridRow_3x3(pr1, 4u, ASTC_QUANT_16, yr, wb03, wb45);
+                [loop] for (uint xr = 0u; xr < validW; ++xr)
+                {
+                    float wf0 = (float)PickFastRowW6(wa03, wa45, xr) * (1.0 / 64.0);
+                    float wf1 = (float)PickFastRowW6(wb03, wb45, xr) * (1.0 / 64.0);
+                    float3 dp = (float3)LoadPxRgb(origin, last, xr, yr) - base0;
+                    sp2 += dp * dp; sp += dp; sw0 += wf0; sw20 += wf0*wf0; swp0 += dp*wf0;
+                    sw1 += wf1; sw21 += wf1*wf1; swp1C += PickF3(dp, bestCcs) * wf1;
+                }
+            }
+            float dt0 = nTot * sw20 - sw0 * sw0;
+            if (dt0 > 1e-4)
+            {
+                float3 d0 = (nTot * swp0 - sw0 * sp) / dt0;
+                bE0.rgb = lerp(bE0.rgb, clamp(base0 + (sp - d0 * sw0) / nTot, 0, 255), mask0.rgb);
+                bE1.rgb = lerp(bE1.rgb, clamp(base0 + (sp - d0 * sw0) / nTot + d0, 0, 255), mask0.rgb);
+            }
+            float dt1 = nTot * sw21 - sw1 * sw1;
+            if (dt1 > 1e-4)
+            {
+                float spC = PickF3(sp, bestCcs);
+                float d1 = (nTot * swp1C - sw1 * spC) / dt1;
+                float nc0 = clamp(PickF3(base0, bestCcs) + (spC - d1 * sw1) / nTot, 0, 255);
+                SetF4(bE0, bestCcs, nc0); SetF4(bE1, bestCcs, clamp(nc0 + d1, 0, 255));
+            }
+            QuantRgbPow2_6(bE0.rgb, bE1.rgb, 6u, 0u, ep0, ep1, u0, u1, fl);
+            sse = EvalLsSseDpRgb(sp2, sp, swp0, sw0, sw20, swp1C, sw1, sw21, nTot, base0, mask0.rgb, bestCcs, u0, u1);
+            if (sse < prevErr)
+            {
+                prevErr = sse;
+                uint4 hdr = uint4(0x7aeu | (8u << 13u), 0u, 0u, 0u);
+                PackEpPow2_6(hdr, 17u, 6u, 6u, ep0, ep1);
+                uint4 ws; uint wBits;
+                PackW_DualPow2_6(pr0, pr1, 4u, 9u, 4u, fl, fl, ws, wBits);
+                AstcWriteBits128(hdr, 126u - wBits, 2u, bestCcs);
+                bestBlk = hdr | AstcReverse128(ws);
+                wrote = 1u;
+            }
+        }
+        if (prevErr > ((_AstcQuality >= 2u) ? 1800u : 6000u))
+        {
+            ProjectDP_4x4(origin, last, mask0, dE0, float4(prj0, 0), bestCcs, e0c, invC, ASTC_QUANT_4, 2u, pr0, pr1);
+            ep0 = 0u; ep1 = 0u; fl = 0u;
+            QuantRgbLut_6(dE0.rgb, dE1.rgb, ASTC_QUANT_160, 0u, ep0, ep1, u0, u1, fl);
+            sse = 0u;
+            [loop] for (uint ys2 = 0u; ys2 < validH; ++ys2)
+            {
+                uint py = min(origin.y + ys2, last.y);
+                uint4 wa03, wb03; uint2 wa45, wb45;
+                EvalGridRow_4x4(pr0, 2u, ASTC_QUANT_4, ys2, wa03, wa45);
+                EvalGridRow_4x4(pr1, 2u, ASTC_QUANT_4, ys2, wb03, wb45);
+                [loop] for (uint xs2 = 0u; xs2 < validW; ++xs2)
+                {
+                    uint w0 = PickFastRowW6(wa03, wa45, xs2);
+                    uint w1 = PickFastRowW6(wb03, wb45, xs2);
+                    uint3 rc = (u0 * (64u - w0) + u1 * w0 + 32u) >> 6u;
+                    uint3 r1 = (u0 * (64u - w1) + u1 * w1 + 32u) >> 6u;
+                    if (bestCcs == 0u) rc.r = r1.r; else if (bestCcs == 1u) rc.g = r1.g; else rc.b = r1.b;
+                    float3 raw2 = _AstcSourceTex.Load(int3(min(origin.x + xs2, last.x), py, _AstcMipLevel)).rgb;
+#if defined(ASTC6_SRGB)
+                    uint3 px2 = (uint3)floor(ToSrgbFast255Tile6(raw2) + 0.5);
+#else
+                    uint3 px2 = (uint3)floor(raw2 * 255.0 + 0.5);
+#endif
+                    sse += ScoreTileRgb(px2, rc);
+                }
+            }
+            if (sse < prevErr)
+            {
+                prevErr = sse;
+                uint4 hdr = uint4(0x442u | (8u << 13u), 0u, 0u, 0u);
+                PackEpQuint_6(hdr, 17u, 5u, 6u, ep0, ep1);
+                uint4 ws; uint wBits;
+                PackW_DualPow2_6(pr0, pr1, 2u, 16u, 2u, fl, fl, ws, wBits);
+                AstcWriteBits128(hdr, 126u - wBits, 2u, bestCcs);
+                bestBlk = hdr | AstcReverse128(ws);
+                wrote = 1u;
+            }
+        }
+    }
+    else
+    {
+        uint ccs = bestCcs;
+        float mc0 = (float)minCcs, mc1 = (float)maxCcs;
+        if ((maxA - minA) >= 48u && bestCcs != 3u) { ccs = 3u; mc0 = (float)minA; mc1 = (float)maxA; }
+        float4 mask0 = float4(1, 1, 1, 1); SetF4(mask0, ccs, 0.0);
+        SetF4(dE0, ccs, mc0);
+        SetF4(dE1, ccs, mc1);
+        float4 dv0 = (dE1 - dE0) * mask0, prj0 = dv0 / max(dot(dv0, dv0), 1e-6);
+        float e0c = mc0, dc1 = mc1 - mc0;
+        float invC = (abs(dc1) > 1e-4) ? (1.0 / dc1) : 0.0;
+
+        uint3 pr0, pr1;
+        float4 base0 = dE0;
+        ProjectDP_4x4(origin, last, mask0, dE0, prj0, ccs, e0c, invC, ASTC_QUANT_4, 2u, pr0, pr1);
+        float sw0 = 0, sw20 = 0, sw1 = 0, sw21 = 0, swp1C = 0, nTot = (float)(validW * validH);
+        float4 sp = 0, swp0 = 0, sp2_4 = 0;
+        [loop] for (uint yr = 0u; yr < validH; ++yr)
+        {
+            uint4 wa03, wb03; uint2 wa45, wb45;
+            EvalGridRow_4x4(pr0, 2u, ASTC_QUANT_4, yr, wa03, wa45);
+            EvalGridRow_4x4(pr1, 2u, ASTC_QUANT_4, yr, wb03, wb45);
+            [loop] for (uint xr = 0u; xr < validW; ++xr)
+            {
+                float wf0 = (float)PickFastRowW6(wa03, wa45, xr) * (1.0 / 64.0);
+                float wf1 = (float)PickFastRowW6(wb03, wb45, xr) * (1.0 / 64.0);
+                float4 dp = (float4)LoadPxRgba(origin, last, xr, yr) - base0;
+                sp2_4 += dp * dp; sp += dp; sw0 += wf0; sw20 += wf0*wf0; swp0 += dp*wf0;
+                sw1 += wf1; sw21 += wf1*wf1; swp1C += PickF4(dp, ccs) * wf1;
+            }
+        }
+        float dt0 = nTot * sw20 - sw0 * sw0;
+        if (dt0 > 1e-4)
+        {
+            float4 d0 = (nTot * swp0 - sw0 * sp) / dt0;
+            dE0 = lerp(dE0, clamp(base0 + (sp - d0 * sw0) / nTot, 0, 255), mask0);
+            dE1 = lerp(dE1, clamp(base0 + (sp - d0 * sw0) / nTot + d0, 0, 255), mask0);
+        }
+        float dt1 = nTot * sw21 - sw1 * sw1;
+        if (dt1 > 1e-4)
+        {
+            float spC = PickF4(sp, ccs);
+            float d1 = (nTot * swp1C - sw1 * spC) / dt1;
+            float nc0 = clamp(PickF4(base0, ccs) + (spC - d1 * sw1) / nTot, 0, 255);
+            SetF4(dE0, ccs, nc0); SetF4(dE1, ccs, clamp(nc0 + d1, 0, 255));
+        }
+        uint4 ep0 = 0u, u0, u1; uint2 ep1 = 0u; uint fl = 0u;
+        QuantRgbaLut_6(dE0, dE1, ASTC_QUANT_48, 0u, ep0, ep1, u0, u1, fl);
+        uint sse = EvalLsSseDpRgba(sp2_4, sp, swp0, sw0, sw20, swp1C, sw1, sw21, nTot, base0, mask0, ccs, u0, u1);
+        if (sse < prevErr)
+        {
+            prevErr = sse;
+            uint4 hdr = uint4(0x442u | (12u << 13u), 0u, 0u, 0u);
+            PackEpTrit_6(hdr, 17u, 4u, 8u, ep0, ep1);
+            uint4 ws; uint wBits;
+            PackW_DualPow2_6(pr0, pr1, 2u, 16u, 2u, fl, fl, ws, wBits);
+            AstcWriteBits128(hdr, 126u - wBits, 2u, ccs);
+            bestBlk = hdr | AstcReverse128(ws);
+            wrote = 1u;
+        }
+    }
+    if (wrote != 0u)
+    {
+        _AstcDestTex[tile] = bestBlk;
+        _AstcErrorTex[tile] = prevErr;
+    }
+}
+    #if defined(ASTC6_SRGB)
+    [numthreads(64, 1, 1)]
+    void Med6Rgba_DP_Srgb(uint3 id : SV_DispatchThreadID) { Med6Rgba_DP_Impl(id.x); }
+    #else
+    [numthreads(64, 1, 1)]
+    void Med6Rgba_DP_Lin(uint3 id : SV_DispatchThreadID)  { Med6Rgba_DP_Impl(id.x); }
+    #endif
+#endif
+
+#if defined(M6_RGBA_P2)
+void Med6Rgba_P2_Impl(uint tid)
+{
+    uint seedRank = _AstcPassParam & 3u;
+    if (tid >= _AstcQueueRead.Load(12u)) return;
+    uint packed = _AstcQueueRead.Load(16u + tid * 4u);
+    uint2 tile = uint2(packed & 0xFFFFu, packed >> 16u);
+    uint prevErr = _AstcErrorTex[tile];
+    if (prevErr == 0u) return;
+
+    float4 d0, d1, meanAll; uint minCcs, maxCcs, minA, maxA, bestCcs, metaFlags;
+    UnpackBlockMeta6(_AstcBlockMeta[tile], d0, d1, meanAll, minCcs, maxCcs, minA, maxA, bestCcs, metaFlags);
+    bool hasAlpha = (metaFlags & 1u) != 0u;
+    bool isP2Sharp = (metaFlags & 128u) != 0u;
+    uint p2Gate = hasAlpha
+        ? ((_AstcQuality >= 2u) ? 2000u : 6000u)
+        : (isP2Sharp
+            ? ((_AstcQuality >= 2u) ? 2000u : 3500u)
+            : ((_AstcQuality >= 2u) ? 28000u : 80000u));
+    if (prevErr <= p2Gate) return;
+
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+    uint2 origin = tile * 6u;
+    uint validW = min(6u, _AstcSrcWidth - origin.x);
+    uint validH = min(6u, _AstcSrcHeight - origin.y);
+
+    uint3 p2e;
+    {
+        float4 mask = hasAlpha ? float4(1, 1, 1, 1) : float4(1, 1, 1, 0);
+        float4 ax = (d1 - d0) * mask;
+        float axL = dot(ax, ax);
+        ax = (axL > 1e-6) ? (ax * rsqrt(axL)) : float4(1, 0, 0, 0);
+        uint4 top4 = ScreenPart2TableTile6(origin, last, meanAll, ax, 64u);
+        p2e = kPart2Table6[PickU4(top4, seedRank)];
+    }
+
+    uint4 ePack = 0u;
+    {
+        float4 i0, i1, i2, i3;
+        Init2PMinMax1Pass(origin, last, p2e, hasAlpha, i0, i1, i2, i3);
+        ePack = uint4(
+            PackU4Bytes((uint4)clamp(floor(i0 + 0.5), 0, 255)),
+            PackU4Bytes((uint4)clamp(floor(i1 + 0.5), 0, 255)),
+            PackU4Bytes((uint4)clamp(floor(i2 + 0.5), 0, 255)),
+            PackU4Bytes((uint4)clamp(floor(i3 + 0.5), 0, 255)));
+    }
+
+    if (!hasAlpha)
+    {
+        uint4 ep0 = 0u, hwPack = 0u; uint2 ep1 = 0u; uint3 pr = 0u;
+        [loop] for (uint it = 0u; it < 2u; ++it)
+        {
+            ep0 = 0u; ep1 = 0u; uint f0 = 0u, f1 = 0u; uint3 t0, t1;
+            QuantRgbPow2_6((float3)UnpackU3Bytes(ePack.x), (float3)UnpackU3Bytes(ePack.y), 4u, 0u, ep0, ep1, t0, t1, f0);
+            uint3 h0_0 = (f0 != 0u) ? t1 : t0, h1_0 = (f0 != 0u) ? t0 : t1;
+            QuantRgbPow2_6((float3)UnpackU3Bytes(ePack.z), (float3)UnpackU3Bytes(ePack.w), 4u, 6u, ep0, ep1, t0, t1, f1);
+            uint3 h0_1 = (f1 != 0u) ? t1 : t0, h1_1 = (f1 != 0u) ? t0 : t1;
+            if (it != 0u)
+                hwPack = uint4(PackU4Bytes(uint4(h0_0, 0)), PackU4Bytes(uint4(h1_0, 0)), PackU4Bytes(uint4(h0_1, 0)), PackU4Bytes(uint4(h1_1, 0)));
+            float3 a0 = (float3)h1_0 - (float3)h0_0, p0 = a0 / max(dot(a0, a0), 1e-6);
+            float3 a1 = (float3)h1_1 - (float3)h0_1, p1 = a1 / max(dot(a1, a1), 1e-6);
+            Project2P_5x5_Q4_Rgb(origin, last, p2e, (float3)h0_0, p0, (float3)h0_1, p1, pr);
+            if (it == 0u)
+            {
+                [loop] for (uint pt = 0u; pt < 2u; ++pt)
+                {
+                    float sw = 0, sw2 = 0, c = 0; float3 sp = 0, swp = 0;
+                    [loop] for (uint yr = 0u; yr < validH; ++yr)
+                    {
+                        uint4 w03; uint2 w45;
+                        EvalGridRow_5x5(pr, 2u, ASTC_QUANT_4, yr, w03, w45);
+                        [loop] for (uint xr = 0u; xr < validW; ++xr)
+                        {
+                            if (GetPart2Bit6(p2e, yr * 6u + xr) != pt) continue;
+                            float wf = (float)PickFastRowW6(w03, w45, xr) * (1.0 / 64.0);
+                            float3 fp = (float3)LoadPxRgb(origin, last, xr, yr);
+                            sw += wf; sw2 += wf * wf; sp += fp; swp += fp * wf; c += 1.0;
+                        }
+                    }
+                    float dt = c * sw2 - sw * sw;
+                    if (dt > 1e-4)
+                    {
+                        float3 d = (c * swp - sw * sp) / dt;
+                        float3 n0 = clamp((sp - d * sw) / c, 0, 255), n1 = clamp(n0 + d, 0, 255);
+                        uint pLo = PackU4Bytes(uint4((uint3)clamp(floor(n0 + 0.5), 0, 255), 0u));
+                        uint pHi = PackU4Bytes(uint4((uint3)clamp(floor(n1 + 0.5), 0, 255), 0u));
+                        if (pt == 0u) { ePack.x = pLo; ePack.y = pHi; } else { ePack.z = pLo; ePack.w = pHi; }
+                    }
+                }
+            }
+        }
+        uint sse = 0u;
+        uint3 q0_0 = UnpackU3Bytes(hwPack.x), q1_0 = UnpackU3Bytes(hwPack.y);
+        uint3 q0_1 = UnpackU3Bytes(hwPack.z), q1_1 = UnpackU3Bytes(hwPack.w);
+        [loop] for (uint ys = 0u; ys < validH; ++ys)
+        {
+            uint4 w03; uint2 w45;
+            EvalGridRow_5x5(pr, 2u, ASTC_QUANT_4, ys, w03, w45);
+            [loop] for (uint xs = 0u; xs < validW; ++xs)
+            {
+                uint w = PickFastRowW6(w03, w45, xs);
+                uint pt = GetPart2Bit6(p2e, ys * 6u + xs);
+                uint3 qa = (pt == 0u) ? q0_0 : q0_1; uint3 qb = (pt == 0u) ? q1_0 : q1_1;
+                sse += ScoreTileRgb(LoadPxRgb(origin, last, xs, ys), (qa * (64u - w) + qb * w + 32u) >> 6u);
+            }
+        }
+        if (sse < prevErr)
+        {
+            _AstcDestTex[tile] = Finalize2P_Pow2_6(0x0e2u, p2e.x, 8u, 4u, 12u, ep0, ep1, pr, 50u);
+            _AstcErrorTex[tile] = sse;
+        }
+    }
+    else
+    {
+        uint4 ep0 = 0u, hwPack = 0u; uint2 ep1 = 0u, pr = 0u;
+        [loop] for (uint it = 0u; it < 2u; ++it)
+        {
+            ep0 = 0u; ep1 = 0u; uint f0 = 0u, f1 = 0u; uint4 t0, t1;
+            QuantRgbaLut_6((float4)UnpackU4Bytes(ePack.x), (float4)UnpackU4Bytes(ePack.y), ASTC_QUANT_12, 0u, ep0, ep1, t0, t1, f0);
+            uint4 h0_0 = (f0 != 0u) ? t1 : t0, h1_0 = (f0 != 0u) ? t0 : t1;
+            QuantRgbaLut_6((float4)UnpackU4Bytes(ePack.z), (float4)UnpackU4Bytes(ePack.w), ASTC_QUANT_12, 8u, ep0, ep1, t0, t1, f1);
+            uint4 h0_1 = (f1 != 0u) ? t1 : t0, h1_1 = (f1 != 0u) ? t0 : t1;
+            if (it != 0u)
+                hwPack = uint4(PackU4Bytes(h0_0), PackU4Bytes(h1_0), PackU4Bytes(h0_1), PackU4Bytes(h1_1));
+            float4 a0 = (float4)h1_0 - (float4)h0_0, p0 = a0 / max(dot(a0, a0), 1e-6);
+            float4 a1 = (float4)h1_1 - (float4)h0_1, p1 = a1 / max(dot(a1, a1), 1e-6);
+            Project2P_6x6_Q2_Bit36_Rgba(origin, last, p2e, 1.0, (float4)h0_0, p0, (float4)h0_1, p1, pr);
+            if (it == 0u)
+            {
+                [loop] for (uint pt = 0u; pt < 2u; ++pt)
+                {
+                    float sw = 0, sw2 = 0, c = 0; float4 sp = 0, swp = 0;
+                    [loop] for (uint yr = 0u; yr < validH; ++yr)
+                    {
+                        [loop] for (uint xr = 0u; xr < validW; ++xr)
+                        {
+                            uint idx = yr * 6u + xr;
+                            if (GetPart2Bit6(p2e, idx) != pt) continue;
+                            float wf = (float)ReadBit36(pr, idx);
+                            float4 fp = (float4)LoadPxRgba(origin, last, xr, yr);
+                            sw += wf; sw2 += wf; sp += fp; swp += fp * wf; c += 1.0;
+                        }
+                    }
+                    float dt = c * sw2 - sw * sw;
+                    if (dt > 1e-4)
+                    {
+                        float4 d = (c * swp - sw * sp) / dt;
+                        float4 n0 = clamp((sp - d * sw) / c, 0, 255), n1 = clamp(n0 + d, 0, 255);
+                        uint pLo = PackU4Bytes((uint4)clamp(floor(n0 + 0.5), 0, 255));
+                        uint pHi = PackU4Bytes((uint4)clamp(floor(n1 + 0.5), 0, 255));
+                        if (pt == 0u) { ePack.x = pLo; ePack.y = pHi; } else { ePack.z = pLo; ePack.w = pHi; }
+                    }
+                }
+            }
+        }
+        uint sse = 0u;
+        uint4 q0_0 = UnpackU4Bytes(hwPack.x), q1_0 = UnpackU4Bytes(hwPack.y);
+        uint4 q0_1 = UnpackU4Bytes(hwPack.z), q1_1 = UnpackU4Bytes(hwPack.w);
+        [loop] for (uint ys = 0u; ys < validH; ++ys)
+        {
+            [loop] for (uint xs = 0u; xs < validW; ++xs)
+            {
+                uint idx = ys * 6u + xs;
+                uint w = ReadBit36(pr, idx);
+                uint pt = GetPart2Bit6(p2e, idx);
+                uint4 rc = (w == 0u) ? ((pt == 0u) ? q0_0 : q0_1) : ((pt == 0u) ? q1_0 : q1_1);
+                sse += ScoreTileRgba(LoadPxRgba(origin, last, xs, ys), rc, true);
+            }
+        }
+        if (sse < prevErr)
+        {
+            uint4 hdr = uint4(0x104u | (1u << 11u) | (p2e.x << 13u) | (12u << 25u), 0u, 0u, 0u);
+            PackEpTrit_6(hdr, 29u, 2u, 16u, ep0, ep1);
+            _AstcDestTex[tile] = hdr | AstcReverse128(PackW_Bit36_6(pr, 0u));
+            _AstcErrorTex[tile] = sse;
+        }
+    }
+}
+    #if defined(ASTC6_SRGB)
+    [numthreads(64, 1, 1)]
+    void Med6Rgba_P2_Srgb(uint3 id : SV_DispatchThreadID) { Med6Rgba_P2_Impl(id.x); }
+    #else
+    [numthreads(64, 1, 1)]
+    void Med6Rgba_P2_Lin(uint3 id : SV_DispatchThreadID)  { Med6Rgba_P2_Impl(id.x); }
+    #endif
+#endif
+
+#if defined(M6_RGBA_P2_SHARP)
+void Med6Rgba_P2_Sharp_Impl(uint tid)
+{
+    uint seedRank = _AstcPassParam & 3u;
+    if (tid >= _AstcQueueRead.Load(12u)) return;
+    uint packed = _AstcQueueRead.Load(16u + tid * 4u);
+    uint2 tile = uint2(packed & 0xFFFFu, packed >> 16u);
+    uint prevErr = _AstcErrorTex[tile];
+    if (prevErr == 0u) return;
+
+    float4 d0, d1, meanAll; uint minCcs, maxCcs, minA, maxA, bestCcs, metaFlags;
+    UnpackBlockMeta6(_AstcBlockMeta[tile], d0, d1, meanAll, minCcs, maxCcs, minA, maxA, bestCcs, metaFlags);
+    if ((metaFlags & 1u) != 0u || (metaFlags & 128u) == 0u) return;
+    if (prevErr <= ((_AstcQuality >= 2u) ? 2000u : 3500u)) return;
+
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+    uint2 origin = tile * 6u;
+    uint validW = min(6u, _AstcSrcWidth - origin.x);
+    uint validH = min(6u, _AstcSrcHeight - origin.y);
+
+    float3 ax3 = d1.rgb - d0.rgb;
+    float axL = dot(ax3, ax3);
+    ax3 = (axL > 1e-6) ? (ax3 * rsqrt(axL)) : float3(1, 0, 0);
+    uint4 top4 = ScreenPart2TableTile6(origin, last, float4(meanAll.rgb, 0.0), float4(ax3, 0.0), 64u);
+    uint3 p2e = kPart2Table6[PickU4(top4, seedRank)];
+
+    float4 i0, i1, i2, i3;
+    Init2PMinMax1Pass(origin, last, p2e, false, i0, i1, i2, i3);
+    uint4 ep0 = 0u; uint2 ep1 = 0u; uint f0 = 0u, f1 = 0u; uint3 t0, t1;
+    QuantRgbPow2_6(i0.rgb, i1.rgb, 5u, 0u, ep0, ep1, t0, t1, f0);
+    uint3 h0_0 = (f0 != 0u) ? t1 : t0, h1_0 = (f0 != 0u) ? t0 : t1;
+    QuantRgbPow2_6(i2.rgb, i3.rgb, 5u, 6u, ep0, ep1, t0, t1, f1);
+    uint3 h0_1 = (f1 != 0u) ? t1 : t0, h1_1 = (f1 != 0u) ? t0 : t1;
+    float3 a0 = (float3)h1_0 - (float3)h0_0, p0 = a0 / max(dot(a0, a0), 1e-6);
+    float3 a1 = (float3)h1_1 - (float3)h0_1, p1 = a1 / max(dot(a1, a1), 1e-6);
+    uint2 pr2 = 0u;
+    Project2P_6x6_Q2_Bit36_Rgb(origin, last, p2e, (float3)h0_0, p0, (float3)h0_1, p1, pr2);
+    uint sse2 = 0u;
+    [loop] for (uint ys = 0u; ys < validH; ++ys)
+    {
+        [loop] for (uint xs = 0u; xs < validW; ++xs)
+        {
+            uint idx = ys * 6u + xs;
+            uint w = ReadBit36(pr2, idx);
+            uint pt = GetPart2Bit6(p2e, idx);
+            uint3 rc = (w == 0u) ? ((pt == 0u) ? h0_0 : h0_1) : ((pt == 0u) ? h1_0 : h1_1);
+            sse2 += ScoreTileRgb(LoadPxRgb(origin, last, xs, ys), rc);
+        }
+    }
+    if (sse2 < prevErr)
+    {
+        _AstcDestTex[tile] = Finalize2P_Bit36_Pow2_6(0x104u, p2e.x, 8u, 5u, 12u, ep0, ep1, pr2);
+        _AstcErrorTex[tile] = sse2;
+    }
+}
+    #if defined(ASTC6_SRGB)
+    [numthreads(64, 1, 1)]
+    void Med6Rgba_P2_Sharp_Srgb(uint3 id : SV_DispatchThreadID) { Med6Rgba_P2_Sharp_Impl(id.x); }
+    #else
+    [numthreads(64, 1, 1)]
+    void Med6Rgba_P2_Sharp_Lin(uint3 id : SV_DispatchThreadID)  { Med6Rgba_P2_Sharp_Impl(id.x); }
+    #endif
+#endif
+
+#if defined(M6_NORM_DIRDP)
+void Med6Norm_DirDP_Impl(uint tid)
+{
+    if (tid >= _AstcQueueRead.Load(12u)) return;
+    uint packed = _AstcQueueRead.Load(16u + tid * 4u);
+    uint2 tile = uint2(packed & 0xFFFFu, packed >> 16u);
+    uint prevErr = _AstcErrorTex[tile];
+    if (prevErr <= ((_AstcQuality >= 2u) ? 300u : 550u)) return;
+
+    float2 e0, e1, meanAll; uint2 minLA, maxLA; bool isVert;
+    UnpackNormMeta6(_AstcBlockMeta[tile], e0, e1, meanAll, minLA, maxLA, isVert);
+
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+    uint2 origin = tile * 6u;
+    uint validW = min(6u, _AstcSrcWidth - origin.x);
+    uint validH = min(6u, _AstcSrcHeight - origin.y);
+
+    uint bestErr = prevErr;
+    uint4 bestBlk = 0u;
+    bool wrote = false;
+
+    [loop] for (uint m = 0u; m < 2u; ++m)
+    {
+        bool g65 = (m == 0u);
+        float2 curE0 = e0, curE1 = e1;
+        uint3 pr = 0u;
+        {
+            float2 dv = curE1 - curE0, proj = dv / max(dot(dv, dv), 1e-6);
+            if (g65) Project1P_6Y(origin, last, 5u, 1.0, float4(curE0, 0, 0), float4(proj, 0, 0), ASTC_QUANT_6, 3u, pr);
+            else     Project1P_X6(origin, last, 5u, 1.0, float4(curE0, 0, 0), float4(proj, 0, 0), ASTC_QUANT_6, 3u, pr);
+            float sw = 0, sw2 = 0, nTot = (float)(validW * validH); float2 sp = 0, swp = 0;
+            [loop] for (uint yr = 0u; yr < validH; ++yr)
+            {
+                uint4 w03; uint2 w45;
+                if (g65) EvalGridRow_6Y(pr, 3u, 5u, ASTC_QUANT_6, yr, w03, w45);
+                else     EvalGridRow_X6(pr, 3u, 5u, ASTC_QUANT_6, yr, w03, w45);
+                [loop] for (uint xr = 0u; xr < validW; ++xr)
+                {
+                    float wf = (float)PickFastRowW6(w03, w45, xr) * (1.0 / 64.0);
+                    float2 fp = (float2)LoadPxNorm(origin, last, xr, yr);
+                    sw += wf; sw2 += wf * wf; sp += fp; swp += fp * wf;
+                }
+            }
+            float dt = nTot * sw2 - sw * sw;
+            if (dt > 1e-4) { float2 d = (nTot * swp - sw * sp) / dt; curE0 = clamp((sp - d * sw) / nTot, 0, 255); curE1 = clamp(curE0 + d, 0, 255); }
+        }
+        uint4 ep0 = 0u; uint2 ep1 = 0u, u0, u1;
+        QuantNormPow2_6(curE0, curE1, 8u, 0u, ep0, ep1, u0, u1);
+        uint sse = 0u;
+        [loop] for (uint ys = 0u; ys < validH; ++ys)
+        {
+            uint4 w03; uint2 w45;
+            if (g65) EvalGridRow_6Y(pr, 3u, 5u, ASTC_QUANT_6, ys, w03, w45);
+            else     EvalGridRow_X6(pr, 3u, 5u, ASTC_QUANT_6, ys, w03, w45);
+            [loop] for (uint xs = 0u; xs < validW; ++xs)
+            {
+                uint w = PickFastRowW6(w03, w45, xs);
+                sse += ScoreTileNorm(LoadPxNorm(origin, last, xs, ys), (u0 * (64u - w) + u1 * w + 32u) >> 6u);
+            }
+        }
+        if (sse < bestErr)
+        {
+            bestErr = sse;
+            uint4 hdr = uint4((g65 ? 0x163u : 0x06fu) | (4u << 13u), 0u, 0u, 0u);
+            PackEpPow2_6(hdr, 17u, 8u, 4u, ep0, ep1);
+            bestBlk = hdr | AstcReverse128(PackW_Trits_6(pr, 3u, 30u, true, 0u));
+            wrote = true;
+        }
+    }
+
+    [loop] for (uint m2 = 0u; m2 < 2u; ++m2)
+    {
+        bool is43 = (m2 == 0u);
+        uint3 pr0, pr1; float2 dE0, dE1;
+        ProjectDP_4x3_3x4_Norm(origin, last, validW, validH, is43, minLA, maxLA, pr0, pr1, dE0, dE1);
+        uint4 ep0 = 0u; uint2 ep1 = 0u, u0, u1;
+        QuantNormPow2_6(dE0, dE1, 8u, 0u, ep0, ep1, u0, u1);
+        uint sse = 0u;
+        [loop] for (uint ys = 0u; ys < validH; ++ys)
+        {
+            uint4 wa03, wb03; uint2 wa45, wb45;
+            if (is43) { EvalGridRow_4x3(pr0, 3u, ASTC_QUANT_8, ys, wa03, wa45); EvalGridRow_4x3(pr1, 3u, ASTC_QUANT_8, ys, wb03, wb45); }
+            else      { EvalGridRow_3x4(pr0, 3u, ASTC_QUANT_8, ys, wa03, wa45); EvalGridRow_3x4(pr1, 3u, ASTC_QUANT_8, ys, wb03, wb45); }
+            [loop] for (uint xs = 0u; xs < validW; ++xs)
+            {
+                uint w0 = PickFastRowW6(wa03, wa45, xs);
+                uint w1 = PickFastRowW6(wb03, wb45, xs);
+                uint2 rc = uint2((u0.x * (64u - w0) + u1.x * w0 + 32u) >> 6u, (u0.y * (64u - w1) + u1.y * w1 + 32u) >> 6u);
+                sse += ScoreTileNorm(LoadPxNorm(origin, last, xs, ys), rc);
+            }
+        }
+        if (sse < bestErr)
+        {
+            bestErr = sse;
+            uint4 hdr = uint4((is43 ? 0x433u : 0x5dfu) | (4u << 13u), 0u, 0u, 0u);
+            PackEpPow2_6(hdr, 17u, 8u, 4u, ep0, ep1);
+            uint4 ws; uint wBits;
+            PackW_DualPow2_6(pr0, pr1, 3u, 12u, 3u, 0u, 0u, ws, wBits);
+            AstcWriteBits128(hdr, 126u - wBits, 2u, 3u);
+            bestBlk = hdr | AstcReverse128(ws);
+            wrote = true;
+        }
+    }
+
+    if (wrote)
+    {
+        _AstcDestTex[tile] = bestBlk;
+        _AstcErrorTex[tile] = bestErr;
+    }
+}
+[numthreads(64, 1, 1)]
+void Med6Norm_DirDP(uint3 id : SV_DispatchThreadID) { Med6Norm_DirDP_Impl(id.x); }
+#endif
+
+#if defined(M6_NORM_P2_66)
+void Med6Norm_P2_6x6_Impl(uint tid)
+{
+    if (tid >= _AstcQueueRead.Load(12u)) return;
+    uint packed = _AstcQueueRead.Load(16u + tid * 4u);
+    uint2 tile = uint2(packed & 0xFFFFu, packed >> 16u);
+    uint seedRank = _AstcPassParam & 3u;
+    bool isTho = ((_AstcPassParam & 4u) != 0u);
+    uint gate = isTho ? 450u : 800u;
+    uint prevErr = _AstcErrorTex[tile];
+    if (prevErr <= gate) return;
+
+    float2 e0, e1, meanAll; uint2 minLA, maxLA; bool isVert;
+    UnpackNormMeta6(_AstcBlockMeta[tile], e0, e1, meanAll, minLA, maxLA, isVert);
+
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+    uint2 origin = tile * 6u;
+    uint validW = min(6u, _AstcSrcWidth - origin.x);
+    uint validH = min(6u, _AstcSrcHeight - origin.y);
+
+    float2 ax = e1 - e0;
+    float axL = dot(ax, ax);
+    ax = (axL > 1e-6) ? (ax * rsqrt(axL)) : float2(1, 0);
+    uint4 top4 = ScreenPart2TableTile6(origin, last, float4(meanAll, 0, 0), float4(ax, 0, 0), isTho ? 64u : 32u);
+    uint3 p2e = kPart2Table6[PickU4(top4, seedRank)];
+
+    uint2 ePack = 0u;
+    {
+        float2 i0, i1, i2, i3;
+        Init2PEndpointsNorm(origin, last, p2e, i0, i1, i2, i3);
+        ePack = uint2(
+            PackU4Bytes(uint4((uint2)clamp(floor(i0 + 0.5), 0, 255), (uint2)clamp(floor(i1 + 0.5), 0, 255))),
+            PackU4Bytes(uint4((uint2)clamp(floor(i2 + 0.5), 0, 255), (uint2)clamp(floor(i3 + 0.5), 0, 255))));
+    }
+
+    uint4 ep0 = 0u; uint2 ep1 = 0u, hwPack = 0u, pr = 0u;
+    [loop] for (uint it = 0u; it < 2u; ++it)
+    {
+        uint4 pA = UnpackU4Bytes(ePack.x), pB = UnpackU4Bytes(ePack.y);
+        ep0 = 0u; ep1 = 0u; uint2 h0_0, h1_0, h0_1, h1_1;
+        QuantNormLut_6((float2)pA.xy, (float2)pA.zw, ASTC_QUANT_192, 0u, ep0, ep1, h0_0, h1_0);
+        QuantNormLut_6((float2)pB.xy, (float2)pB.zw, ASTC_QUANT_192, 4u, ep0, ep1, h0_1, h1_1);
+        hwPack = uint2(PackU4Bytes(uint4(h0_0, h1_0)), PackU4Bytes(uint4(h0_1, h1_1)));
+        float2 d0 = (float2)h1_0 - (float2)h0_0, p0 = d0 / max(dot(d0, d0), 1e-6);
+        float2 d1 = (float2)h1_1 - (float2)h0_1, p1 = d1 / max(dot(d1, d1), 1e-6);
+        Project2P_6x6_Q2_Bit36_Norm(origin, last, p2e, (float2)h0_0, p0, (float2)h0_1, p1, pr);
+        if (it == 0u)
+        {
+            [loop] for (uint pt = 0u; pt < 2u; ++pt)
+            {
+                float sw = 0, sw2 = 0, c = 0; float2 sp = 0, swp = 0;
+                [loop] for (uint yr = 0u; yr < validH; ++yr)
+                {
+                    [loop] for (uint xr = 0u; xr < validW; ++xr)
+                    {
+                        uint idx = yr * 6u + xr;
+                        if (GetPart2Bit6(p2e, idx) != pt) continue;
+                        float wf = (float)ReadBit36(pr, idx);
+                        float2 fp = (float2)LoadPxNorm(origin, last, xr, yr);
+                        sw += wf; sw2 += wf; sp += fp; swp += fp * wf; c += 1.0;
+                    }
+                }
+                float dt = c * sw2 - sw * sw;
+                if (dt > 1e-4)
+                {
+                    float2 d = (c * swp - sw * sp) / dt;
+                    float2 n0 = clamp((sp - d * sw) / c, 0, 255), n1 = clamp(n0 + d, 0, 255);
+                    uint pk = PackU4Bytes(uint4((uint2)clamp(floor(n0 + 0.5), 0, 255), (uint2)clamp(floor(n1 + 0.5), 0, 255)));
+                    if (pt == 0u) ePack.x = pk; else ePack.y = pk;
+                }
+            }
+        }
+    }
+
+    uint sse = 0u;
+    uint4 pA = UnpackU4Bytes(hwPack.x), pB = UnpackU4Bytes(hwPack.y);
+    [loop] for (uint ys = 0u; ys < validH; ++ys)
+    {
+        [loop] for (uint xs = 0u; xs < validW; ++xs)
+        {
+            uint idx = ys * 6u + xs;
+            uint w = ReadBit36(pr, idx);
+            uint pt = GetPart2Bit6(p2e, idx);
+            uint2 rc = (w == 0u) ? ((pt == 0u) ? pA.xy : pB.xy) : ((pt == 0u) ? pA.zw : pB.zw);
+            sse += ScoreTileNorm(LoadPxNorm(origin, last, xs, ys), rc);
+        }
+    }
+    if (sse < prevErr)
+    {
+        uint4 hdr = uint4(0x104u | (1u << 11u) | (p2e.x << 13u) | (4u << 25u), 0u, 0u, 0u);
+        PackEpTrit_6(hdr, 29u, 6u, 8u, ep0, ep1);
+        _AstcDestTex[tile] = hdr | AstcReverse128(PackW_Bit36_6(pr, 0u));
+        _AstcErrorTex[tile] = sse;
+    }
+}
+[numthreads(64, 1, 1)]
+void Med6Norm_P2_6x6(uint3 id : SV_DispatchThreadID) { Med6Norm_P2_6x6_Impl(id.x); }
+#endif
+
+#if defined(M6_NORM_P2_HV)
+void Med6Norm_P2_HV_Impl(uint tid)
+{
+    if (tid >= _AstcQueueRead.Load(12u)) return;
+    uint packed = _AstcQueueRead.Load(16u + tid * 4u);
+    uint2 tile = uint2(packed & 0xFFFFu, packed >> 16u);
+    uint seedRank = _AstcPassParam & 3u;
+    bool isTho = ((_AstcPassParam & 4u) != 0u);
+    bool isVertP = ((_AstcPassParam & 8u) == 0u);
+    uint gate = isTho ? 450u : 800u;
+    uint prevErr = _AstcErrorTex[tile];
+    if (prevErr <= gate) return;
+
+    float2 e0, e1, meanAll; uint2 minLA, maxLA; bool metaVert;
+    UnpackNormMeta6(_AstcBlockMeta[tile], e0, e1, meanAll, minLA, maxLA, metaVert);
+
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+    uint2 origin = tile * 6u;
+    uint validW = min(6u, _AstcSrcWidth - origin.x);
+    uint validH = min(6u, _AstcSrcHeight - origin.y);
+
+    float2 ax = e1 - e0;
+    float axL = dot(ax, ax);
+    ax = (axL > 1e-6) ? (ax * rsqrt(axL)) : float2(1, 0);
+    uint4 top4 = ScreenPart2TableTile6(origin, last, float4(meanAll, 0, 0), float4(ax, 0, 0), isTho ? 64u : 32u);
+    uint3 p2e = kPart2Table6[PickU4(top4, seedRank)];
+
+    uint2 ePack = 0u;
+    {
+        float2 i0, i1, i2, i3;
+        Init2PEndpointsNorm(origin, last, p2e, i0, i1, i2, i3);
+        ePack = uint2(
+            PackU4Bytes(uint4((uint2)clamp(floor(i0 + 0.5), 0, 255), (uint2)clamp(floor(i1 + 0.5), 0, 255))),
+            PackU4Bytes(uint4((uint2)clamp(floor(i2 + 0.5), 0, 255), (uint2)clamp(floor(i3 + 0.5), 0, 255))));
+    }
+
+    uint4 ep0 = 0u; uint2 ep1 = 0u, hwPack = 0u; uint3 pr = 0u;
+    [loop] for (uint it = 0u; it < 2u; ++it)
+    {
+        uint4 pA = UnpackU4Bytes(ePack.x), pB = UnpackU4Bytes(ePack.y);
+        ep0 = 0u; ep1 = 0u; uint2 h0_0, h1_0, h0_1, h1_1;
+        QuantNormPow2_6((float2)pA.xy, (float2)pA.zw, 8u, 0u, ep0, ep1, h0_0, h1_0);
+        QuantNormPow2_6((float2)pB.xy, (float2)pB.zw, 8u, 4u, ep0, ep1, h0_1, h1_1);
+        hwPack = uint2(PackU4Bytes(uint4(h0_0, h1_0)), PackU4Bytes(uint4(h0_1, h1_1)));
+        float2 d0 = (float2)h1_0 - (float2)h0_0, p0 = d0 / max(dot(d0, d0), 1e-6);
+        float2 d1 = (float2)h1_1 - (float2)h0_1, p1 = d1 / max(dot(d1, d1), 1e-6);
+        Project2P_HV_Norm(origin, last, p2e, isVertP, (float2)h0_0, p0, (float2)h0_1, p1, pr);
+        if (it == 0u)
+        {
+            [loop] for (uint pt = 0u; pt < 2u; ++pt)
+            {
+                float sw = 0, sw2 = 0, c = 0; float2 sp = 0, swp = 0;
+                [loop] for (uint yr = 0u; yr < validH; ++yr)
+                {
+                    uint4 w03; uint2 w45;
+                    if (isVertP) EvalGridRow_6Y(pr, 1u, 5u, ASTC_QUANT_2, yr, w03, w45);
+                    else         EvalGridRow_X6(pr, 1u, 5u, ASTC_QUANT_2, yr, w03, w45);
+                    [loop] for (uint xr = 0u; xr < validW; ++xr)
+                    {
+                        if (GetPart2Bit6(p2e, yr * 6u + xr) != pt) continue;
+                        float wf = (float)PickFastRowW6(w03, w45, xr) * (1.0 / 64.0);
+                        float2 fp = (float2)LoadPxNorm(origin, last, xr, yr);
+                        sw += wf; sw2 += wf*wf; sp += fp; swp += fp*wf; c += 1.0;
+                    }
+                }
+                float dt = c * sw2 - sw * sw;
+                if (dt > 1e-4)
+                {
+                    float2 d = (c * swp - sw * sp) / dt;
+                    float2 n0 = clamp((sp - d * sw) / c, 0, 255), n1 = clamp(n0 + d, 0, 255);
+                    uint pk = PackU4Bytes(uint4((uint2)clamp(floor(n0 + 0.5), 0, 255), (uint2)clamp(floor(n1 + 0.5), 0, 255)));
+                    if (pt == 0u) ePack.x = pk; else ePack.y = pk;
+                }
+            }
+        }
+    }
+
+    uint sse = 0u;
+    uint4 pA = UnpackU4Bytes(hwPack.x), pB = UnpackU4Bytes(hwPack.y);
+    [loop] for (uint ys = 0u; ys < validH; ++ys)
+    {
+        uint4 w03; uint2 w45;
+        if (isVertP) EvalGridRow_6Y(pr, 1u, 5u, ASTC_QUANT_2, ys, w03, w45);
+        else         EvalGridRow_X6(pr, 1u, 5u, ASTC_QUANT_2, ys, w03, w45);
+        [loop] for (uint xs = 0u; xs < validW; ++xs)
+        {
+            uint w = PickFastRowW6(w03, w45, xs);
+            uint pt = GetPart2Bit6(p2e, ys * 6u + xs);
+            uint2 qa = (pt == 0u) ? pA.xy : pB.xy; uint2 qb = (pt == 0u) ? pA.zw : pB.zw;
+            sse += ScoreTileNorm(LoadPxNorm(origin, last, xs, ys), (qa * (64u - w) + qb * w + 32u) >> 6u);
+        }
+    }
+    if (sse < prevErr)
+    {
+        _AstcDestTex[tile] = Finalize2P_Pow2_6(isVertP ? 0x161u : 0x06du, p2e.x, 4u, 8u, 8u, ep0, ep1, pr, 30u);
+        _AstcErrorTex[tile] = sse;
+    }
+}
+[numthreads(64, 1, 1)]
+void Med6Norm_P2_HV(uint3 id : SV_DispatchThreadID) { Med6Norm_P2_HV_Impl(id.x); }
+#endif

@@ -1,0 +1,412 @@
+#pragma kernel Tho6Rgba_DirAlt_Srgb     T6_RGBA_DIRALT=1 ASTC6_RGBA=1 ASTC6_SRGB=1
+#pragma kernel Tho6Rgba_DirAlt_Lin      T6_RGBA_DIRALT=1 ASTC6_RGBA=1
+#pragma kernel Tho6Rgba_DP_Srgb         T6_RGBA_DP=1 ASTC6_RGBA=1 ASTC6_SRGB=1
+#pragma kernel Tho6Rgba_DP_Lin          T6_RGBA_DP=1 ASTC6_RGBA=1
+#pragma kernel Tho6Rgba_Opaque1P_Srgb   T6_RGBA_OPAQUE1P=1 ASTC6_RGBA=1 ASTC6_SRGB=1
+#pragma kernel Tho6Rgba_Opaque1P_Lin    T6_RGBA_OPAQUE1P=1 ASTC6_RGBA=1
+
+#include "../Gpu/Shaders/AstcGpuSixTile.hlsl"
+
+#if defined(T6_RGBA_DIRALT)
+void Tho6Rgba_DirAlt_Impl(uint tid)
+{
+    if (tid >= _AstcQueueRead.Load(12u)) return;
+    uint packed = _AstcQueueRead.Load(16u + tid * 4u);
+    uint2 tile = uint2(packed & 0xFFFFu, packed >> 16u);
+    uint prevErr = _AstcErrorTex[tile];
+    if (prevErr == 0u) return;
+
+    float4 e0, e1, meanAll; uint minCcs, maxCcs, minA, maxA, bestCcs, metaFlags;
+    UnpackBlockMeta6(_AstcBlockMeta[tile], e0, e1, meanAll, minCcs, maxCcs, minA, maxA, bestCcs, metaFlags);
+    if ((metaFlags & 1u) == 0u || prevErr <= 500u) return;
+    uint is65U = (metaFlags >> 1u) & 1u;
+    uint initCem6U = (metaFlags >> 6u) & 1u;
+
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+    uint2 origin = tile * 6u;
+    uint validW = min(6u, _AstcSrcWidth - origin.x);
+    uint validH = min(6u, _AstcSrcHeight - origin.y);
+    uint4 bestBlk = 0u;
+    uint wrote = 0u;
+
+    uint3 pr = 0u; float4 nb0, nb1; LsStatsRgba st;
+    float nTot = (float)(validW * validH);
+    uint4 ep0 = 0u, u0, u1; uint2 ep1 = 0u; uint fl = 0u; uint sse = 0u;
+
+    // Try 6x2 / 2x6 Q32 CEM=12 (ASTC_QUANT_80 endpoints) and 6x4 / 4x6 Q8 CEM=10 (ASTC_QUANT_80 endpoints)
+    [loop] for (uint oi = 0u; oi < 2u; ++oi)
+    {
+        bool gDir = (oi == 0u) ? (is65U != 0u) : (is65U == 0u);
+        pr = 0u;
+        ProjectRefit_6x2_2x6_Rgba(origin, last, validW, validH, gDir, ASTC_QUANT_32, 5u, e0, e1, pr, nb0, nb1, st);
+        ep0 = 0u; ep1 = 0u; fl = 0u;
+        QuantRgbaLut_6(nb0, nb1, ASTC_QUANT_80, 0u, ep0, ep1, u0, u1, fl);
+        sse = EvalLsSseRgba(st, nTot, e0, u0, u1);
+        if (sse < prevErr)
+        {
+            prevErr = sse;
+            bestBlk = Finalize1P_QuintEp_Pow2W_6(gDir ? 0x313u : 0x21fu, 12u, 4u, 8u, ep0, ep1, pr, 60u, fl);
+            wrote = 1u;
+        }
+
+        if (initCem6U != 0u)
+        {
+            pr = 0u;
+            ProjectRefit_6x4_4x6_Rgba(origin, last, validW, validH, gDir, ASTC_QUANT_8, 3u, e0, e1, pr, nb0, nb1, st);
+            uint4 c03; uint2 c45; fl = 0u;
+            QuantCem10Lut_6_Direct(nb0, nb1, ASTC_QUANT_80, c03, c45, u0, u1, fl);
+            sse = EvalLsSseRgba(st, nTot, e0, u0, u1);
+            if (sse < prevErr)
+            {
+                prevErr = sse;
+                bestBlk = Finalize1P_QuintEp6_Direct_Pow2W_6(gDir ? 0x153u : 0x05fu, 10u, 4u, c03, c45, pr, 72u, fl);
+                wrote = 1u;
+            }
+        }
+    }
+
+    if (prevErr > ((initCem6U != 0u) ? 800u : 1800u))
+    {
+        [loop] for (uint oi2 = 0u; oi2 < 2u; ++oi2)
+        {
+            bool g63 = (oi2 == 0u) ? (is65U != 0u) : (is65U == 0u);
+            bool c10 = (initCem6U != 0u);
+            uint wq = c10 ? ASTC_QUANT_16 : ASTC_QUANT_8;
+            uint bpr = c10 ? 4u : 3u;
+            pr = 0u;
+            ProjectRefit_6x3_3x6_Rgba(origin, last, validW, validH, g63, wq, bpr, e0, e1, pr, nb0, nb1, st);
+            ep0 = 0u; ep1 = 0u; fl = 0u;
+            uint4 c03 = 0u; uint2 c45 = 0u;
+            if (c10) QuantCem10Lut_6_Direct(nb0, nb1, ASTC_QUANT_80, c03, c45, u0, u1, fl);
+            else     QuantRgbaPow2_6(nb0, nb1, 7u, 0u, ep0, ep1, u0, u1, fl);
+            uint sse2 = EvalLsSseRgba(st, nTot, e0, u0, u1);
+            if (sse2 < prevErr)
+            {
+                prevErr = sse2;
+                if (c10) bestBlk = Finalize1P_QuintEp6_Direct_Pow2W_6(g63 ? 0x322u : 0x22eu, 10u, 4u, c03, c45, pr, 72u, fl);
+                else     bestBlk = Finalize1P_Pow2_6(g63 ? 0x133u : 0x03fu, 12u, 7u, 8u, ep0, ep1, pr, 54u, fl);
+                wrote = 1u;
+            }
+        }
+    }
+    if (wrote != 0u)
+    {
+        _AstcDestTex[tile] = bestBlk;
+        _AstcErrorTex[tile] = prevErr;
+    }
+}
+    #if defined(ASTC6_SRGB)
+    [numthreads(64, 1, 1)]
+    void Tho6Rgba_DirAlt_Srgb(uint3 id : SV_DispatchThreadID) { Tho6Rgba_DirAlt_Impl(id.x); }
+    #else
+    [numthreads(64, 1, 1)]
+    void Tho6Rgba_DirAlt_Lin(uint3 id : SV_DispatchThreadID)  { Tho6Rgba_DirAlt_Impl(id.x); }
+    #endif
+#endif
+
+#if defined(T6_RGBA_DP)
+void Tho6Rgba_DP_Impl(uint tid)
+{
+    if (tid >= _AstcQueueRead.Load(12u)) return;
+    uint packed = _AstcQueueRead.Load(16u + tid * 4u);
+    uint2 tile = uint2(packed & 0xFFFFu, packed >> 16u);
+    uint prevErr = _AstcErrorTex[tile];
+    if (prevErr == 0u) return;
+
+    float4 dE0, dE1, meanAll; uint minCcs, maxCcs, minA, maxA, bestCcs, metaFlags;
+    UnpackBlockMeta6(_AstcBlockMeta[tile], dE0, dE1, meanAll, minCcs, maxCcs, minA, maxA, bestCcs, metaFlags);
+    if ((metaFlags & 16u) == 0u) return;
+    bool hasAlpha = (metaFlags & 1u) != 0u;
+    uint is65U = (metaFlags >> 1u) & 1u;
+    if (prevErr <= 1200u) return;
+
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+    uint2 origin = tile * 6u;
+    uint validW = min(6u, _AstcSrcWidth - origin.x);
+    uint validH = min(6u, _AstcSrcHeight - origin.y);
+    uint4 bestBlk = 0u;
+    uint wrote = 0u;
+
+    if (!hasAlpha)
+    {
+        float4 mask0 = float4(1, 1, 1, 0); SetF4(mask0, bestCcs, 0.0);
+        SetF4(dE0, bestCcs, (float)minCcs);
+        SetF4(dE1, bestCcs, (float)maxCcs);
+        float3 dv0 = (dE1.rgb - dE0.rgb) * mask0.rgb, prj0 = dv0 / max(dot(dv0, dv0), 1e-6);
+        float e0c = PickF4(dE0, bestCcs), dc1 = PickF4(dE1, bestCcs) - e0c;
+        float invC = (abs(dc1) > 1e-4) ? (1.0 / dc1) : 0.0;
+
+        uint3 pr0, pr1;
+        ProjectDP_54(origin, last, is65U != 0u, mask0, dE0, float4(prj0, 0), bestCcs, e0c, invC, ASTC_QUANT_4, 2u, pr0, pr1);
+        float3 base0 = dE0.rgb;
+        float sw0 = 0, sw20 = 0, sw1 = 0, sw21 = 0, nTot = (float)(validW * validH);
+        float3 sp = 0, swp0 = 0, sp2 = 0; float swp1C = 0;
+        [loop] for (uint yr = 0u; yr < validH; ++yr)
+        {
+            uint4 wa03, wb03; uint2 wa45, wb45;
+            if (is65U != 0u) { EvalGridRow_5x4(pr0, 2u, ASTC_QUANT_4, yr, wa03, wa45); EvalGridRow_5x4(pr1, 2u, ASTC_QUANT_4, yr, wb03, wb45); }
+            else             { EvalGridRow_4x5(pr0, 2u, ASTC_QUANT_4, yr, wa03, wa45); EvalGridRow_4x5(pr1, 2u, ASTC_QUANT_4, yr, wb03, wb45); }
+            [loop] for (uint xr = 0u; xr < validW; ++xr)
+            {
+                float wf0 = (float)PickFastRowW6(wa03, wa45, xr) * (1.0 / 64.0);
+                float wf1 = (float)PickFastRowW6(wb03, wb45, xr) * (1.0 / 64.0);
+                float3 dp = (float3)LoadPxRgb(origin, last, xr, yr) - base0;
+                sp2 += dp * dp; sp += dp; sw0 += wf0; sw20 += wf0*wf0; swp0 += dp*wf0;
+                sw1 += wf1; sw21 += wf1*wf1; swp1C += PickF3(dp, bestCcs) * wf1;
+            }
+        }
+        float dt0 = nTot * sw20 - sw0 * sw0;
+        if (dt0 > 1e-4)
+        {
+            float3 d0 = (nTot * swp0 - sw0 * sp) / dt0;
+            dE0.rgb = lerp(dE0.rgb, clamp(base0 + (sp - d0 * sw0) / nTot, 0, 255), mask0.rgb);
+            dE1.rgb = lerp(dE1.rgb, clamp(base0 + (sp - d0 * sw0) / nTot + d0, 0, 255), mask0.rgb);
+        }
+        float dt1 = nTot * sw21 - sw1 * sw1;
+        if (dt1 > 1e-4)
+        {
+            float spC = PickF3(sp, bestCcs);
+            float d1 = (nTot * swp1C - sw1 * spC) / dt1;
+            float nc0 = clamp(PickF3(base0, bestCcs) + (spC - d1 * sw1) / nTot, 0, 255);
+            SetF4(dE0, bestCcs, nc0); SetF4(dE1, bestCcs, clamp(nc0 + d1, 0, 255));
+        }
+        uint4 ep0 = 0u; uint2 ep1 = 0u; uint3 u0, u1; uint fl = 0u;
+        QuantRgbLut_6(dE0.rgb, dE1.rgb, ASTC_QUANT_24, 0u, ep0, ep1, u0, u1, fl);
+        uint sse = EvalLsSseDpRgb(sp2, sp, swp0, sw0, sw20, swp1C, sw1, sw21, nTot, base0, mask0.rgb, bestCcs, u0, u1);
+        if (sse < prevErr)
+        {
+            prevErr = sse;
+            uint4 hdr = uint4(((is65U != 0u) ? 0x4c2u : 0x462u) | (8u << 13u), 0u, 0u, 0u);
+            PackEpTrit_6(hdr, 17u, 3u, 6u, ep0, ep1);
+            uint4 ws; uint wBits;
+            PackW_DualPow2_6(pr0, pr1, 2u, 20u, 2u, fl, fl, ws, wBits);
+            AstcWriteBits128(hdr, 126u - wBits, 2u, bestCcs);
+            bestBlk = hdr | AstcReverse128(ws);
+            wrote = 1u;
+        }
+    }
+    else
+    {
+        uint ccs = bestCcs;
+        float mc0 = (float)minCcs, mc1 = (float)maxCcs;
+        if ((maxA - minA) >= 48u && bestCcs != 3u) { ccs = 3u; mc0 = (float)minA; mc1 = (float)maxA; }
+        float4 mask0 = float4(1, 1, 1, 1); SetF4(mask0, ccs, 0.0);
+        SetF4(dE0, ccs, mc0);
+        SetF4(dE1, ccs, mc1);
+        float4 dv0 = (dE1 - dE0) * mask0, prj0 = dv0 / max(dot(dv0, dv0), 1e-6);
+        float e0c = mc0, dc1 = mc1 - mc0;
+        float invC = (abs(dc1) > 1e-4) ? (1.0 / dc1) : 0.0;
+
+        uint3 pr0, pr1;
+        // Thorough Alpha DP: try 5x4/4x5_Q3_DP (ASTC_QUANT_48) and 5x5_Q3_DP (ASTC_QUANT_12)
+        float4 base0 = dE0;
+        float4 bE0 = dE0, bE1 = dE1;
+        ProjectDP_54(origin, last, is65U != 0u, mask0, bE0, prj0, ccs, e0c, invC, ASTC_QUANT_3, 2u, pr0, pr1);
+        float sw0 = 0, sw20 = 0, sw1 = 0, sw21 = 0, swp1C = 0, nTot = (float)(validW * validH);
+        float4 sp = 0, swp0 = 0, sp2_4 = 0;
+        [loop] for (uint yr = 0u; yr < validH; ++yr)
+        {
+            uint4 wa03, wb03; uint2 wa45, wb45;
+            if (is65U != 0u) { EvalGridRow_5x4(pr0, 2u, ASTC_QUANT_3, yr, wa03, wa45); EvalGridRow_5x4(pr1, 2u, ASTC_QUANT_3, yr, wb03, wb45); }
+            else             { EvalGridRow_4x5(pr0, 2u, ASTC_QUANT_3, yr, wa03, wa45); EvalGridRow_4x5(pr1, 2u, ASTC_QUANT_3, yr, wb03, wb45); }
+            [loop] for (uint xr = 0u; xr < validW; ++xr)
+            {
+                float wf0 = (float)PickFastRowW6(wa03, wa45, xr) * (1.0 / 64.0);
+                float wf1 = (float)PickFastRowW6(wb03, wb45, xr) * (1.0 / 64.0);
+                float4 dp = (float4)LoadPxRgba(origin, last, xr, yr) - base0;
+                sp2_4 += dp * dp; sp += dp; sw0 += wf0; sw20 += wf0*wf0; swp0 += dp*wf0;
+                sw1 += wf1; sw21 += wf1*wf1; swp1C += PickF4(dp, ccs) * wf1;
+            }
+        }
+        float dt0 = nTot * sw20 - sw0 * sw0;
+        if (dt0 > 1e-4) { float4 d0 = (nTot * swp0 - sw0 * sp) / dt0; bE0 = lerp(bE0, clamp(base0 + (sp - d0 * sw0) / nTot, 0, 255), mask0); bE1 = lerp(bE1, clamp(base0 + (sp - d0 * sw0) / nTot + d0, 0, 255), mask0); }
+        float dt1 = nTot * sw21 - sw1 * sw1;
+        if (dt1 > 1e-4) { float spC = PickF4(sp, ccs); float d1 = (nTot * swp1C - sw1 * spC) / dt1; float nc0 = clamp(PickF4(base0, ccs) + (spC - d1 * sw1) / nTot, 0, 255); SetF4(bE0, ccs, nc0); SetF4(bE1, ccs, clamp(nc0 + d1, 0, 255)); }
+        uint4 ep0 = 0u, u0, u1; uint2 ep1 = 0u; uint fl = 0u;
+        QuantRgbaLut_6(bE0, bE1, ASTC_QUANT_48, 0u, ep0, ep1, u0, u1, fl);
+        uint sse = EvalLsSseDpRgba(sp2_4, sp, swp0, sw0, sw20, swp1C, sw1, sw21, nTot, base0, mask0, ccs, u0, u1);
+        if (sse < prevErr)
+        {
+            prevErr = sse;
+            uint4 hdr = uint4(((is65U != 0u) ? 0x4d1u : 0x471u) | (12u << 13u), 0u, 0u, 0u);
+            PackEpTrit_6(hdr, 17u, 4u, 8u, ep0, ep1);
+            uint4 ws; uint wBits;
+            PackW_DualTrits_6(pr0, pr1, 2u, 20u, fl, fl, ws, wBits);
+            AstcWriteBits128(hdr, 126u - wBits, 2u, ccs);
+            bestBlk = hdr | AstcReverse128(ws);
+            wrote = 1u;
+        }
+
+        // Also try 5x5_Q3_DP (ASTC_QUANT_12 endpoints)
+        bE0 = dE0; bE1 = dE1;
+        ProjectDP_55(origin, last, mask0, bE0, prj0, ccs, e0c, invC, ASTC_QUANT_3, 2u, pr0, pr1);
+        sw0 = 0; sw20 = 0; sw1 = 0; sw21 = 0; swp1C = 0; sp = 0; swp0 = 0; sp2_4 = 0;
+        [loop] for (uint yr2 = 0u; yr2 < validH; ++yr2)
+        {
+            uint4 wa03, wb03; uint2 wa45, wb45;
+            EvalGridRow_5x5(pr0, 2u, ASTC_QUANT_3, yr2, wa03, wa45);
+            EvalGridRow_5x5(pr1, 2u, ASTC_QUANT_3, yr2, wb03, wb45);
+            [loop] for (uint xr2 = 0u; xr2 < validW; ++xr2)
+            {
+                float wf0 = (float)PickFastRowW6(wa03, wa45, xr2) * (1.0 / 64.0);
+                float wf1 = (float)PickFastRowW6(wb03, wb45, xr2) * (1.0 / 64.0);
+                float4 dp = (float4)LoadPxRgba(origin, last, xr2, yr2) - base0;
+                sp2_4 += dp * dp; sp += dp; sw0 += wf0; sw20 += wf0*wf0; swp0 += dp*wf0;
+                sw1 += wf1; sw21 += wf1*wf1; swp1C += PickF4(dp, ccs) * wf1;
+            }
+        }
+        dt0 = nTot * sw20 - sw0 * sw0;
+        if (dt0 > 1e-4) { float4 d0 = (nTot * swp0 - sw0 * sp) / dt0; bE0 = lerp(bE0, clamp(base0 + (sp - d0 * sw0) / nTot, 0, 255), mask0); bE1 = lerp(bE1, clamp(base0 + (sp - d0 * sw0) / nTot + d0, 0, 255), mask0); }
+        dt1 = nTot * sw21 - sw1 * sw1;
+        if (dt1 > 1e-4) { float spC = PickF4(sp, ccs); float d1 = (nTot * swp1C - sw1 * spC) / dt1; float nc0 = clamp(PickF4(base0, ccs) + (spC - d1 * sw1) / nTot, 0, 255); SetF4(bE0, ccs, nc0); SetF4(bE1, ccs, clamp(nc0 + d1, 0, 255)); }
+        ep0 = 0u; ep1 = 0u; fl = 0u;
+        QuantRgbaLut_6(bE0, bE1, ASTC_QUANT_12, 0u, ep0, ep1, u0, u1, fl);
+        sse = EvalLsSseDpRgba(sp2_4, sp, swp0, sw0, sw20, swp1C, sw1, sw21, nTot, base0, mask0, ccs, u0, u1);
+        if (sse < prevErr)
+        {
+            prevErr = sse;
+            uint4 hdr = uint4(0x4f1u | (12u << 13u), 0u, 0u, 0u);
+            PackEpTrit_6(hdr, 17u, 2u, 8u, ep0, ep1);
+            uint4 ws; uint wBits;
+            PackW_DualTrits_6(pr0, pr1, 2u, 25u, fl, fl, ws, wBits);
+            AstcWriteBits128(hdr, 126u - wBits, 2u, ccs);
+            bestBlk = hdr | AstcReverse128(ws);
+            wrote = 1u;
+        }
+    }
+    if (wrote != 0u)
+    {
+        _AstcDestTex[tile] = bestBlk;
+        _AstcErrorTex[tile] = prevErr;
+    }
+}
+    #if defined(ASTC6_SRGB)
+    [numthreads(64, 1, 1)]
+    void Tho6Rgba_DP_Srgb(uint3 id : SV_DispatchThreadID) { Tho6Rgba_DP_Impl(id.x); }
+    #else
+    [numthreads(64, 1, 1)]
+    void Tho6Rgba_DP_Lin(uint3 id : SV_DispatchThreadID)  { Tho6Rgba_DP_Impl(id.x); }
+    #endif
+#endif
+
+#if defined(T6_RGBA_OPAQUE1P)
+void Tho6Rgba_Opaque1P_Impl(uint tid)
+{
+    if (tid >= _AstcQueueRead.Load(12u)) return;
+    uint packed = _AstcQueueRead.Load(16u + tid * 4u);
+    uint2 tile = uint2(packed & 0xFFFFu, packed >> 16u);
+    uint prevErr = _AstcErrorTex[tile];
+    if (prevErr <= 4000u) return;
+
+    float4 e0, e1, meanAll; uint minCcs, maxCcs, minA, maxA, bestCcs, metaFlags;
+    UnpackBlockMeta6(_AstcBlockMeta[tile], e0, e1, meanAll, minCcs, maxCcs, minA, maxA, bestCcs, metaFlags);
+    if ((metaFlags & 1u) != 0u) return;
+    uint is65U = (metaFlags >> 1u) & 1u;
+
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+    uint2 origin = tile * 6u;
+    uint validW = min(6u, _AstcSrcWidth - origin.x);
+    uint validH = min(6u, _AstcSrcHeight - origin.y);
+    float nTot = (float)(validW * validH);
+    uint4 bestBlk = 0u;
+    uint wrote = 0u;
+
+    {
+        uint4 pr4; float3 ne0, ne1; LsStatsRgb st;
+        ProjectRefit6x6Q5Rgb(origin, last, validW, validH, e0.rgb, e1.rgb, pr4, ne0, ne1, st);
+        uint4 ep8_0 = 0u; uint2 ep8_1 = 0u; uint3 u8_0, u8_1; uint fl8 = 0u;
+        QuantRgbLut_6(ne0, ne1, ASTC_QUANT_20, 0u, ep8_0, ep8_1, u8_0, u8_1, fl8);
+        uint sse8 = EvalLsSseRgb(st, nTot, e0.rgb, u8_0, u8_1);
+        uint4 ep6_0 = 0u; uint2 ep6_1 = 0u; uint3 u6_0, u6_1; uint fl6 = 0u;
+        QuantCem6Lut_6(ne0, ne1, ASTC_QUANT_96, 0u, ep6_0, ep6_1, u6_0, u6_1, fl6);
+        uint sse6 = EvalLsSseRgb(st, nTot, e0.rgb, u6_0, u6_1);
+        if (sse6 < sse8)
+        {
+            if (sse6 < prevErr)
+            {
+                prevErr = sse6;
+                uint4 hdr = uint4(0x118u | (6u << 13u), 0u, 0u, 0u);
+                PackEpTrit4_6(hdr, 17u, 5u, ep6_0);
+                bestBlk = hdr | AstcReverse128(PackW_Quints36_6(pr4, fl6));
+                wrote = 1u;
+            }
+        }
+        else if (sse8 < prevErr)
+        {
+            prevErr = sse8;
+            uint4 hdr = uint4(0x118u | (8u << 13u), 0u, 0u, 0u);
+            PackEpQuint_6(hdr, 17u, 2u, 6u, ep8_0, ep8_1);
+            bestBlk = hdr | AstcReverse128(PackW_Quints36_6(pr4, fl8));
+            wrote = 1u;
+        }
+    }
+
+    bool d65 = (is65U != 0u);
+    if (prevErr > 4000u)
+    {
+        uint3 pr; float3 ne0, ne1; LsStatsRgb st;
+        ProjectRefitDir65Rgb(origin, last, validW, validH, d65, ASTC_QUANT_6, 3u, e0.rgb, e1.rgb, pr, ne0, ne1, st);
+        float3 baseE0 = ne0;
+        float3 pe1 = ne1;
+        ProjectRefitDir65Rgb(origin, last, validW, validH, d65, ASTC_QUANT_6, 3u, baseE0, pe1, pr, ne0, ne1, st);
+        uint4 ep8_0 = 0u; uint2 ep8_1 = 0u; uint3 u8_0, u8_1; uint fl8 = 0u;
+        QuantRgbLut_6(ne0, ne1, ASTC_QUANT_40, 0u, ep8_0, ep8_1, u8_0, u8_1, fl8);
+        uint sse8 = EvalLsSseRgb(st, nTot, baseE0, u8_0, u8_1);
+        uint4 ep6_0 = 0u; uint2 ep6_1 = 0u; uint3 u6_0, u6_1; uint fl6 = 0u;
+        QuantCem6Pow2_6(ne0, ne1, 8u, 0u, ep6_0, ep6_1, u6_0, u6_1, fl6);
+        uint sse6 = EvalLsSseRgb(st, nTot, baseE0, u6_0, u6_1);
+        if (sse6 < sse8)
+        {
+            if (sse6 < prevErr)
+            {
+                prevErr = sse6;
+                uint4 hdr = uint4((d65 ? 0x163u : 0x06fu) | (6u << 13u), 0u, 0u, 0u);
+                PackEpPow2_6(hdr, 17u, 8u, 4u, ep6_0, ep6_1);
+                bestBlk = hdr | AstcReverse128(PackW_Trits_6(pr, 3u, 30u, true, fl6));
+                wrote = 1u;
+            }
+        }
+        else if (sse8 < prevErr)
+        {
+            prevErr = sse8;
+            uint4 hdr = uint4((d65 ? 0x163u : 0x06fu) | (8u << 13u), 0u, 0u, 0u);
+            PackEpQuint_6(hdr, 17u, 3u, 6u, ep8_0, ep8_1);
+            bestBlk = hdr | AstcReverse128(PackW_Trits_6(pr, 3u, 30u, true, fl8));
+            wrote = 1u;
+        }
+    }
+
+    if (prevErr > 8000u)
+    {
+        float3 spE = abs(e1.rgb - e0.rgb);
+        float maxSpE = max(spE.r, max(spE.g, spE.b));
+        if (maxSpE >= 120.0)
+        {
+            uint3 pr; float3 ne0, ne1; LsStatsRgb st;
+            ProjectRefitDir65Rgb(origin, last, validW, validH, d65, ASTC_QUANT_8, 3u, e0.rgb, e1.rgb, pr, ne0, ne1, st);
+            uint4 ep0 = 0u; uint2 ep1 = 0u; uint3 u0, u1; uint fl = 0u;
+            QuantCem6Pow2_6(ne0, ne1, 5u, 0u, ep0, ep1, u0, u1, fl);
+            uint sse = EvalLsSseRgb(st, nTot, e0.rgb, u0, u1);
+            if (sse < prevErr)
+            {
+                prevErr = sse;
+                bestBlk = Finalize1P_Pow2_6(d65 ? 0x173u : 0x07fu, 6u, 5u, 4u, ep0, ep1, pr, 90u, fl);
+                wrote = 1u;
+            }
+        }
+    }
+
+    if (wrote != 0u)
+    {
+        _AstcDestTex[tile] = bestBlk;
+        _AstcErrorTex[tile] = prevErr;
+    }
+}
+    #if defined(ASTC6_SRGB)
+    [numthreads(64, 1, 1)]
+    void Tho6Rgba_Opaque1P_Srgb(uint3 id : SV_DispatchThreadID) { Tho6Rgba_Opaque1P_Impl(id.x); }
+    #else
+    [numthreads(64, 1, 1)]
+    void Tho6Rgba_Opaque1P_Lin(uint3 id : SV_DispatchThreadID)  { Tho6Rgba_Opaque1P_Impl(id.x); }
+    #endif
+#endif
