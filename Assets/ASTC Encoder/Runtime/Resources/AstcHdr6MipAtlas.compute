@@ -1,0 +1,172 @@
+#pragma only_renderers vulkan gles3
+#pragma use_dxc
+#pragma kernel SixHdrMipEncode1To4       F6H_MIP_BIG=1
+#pragma kernel SixHdrMipEncode1To4_Tail  F6H_MIP_BIG=1 SIX_MIP_TAIL=1
+#pragma kernel SixHdrMipEncode5To10      F6H_MIP_SMALL=1
+#pragma kernel SixHdrMipEncode5To10_Tail F6H_MIP_SMALL=1 SIX_MIP_TAIL=1
+
+#include "../Gpu/Shaders/AstcGpuSixHdrTile.hlsl"
+
+#if defined(SIX_MIP_TAIL)
+Texture2D<uint4> _SixMipSrcBlocks;
+RWTexture2D<uint4> _SixMipBlockAtlas;
+RWStructuredBuffer<uint4> _SixMipTailBlocks;
+#else
+#if defined(F6H_MIP_BIG)
+RWTexture2D<uint4> _SixMipBlk1;
+RWTexture2D<uint4> _SixMipBlk2;
+RWTexture2D<uint4> _SixMipBlk3;
+RWTexture2D<uint4> _SixMipBlk4;
+#endif
+#if defined(F6H_MIP_SMALL)
+RWTexture2D<uint4> _SixMipBlk5;
+RWTexture2D<uint4> _SixMipBlk6;
+RWTexture2D<uint4> _SixMipBlk7;
+RWTexture2D<uint4> _SixMipBlk8;
+RWTexture2D<uint4> _SixMipBlk9;
+RWTexture2D<uint4> _SixMipBlk10;
+#endif
+#endif
+
+uint4 EncodeQuickHdrVoid1(float3 c)
+{
+    float3 avg = max(c, 0.0);
+    return AstcEncodeVoidExtentHDR(uint4(
+        FloatToHalfU16_6(avg.r),
+        FloatToHalfU16_6(avg.g),
+        FloatToHalfU16_6(avg.b),
+        0x3C00u));
+}
+
+void WriteHdrMipBlock6(uint mip, uint2 tile, uint4 blk)
+{
+#if defined(SIX_MIP_TAIL)
+    uint fullCols = (mip == 1u) ? 85u : ((mip == 2u) ? 42u : ((mip == 3u) ? 21u : ((mip == 4u) ? 10u : ((mip == 5u) ? 5u : ((mip == 6u) ? 2u : ((mip == 7u) ? 1u : 0u))))));
+    uint fullRows = fullCols;
+    uint2 atlasOrg = (mip == 1u) ? uint2(0u, 0u) : ((mip == 2u) ? uint2(0u, 86u) : ((mip == 3u) ? uint2(43u, 86u) : ((mip == 4u) ? uint2(65u, 86u)
+                   : ((mip == 5u) ? uint2(65u, 97u) : ((mip == 6u) ? uint2(65u, 103u) : ((mip == 7u) ? uint2(65u, 106u) : uint2(65u, 100u + mip)))))));
+    bool isEdge = (tile.x >= fullCols || tile.y >= fullRows);
+    if (!isEdge)
+    {
+        _SixMipBlockAtlas[atlasOrg + tile] = blk;
+    }
+    else
+    {
+        uint mipOff = (mip == 1u) ? 341u : ((mip == 2u) ? 512u : ((mip == 3u) ? 597u : ((mip == 4u) ? 640u
+                    : ((mip == 5u) ? 661u : ((mip == 6u) ? 672u : ((mip == 7u) ? 677u : (672u + mip)))))));
+        uint edgeIdx = (tile.x == fullCols && tile.y < fullRows) ? tile.y : ((tile.y == fullRows && tile.x < fullCols) ? (fullRows + tile.x) : (fullRows + fullCols));
+        _SixMipTailBlocks[mipOff + edgeIdx] = blk;
+    }
+#elif defined(F6H_MIP_BIG)
+    if (mip == 1u)      _SixMipBlk1[tile] = blk;
+    else if (mip == 2u) _SixMipBlk2[tile] = blk;
+    else if (mip == 3u) _SixMipBlk3[tile] = blk;
+    else                _SixMipBlk4[tile] = blk;
+#else
+    if (mip == 5u)      _SixMipBlk5[tile] = blk;
+    else if (mip == 6u) _SixMipBlk6[tile] = blk;
+    else if (mip == 7u) _SixMipBlk7[tile] = blk;
+    else if (mip == 8u) _SixMipBlk8[tile] = blk;
+    else if (mip == 9u) _SixMipBlk9[tile] = blk;
+    else                _SixMipBlk10[tile] = blk;
+#endif
+}
+
+#if defined(F6H_MIP_BIG)
+void SixHdrMipEncode1To4_Impl(uint3 id)
+{
+    if (id.x >= 86u || id.y >= 129u) return;
+
+    uint mip = 0u;
+    uint2 tile = 0u;
+    uint mipSide = 0u;
+    float scale = 2.0;
+    if (id.y < 86u)
+    {
+        mip = 1u; tile = id.xy; mipSide = 512u; scale = 2.0;
+    }
+    else if (id.x < 43u)
+    {
+        mip = 2u; tile = uint2(id.x, id.y - 86u); mipSide = 256u; scale = 4.0;
+    }
+    else if (id.x < 65u && id.y < 108u)
+    {
+        mip = 3u; tile = uint2(id.x - 43u, id.y - 86u); mipSide = 128u; scale = 8.0;
+    }
+    else if (id.x >= 65u && id.x < 76u && id.y < 97u)
+    {
+        mip = 4u; tile = uint2(id.x - 65u, id.y - 86u); mipSide = 64u; scale = 16.0;
+    }
+#if defined(SIX_MIP_TAIL)
+    else if (id.x >= 76u && id.y >= 86u && id.y < 92u)
+    {
+        uint lane = (id.y - 86u) * 10u + (id.x - 76u);
+        if (lane >= 52u) return;
+        mip = (lane < 36u) ? 5u : ((lane < 45u) ? 6u : ((lane < 49u) ? 7u : (8u + (lane - 49u))));
+        uint cols = (mip == 5u) ? 6u : ((mip == 6u) ? 3u : ((mip == 7u) ? 2u : 1u));
+        uint prevBlks = (mip == 5u) ? 0u : ((mip == 6u) ? 36u : ((mip == 7u) ? 45u : (49u + (mip - 8u))));
+        uint localIdx = lane - prevBlks;
+        tile = uint2(localIdx % cols, localIdx / cols);
+        mipSide = 32u >> (mip - 5u);
+        scale = (float)(32u << (mip - 5u));
+    }
+    else if (id.x >= 76u && id.y >= 92u)
+    {
+        uint edgeIdx = (id.y - 92u) * 10u + (id.x - 76u);
+        if (edgeIdx >= 341u) return;
+        int2 coord = (edgeIdx < 170u) ? int2(170, (int)edgeIdx)
+                   : ((edgeIdx < 340u) ? int2((int)(edgeIdx - 170u), 170) : int2(170, 170));
+        _SixMipTailBlocks[edgeIdx] = _SixMipSrcBlocks.Load(int3(coord, 0));
+        return;
+    }
+#endif
+    else
+    {
+        return;
+    }
+
+    uint2 origin = tile * 6u;
+    uint lastS = mipSide - 1u;
+    float2 center = min((float2)origin + 2.5, float2((float)lastS, (float)lastS));
+    uint2 srcPx = min((uint2)(center * scale + 0.5 * scale), uint2(1023u, 1023u));
+    float3 c = _AstcSourceTex.Load(int3(srcPx, 0)).rgb;
+    WriteHdrMipBlock6(mip, tile, EncodeQuickHdrVoid1(c));
+}
+
+#if defined(SIX_MIP_TAIL)
+[numthreads(8, 8, 1)]
+void SixHdrMipEncode1To4_Tail(uint3 id : SV_DispatchThreadID) { SixHdrMipEncode1To4_Impl(id); }
+#else
+[numthreads(8, 8, 1)]
+void SixHdrMipEncode1To4(uint3 id : SV_DispatchThreadID)      { SixHdrMipEncode1To4_Impl(id); }
+#endif
+#endif
+
+#if defined(F6H_MIP_SMALL)
+void SixHdrMipEncode5To10_Impl(uint lane)
+{
+    if (lane >= 52u) return;
+    uint mip = (lane < 36u) ? 5u : ((lane < 45u) ? 6u : ((lane < 49u) ? 7u : (8u + (lane - 49u))));
+    uint cols = (mip == 5u) ? 6u : ((mip == 6u) ? 3u : ((mip == 7u) ? 2u : 1u));
+    uint prevBlks = (mip == 5u) ? 0u : ((mip == 6u) ? 36u : ((mip == 7u) ? 45u : (49u + (mip - 8u))));
+    uint localIdx = lane - prevBlks;
+    uint2 tile = uint2(localIdx % cols, localIdx / cols);
+    uint mipSide = 32u >> (mip - 5u);
+    float scale = (float)(32u << (mip - 5u));
+
+    uint2 origin = tile * 6u;
+    uint lastS = mipSide - 1u;
+    float2 center = min((float2)origin + 2.5, float2((float)lastS, (float)lastS));
+    uint2 srcPx = min((uint2)(center * scale + 0.5 * scale), uint2(1023u, 1023u));
+    float3 c = _AstcSourceTex.Load(int3(srcPx, 0)).rgb;
+    WriteHdrMipBlock6(mip, tile, EncodeQuickHdrVoid1(c));
+}
+
+#if defined(SIX_MIP_TAIL)
+[numthreads(64, 1, 1)]
+void SixHdrMipEncode5To10_Tail(uint lane : SV_GroupIndex) { SixHdrMipEncode5To10_Impl(lane); }
+#else
+[numthreads(64, 1, 1)]
+void SixHdrMipEncode5To10(uint lane : SV_GroupIndex)      { SixHdrMipEncode5To10_Impl(lane); }
+#endif
+#endif
