@@ -1137,6 +1137,7 @@ namespace Aperture.Astcenc.Runtime
             ReleaseSixLdr();
             ReleaseSixHdr();
             ReleaseEightLdr();
+            ReleaseEightHdr();
             ReleaseHdrFourTiers();
             ReleaseCommandLocalHdr();
             ReleaseHdrMediumStrip();
@@ -1880,7 +1881,9 @@ namespace Aperture.Astcenc.Runtime
                 TryRecordSixHdr(cmd, refineSource, needsSliceExtract ? 0 : sourceMip, tempRT, mipW, mipH,
                 blockCountX, blockCountY, blockSize, qualityTier, mode, useAlphaWeight, timestamp) ||
                 TryRecordEightLdr(cmd, refineSource, needsSliceExtract ? 0 : sourceMip, tempRT, mipW, mipH,
-                blockCountX, blockCountY, blockSize, qualityTier, mode, isSRGB, useAlphaWeight, timestamp))
+                blockCountX, blockCountY, blockSize, qualityTier, mode, isSRGB, useAlphaWeight, timestamp) ||
+                TryRecordEightHdr(cmd, refineSource, needsSliceExtract ? 0 : sourceMip, tempRT, mipW, mipH,
+                blockCountX, blockCountY, blockSize, qualityTier, mode, useAlphaWeight, timestamp))
             {
                 sixLdr = true;
             }
@@ -2187,7 +2190,8 @@ namespace Aperture.Astcenc.Runtime
                 isSRGB && textureType != TextureType.Normal, useAlphaWeight, mipCount, glesTail) ||
                 TryRecordSixHdrMipAtlas(cmd, source, dst, blockSize, mode, useAlphaWeight, mipCount, glesTail) ||
                 TryRecordEightLdrMipAtlas(cmd, source, dst, textureType, blockSize, mode,
-                isSRGB && textureType != TextureType.Normal, useAlphaWeight, mipCount, glesTail))
+                isSRGB && textureType != TextureType.Normal, useAlphaWeight, mipCount, glesTail) ||
+                TryRecordEightHdrMipAtlas(cmd, source, dst, blockSize, mode, useAlphaWeight, mipCount, glesTail))
             {
                 glesTail?.RecordUpload(cmd);
                 return;
@@ -2248,7 +2252,9 @@ namespace Aperture.Astcenc.Runtime
                     TryRecordSixHdr(cmd, currMipRT, 0, tempBlocksRT, mipW, mipH,
                     blockCountX, blockCountY, blockSize, qualityTier, mode, useAlphaWeight) ||
                     TryRecordEightLdr(cmd, currMipRT, 0, tempBlocksRT, mipW, mipH,
-                    blockCountX, blockCountY, blockSize, qualityTier, mode, encodeIsSRGB, useAlphaWeight);
+                    blockCountX, blockCountY, blockSize, qualityTier, mode, encodeIsSRGB, useAlphaWeight) ||
+                    TryRecordEightHdr(cmd, currMipRT, 0, tempBlocksRT, mipW, mipH,
+                    blockCountX, blockCountY, blockSize, qualityTier, mode, useAlphaWeight);
                 if (!mipSixLdr && CanSelectBlocks(source.graphicsFormat, textureType, useAlphaWeight, blockSize, qualityTier, mipW, mipH))
                 {
                     bool useScratchDecode = glesTail != null && glesTail.IncludesMip(mip);
