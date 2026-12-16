@@ -183,41 +183,17 @@ Measured directly on **Xiaomi 14 (Snapdragon 8 Gen 3 / Adreno 750, Android 15)**
 ### Automated CI Benchmarks (macOS Metal & Cross-Platform CPU)
 
 <!-- BENCHMARK_START -->
-Measured automatically via GitHub Actions on **`Apple Paravirtual device` (Metal) + `Apple M1 (Virtual)` (3 cores) / Unity `2021.3.6f1`** (Release Standalone Player, warmup + multi-iteration median):
-
-#### GPU Compute vs. CPU Encoding (`1024×1024` RGBA8)
-
-| Block Size | Quality | GPU Median (ms) | CPU Median (ms) | GPU Speedup | GPU / CPU PSNR | VRAM Saved |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| **ASTC 4x4** | `Fast` | 6.38 | 430.25 | **67.5×** | 48.9 / 49.0 dB | -75.0% |
-| **ASTC 4x4** | `Medium` | 20.71 | 920.31 | **44.4×** | 48.7 / 50.2 dB | -75.0% |
-| **ASTC 6x6** | `Fast` | 10.74 | 399.55 | **37.2×** | 34.7 / 41.7 dB | -88.8% |
-| **ASTC 6x6** | `Medium` | 33.44 | 987.35 | **29.5×** | 39.4 / 43.2 dB | -88.8% |
-| **ASTC 8x8** | `Fast` | 12.37 | 882.08 | **71.3×** | 43.4 / 46.0 dB | -93.8% |
-| **ASTC 8x8** | `Medium` | 35.11 | 1705.45 | **48.6×** | 44.3 / 47.9 dB | -93.8% |
-| **ASTC 12x12** | `Fast` | 10.86 | 677.65 | **62.4×** | 24.7 / 27.8 dB | -97.2% |
-| **ASTC 12x12** | `Medium` | 20.88 | 1003.46 | **48.0×** | 25.5 / 30.1 dB | -97.2% |
-
-#### Key Runtime Highlights
-
-| Scenario | Median / Throughput | GC Alloc | Notes |
-| :--- | :--- | ---: | :--- |
-| GPU Zero-Readback `CompressToTexture` (`1024×1024 6x6 Fast`) | **2.98 ms** (352.2 MP/s) | 0.0 KB | Direct `CopyTexture`, zero CPU readback |
-| Single-`CommandBuffer` GPU MipGen + Encode (`1024×1024+Mips`) | **3.84 ms** (363.6 MP/s) | 0.0 KB | Full 11-mip chain generated & encoded on GPU |
-| Normal Map GGGR Encoding (`512×512 6x6 Medium`) | GPU **11.46 ms** vs CPU 568.57 ms | 0.0 KB | Mean angular error: GPU 0.27° vs CPU 0.15° |
-| Zero-Alloc `CompressRawPixelsInto` (`512×512 6x6 Fast`) | **260.94 ms** (1.0 MP/s) | **5734 B** | Caller-owned `NativeArray` + `AstcContextPool` |
-| KTX Disk Cache `AstcDiskCache.TryLoad` (`512×512+Mips`) | **0.87 ms** | 156.8 KB | Compress once, instant load on subsequent launches |
 
 #### Cross-Platform Native CPU SIMD (`astc-encoder v5.7.1`, `512×512` RGBA8 `ASTC_6x6`)
 
 | Platform / CPU | ISA | Threads | `Fast` (ms) | `Medium` (ms) | `Fast` MP/s | Decompress (ms) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| Windows AMD64 (`AMD EPYC 7763 64-Core Processor`) | `AVX2` | 4 | 52.70 | 233.61 | 4.97 | 3.16 |
-| Windows AMD64 (`AMD EPYC 7763 64-Core Processor`) | `SSE4.1` | 4 | 71.97 | 241.71 | 3.64 | 2.51 |
-| Darwin arm64 (`Apple M1 (Virtual)`) | `ARM64_NEON` | 3 | 67.29 | 211.06 | 3.90 | 2.99 |
-| Linux x86_64 (`AMD EPYC 7763 64-Core Processor`) | `SSE4.1` | 4 | 50.51 | 197.62 | 5.19 | 2.17 |
+| Windows AMD64 (`AMD EPYC 9V74 80-Core Processor`) | `AVX2` | 4 | 40.03 | 173.31 | 6.55 | 1.28 |
+| Windows AMD64 (`AMD EPYC 9V74 80-Core Processor`) | `SSE4.1` | 4 | 43.81 | 184.24 | 5.98 | 1.86 |
+| Darwin arm64 (`Apple M1 (Virtual)`) | `ARM64_NEON` | 3 | 40.33 | 171.45 | 6.50 | 2.05 |
+| Linux x86_64 (`Intel(R) Xeon(R) 6975P-C`) | `SSE4.1` | 4 | 41.06 | 162.31 | 6.38 | 1.80 |
 
-> Provenance: Commit `44492de` · 2026-12-01 · [Full Benchmark Matrix & Regression Baseline (docs/Benchmarks.md)](docs/Benchmarks.md) · [Actions Run](https://github.com/Overflowu/Runtime-ASTC-Encoder-For-Unity/actions/runs/46594790776)
+> Provenance: Commit `af2a54f` · 2026-12-16 · [Full Benchmark Matrix & Regression Baseline (docs/Benchmarks.md)](docs/Benchmarks.md) · [Actions Run](https://github.com/Overflowu/Runtime-ASTC-Encoder-For-Unity/actions/runs/49782387398)
 <!-- BENCHMARK_END -->
 
 **Run Benchmarks Locally in Unity** (exports JSON / CSV / Markdown to `Logs/AstcBenchmarks/`):
