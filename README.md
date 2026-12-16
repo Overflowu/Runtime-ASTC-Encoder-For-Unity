@@ -17,9 +17,9 @@ A production-ready **runtime ASTC texture compression package** for Unity (`com.
 ## Why Runtime ASTC Encoder?
 
 - **Cut Runtime VRAM by 75–97%**: Compress downloaded UGC, procedural textures, avatars, or `RenderTexture` captures directly into ASTC (`4x4`–`12x12`) on device instead of keeping uncompressed RGBA32 in memory.
-- **Zero-Readback GPU Pipeline**: Encode `Texture2D` (including non-readable) and `RenderTexture` into hardware ASTC textures via `CommandBuffer.CopyTexture` when the device and mip dimensions allow it. On Android, any non-block-aligned mip (including the tail of a full mip chain) sends the 2D texture through GPU readback and upload instead.
+- **Zero-Readback GPU Pipeline (incl. Android Vulkan & GLES3)**: Encode `Texture2D` (including non-readable) and `RenderTexture` directly into hardware ASTC textures via `CommandBuffer.CopyTexture` with zero CPU readback across **all 6 block sizes (`4x4`–`12x12`)**—including non-block-aligned resolutions (e.g., `1024×1024` for `5x5`/`6x6`) and full 11-level mipmap chains on Android Vulkan and OpenGLES3 (pure-GPU two-step `glCopyImageSubData` ASTC scratch transfer).
 - **Unified Dual-Backend (`Auto` / `Gpu` / `Cpu`)**: Defaults to `EncodeBackend.Auto`, preferring GPU when supported and falling back seamlessly to pooled native `astc-encoder` on CPU.
-- **Built for Production**: Includes a frame-budgeted priority scheduler (`AstcCompressionQueue`), standard KTX v1 container & atomic disk cache (`AstcKtxContainer` / `AstcDiskCache`), zero-allocation raw buffer encoding (`CompressRawPixelsInto`), and an Editor Quality Inspector.
+- **Built for Production**: Includes a frame-budgeted priority scheduler (`AstcCompressionQueue`) with tiled strip streaming (`GpuStripHeight`), unified CPU/GPU shader & feature stripping (`ASTC_STRIP_*`), standard KTX v1 container & atomic disk cache (`AstcKtxContainer` / `AstcDiskCache`), zero-allocation raw buffer encoding (`CompressRawPixelsInto`), and an Editor Quality Inspector.
 
 ---
 
@@ -29,9 +29,9 @@ A production-ready **runtime ASTC texture compression package** for Unity (`com.
 | :--- | :--- | :--- |
 | **Best For** | Real-time `RenderTexture`, virtual textures, dynamic atlases, non-readable textures | Offline-grade quality, background UGC compression, software ASTC decompression |
 | **Input Requirements** | Any 2D `Texture2D` (no `isReadable` needed) or non-MSAA `RenderTexture` | Readable `Texture2D` (`isReadable == true`) or raw `NativeArray<byte>` / `byte[]` |
-| **Block Sizes & Formats** | All 6 (`4x4`–`12x12`), LDR / sRGB / Normal (`GGGR`) / HDR (`CEM 11/14/15`) | All 6 (`4x4`–`12x12`), 24 `GraphicsFormat`s (8/16-bit LDR, 16/32-bit HDR, Normal) |
-| **Quality Range** | Real-time `Fast` → `Medium` (Dual-Plane + refit) → `Thorough` (2-Partition) | Full ARM `astc-encoder v5.7.1` range (`Fastest` ~ `Exhaustive`) |
-| **CPU Readback** | **Zero readback** via `CopyTexture` (or non-blocking `AsyncGPUReadback` when bytes are requested) | Runs on worker threads / Unity Job System with pooled `AstcContext` |
+| **Block Sizes & Formats** | All 6 (`4x4`–`12x12`), LDR / sRGB / Normal (`GGGR`) / HDR (`CEM 7/11/14/15`); dedicated micro-kernel pipelines + fused mip atlases for `4x4`, `6x6`, `8x8` (LDR & HDR) | All 6 (`4x4`–`12x12`), 24 `GraphicsFormat`s (8/16-bit LDR, 16/32-bit HDR, Normal) |
+| **Quality Range** | Real-time `Fast` → `Medium` (Dual-Plane + refit) → `Thorough` (2-Partition), calibrated against `astcenc v5.7.1 -medium` with 0 illegal blocks | Full ARM `astc-encoder v5.7.1` range (`Fastest` ~ `Exhaustive`) |
+| **CPU Readback** | **Zero readback** via `CopyTexture` & pure-GPU Android GLES3 ASTC scratch copy (non-blocking `AsyncGPUReadback` only when raw bytes are requested) | Runs on worker threads / Unity Job System with pooled `AstcContext` |
 | **GPU Requirement** | Compute Shaders + `R32G32B32A32_UInt` UAV | None (works everywhere native binaries are present) |
 
 ---
@@ -102,7 +102,7 @@ public async Task<Texture2D> CompressAsync(Texture source)
 }
 ```
 
-> For high-volume runtime streaming, use `AstcCompressionQueue` to enforce `MaxGpuTexelsPerFrame`, `MaxConcurrentCpuTasks`, priority scheduling, and single-`CommandBuffer` GPU batching.
+> For high-volume runtime streaming, use `AstcCompressionQueue` to enforce `MaxGpuTexelsPerFrame`, `GpuStripHeight` (incremental tiled streaming), `MaxConcurrentCpuTasks`, priority scheduling, and single-`CommandBuffer` GPU batching.
 
 ### 3. Zero-Readback GPU Encoding + Mipmaps / `CommandBuffer` Atlas Updates
 
@@ -113,7 +113,8 @@ using UnityEngine.Rendering;
 
 public Texture2D CompressRenderTextureWithMips(RenderTexture rt)
 {
-    // Generates and encodes mipmaps on the GPU. Android full chains use readback and upload.
+    // Generates and encodes the full mipmap chain in a single CommandBuffer
+    // with zero CPU readback (including Android Vulkan & OpenGLES3).
     var options = AstcCompressOptions.Default;
     options.BlockSize = BlockSize.ASTC_6x6;
     options.Quality = CompressQuality.Fast;
@@ -137,7 +138,7 @@ public void UpdateAtlasTile(CommandBuffer cmd, Texture tileSrc, Texture2D astcAt
 | Platform | CPU Native (`astc-encoder v5.7.1`) | GPU Compute Backend | Notes |
 | :--- | :--- | :--- | :--- |
 | **iOS** (12.0+) | ARM64 NEON static (`__Internal`) | Metal | `Plugins/iOS/libastcenc-neon-static.a` prebuilt; CI also builds Device+Simulator `astcenc.xcframework` |
-| **Android** (API 21+) | `arm64-v8a` (NEON) & `armeabi-v7a` (NONE) | Vulkan / GLES 3.1+ | `c++_static`, 16 KB page aligned, auto 32/64-bit dispatch |
+| **Android** (API 21+) | `arm64-v8a` (NEON) & `armeabi-v7a` (NONE) | Vulkan / GLES 3.1+ | `c++_static`, 16 KB page aligned, auto 32/64-bit dispatch; zero-readback GPU direct copy across `4x4`–`12x12` (incl. GLES3 pure-GPU ASTC scratch for unaligned edges & mip tails) |
 | **macOS** (11.0+) | Universal (`arm64` NEON + `x86_64` SSE4.1 + `x86_64h` AVX2) | Metal | Editor & Standalone |
 | **Windows x64** | **AVX2** + **SSE4.1** (runtime auto-dispatch) | D3D11 / D3D12 | Both DLLs prebuilt in `Plugins/x64/`, static `/MT` |
 | **Linux x64** | SSE4.1 (CI artifact / local build script) | Vulkan / OpenGL | Built by GitHub Actions or `.github/scripts/build-linux-astcenc.sh` |
@@ -146,6 +147,27 @@ public void UpdateAtlasTile(CommandBuffer cmd, Texture tileSrc, Texture2D astcAt
 ---
 
 ## Performance Benchmarks
+
+### Mobile Hardware Verification (Android — Xiaomi 14 / Adreno 750, Vulkan & OpenGLES3)
+
+Measured on device (Snapdragon 8 Gen 3 / Adreno 750, Android 15) using GPU Timestamp / `GL_EXT_disjoint_timer_query` across the standard 21-asset `1024×1024` corpus (18 LDR + 3 HDR; quality anchored to ARM `astcenc v5.7.1 -medium`, see [GPU Quality & Performance Standard](docs/benchmarks/ASTC_GPU_Quality_Performance_Standard.md)). All verified stages achieve **0 illegal blocks**, **strict tier monotonicity** (`Fast ≤ Medium ≤ Thorough`), **100% zero-readback texture delivery**, and **`max |Vulkan - GLES3| ≤ 0.0001 dB`**:
+
+| Block & Corpus (`1024×1024`) | Quality | Vulkan `Mip 0` / Full Mip (Throughput) | OpenGLES3 `Mip 0` / Full Mip (Throughput) | Quality vs. `astcenc -medium` | Real-Device Verification |
+| :--- | :--- | ---: | ---: | :--- | :--- |
+| **4×4 LDR** (18 assets) | `Fast` / `Med` / `Tho` | Full Mip `0.88–1.60` / `2.92–6.14` / `6.18–23.10 ms` | Full Mip `0.86–2.01` / `0.99–4.86` / `4.62–26.11 ms` | 100% Arm & Spark gates PASS | 108/108 Mip-0 (`Fast ≤ 1.30× Spark`), 54/54 Full Mip, 24/24 Tiled Streaming (`P95 ≤ 1.30 ms`) |
+| **4×4 HDR** (3 assets) | `Fast` | `0.49–0.99 ms` (`1059–2119 MP/s`) | `1.47–1.49 ms` (`703–714 MP/s`) | `ΔmPSNR -1.75 dB`, `P99 1.54×` | 18/18 PASS (`Med -0.97 dB`, `Tho -0.39 dB`; up to **2.9×** faster than baseline) |
+| **6×6 LDR** (18 assets) | `Fast` | `0.90` / `1.19 ms` (`1161 MP/s`) | `0.88` / `1.46 ms` (`1186 MP/s`) | `Min-Ch -1.64 dB`, `P99 1.15×` | 108/108 PASS, `max \|VK - GLES3\| = 0.0000 dB` |
+| **6×6 LDR** (18 assets) | `Medium` / `Thorough` | `2.81` / `3.12 ms` · `5.82` / `6.11 ms` | `2.81` / `3.38 ms` · `5.55` / `6.10 ms` | `Min-Ch -0.54` / `+0.11 dB` | Worst-case Mip-0: Med `4.77 / 4.37 ms`, Tho `17.15 / 15.79 ms` |
+| **6×6 HDR** (3 assets) | `Fast` | `0.73` / `1.01 ms` (`1439 MP/s`) | `1.40` / `2.00 ms` (`751 MP/s`) | `ΔmPSNR -2.00 dB`, `P99 1.52×` | 57/57 PASS, `max \|VK - GLES3\| = 0.0001 dB` |
+| **6×6 HDR** (3 assets) | `Medium` / `Thorough` | `4.17` / `4.34 ms` · `15.14` / `15.44 ms` | `4.78` / `5.59 ms` · `14.93` / `15.65 ms` | `ΔmPSNR -0.99` / `-0.40 dB` | `P99 1.21×` / `1.09×` |
+| **8×8 LDR + HDR** (21 assets) | `Fast` | `1.11` / `1.48 ms` (`945 MP/s`) | `1.36` / `1.73 ms` (`771 MP/s`) | `RGB -1.95 dB`, `HDR -2.30 dB`, `P99 1.46×` | 126 cases, 42/42 quality gates PASS, `max \|VK - GLES3\| = 0.0000 dB` |
+| **8×8 LDR + HDR** (21 assets) | `Medium` | `4.59` / `4.90 ms` (`228 MP/s`) | `4.63` / `4.95 ms` (`227 MP/s`) | `RGB -0.91 dB`, `HDR -1.30 dB`, `P99 1.27×` | Full 11-mip zero-readback on VK & GLES3 |
+| **8×8 LDR + HDR** (21 assets) | `Thorough` | `12.67` / `12.02 ms` (`83 MP/s`) | `13.83` / `14.17 ms` (`76 MP/s`) | `RGB -0.31 dB`, `HDR -0.61 dB`, `P99 1.03×` | `Normal -0.01° / -0.68°` vs `astcenc -medium` (8×8 HDR up to **16–50×** faster than generic shader) |
+| **5×5–12×12** GLES3 Mip Tail | All | Direct `CopyTexture` | **`0.08–0.20 ms`** (11 mips) | Bit-exact pure-GPU scratch copy | **13–28× faster** than legacy `2.24–2.62 ms` PBO upload stall |
+
+> Latency figures for `6×6` and `8×8` report corpus means of per-asset `P50` GPU timestamps (21 iterations after warmup); `4×4` reports full-corpus min–max `P50` ranges.
+
+### Automated CI Benchmarks (macOS Metal & Cross-Platform CPU)
 
 <!-- BENCHMARK_START -->
 Measured automatically via GitHub Actions on **`Apple Paravirtual device` (Metal) + `Apple M1 (Virtual)` (3 cores) / Unity `2021.3.6f1`** (Release Standalone Player, warmup + multi-iteration median):
@@ -195,6 +217,7 @@ Measured automatically via GitHub Actions on **`Apple Paravirtual device` (Metal
 ## Editor Tools & Samples
 
 - **Benchmark & Quality Inspector**: Open **Window → ASTC Encoder → Benchmark & Inspector** to compare CPU vs. GPU outputs side-by-side with decoded previews, amplified error heatmaps, PSNR / RMSE / Normal angular error, memory savings, and `.ktx` / `.astc` export.
+- **Shader & Feature Stripping**: Open **Window → ASTC Encoder → Shader & Feature Stripping** to manage `ASTC_STRIP_*` Scripting Define Symbols across Block Sizes (`4x4`–`12x12`), HDR, and Quality Tiers (`Fast` / `Medium` / `Thorough`), enforcing compile-time enum checks, runtime validation (`AstcStripConfig`), and build-time `IPreprocessComputeShaders` stripping.
 - **EditMode Tests**: Golden cross-decoding NUnit tests are included under `Aperture.Astcenc.Tests`.
 - **Sample Scene**: Open `Assets/Scenes/SampleScene.unity` (`Assets/Scripts/Sample.cs`) to switch `EncodeBackend` (`Auto` / `Gpu` / `Cpu`) directly in the Inspector.
 
@@ -204,7 +227,9 @@ Measured automatically via GitHub Actions on **`Apple Paravirtual device` (Metal
 
 - **[API Reference](docs/API.md)** — Full `Encoder`, `AstcContext`, `AstcCompressionQueue`, `AstcKtxContainer`, `AstcDiskCache`, `AstcRaw`, 24-format mapping table, and advanced code samples (zero-alloc raw pixels, KTX caching, `.astc` export).
 - **[Architecture & Implementation](docs/Architecture.md)** — Dataflow diagram, GPU Compute Shader internals, CPU context pooling & ISA dispatch, and GitHub Actions CI workflows.
-- **[Performance Benchmarks](docs/Benchmarks.md)** — Full hardware-verified GPU/CPU matrix and regression baseline (`docs/benchmarks/baseline.json`).
+- **[Performance Benchmarks](docs/Benchmarks.md)** — Full hardware-verified GPU/CPU matrix and CI benchmark history.
+- **[GPU Quality & Performance Standard](docs/benchmarks/ASTC_GPU_Quality_Performance_Standard.md)** — Acceptance standard, 21-asset corpus definition, and measurement protocol anchored to `astcenc v5.7.1 -medium` and `spark-unity`.
+- **[Optimization Retrospective (CN)](docs/Runtime-ASTC-Optimization-Retrospective-CN.md)** — Engineering deep dive into GPU ASTC compression, mobile register/occupancy tuning, and measurement methodology.
 - **[Multi-Platform CI & E2E Guide](docs/CI_E2E_GUIDE.md)** — Setup and execution guide for GameCI EditMode tests and 5-platform end-to-end builds.
 - **[Changelog](Assets/ASTC%20Encoder/CHANGELOG.md)** — Version release history for `com.aperture.astcenc`.
 

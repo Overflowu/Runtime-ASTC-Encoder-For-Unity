@@ -17,9 +17,9 @@
 ## 为什么选择 Runtime ASTC Encoder？
 
 - **运行时显存直降 75%–97%**：在端侧将下载的 UGC 图片、程序化贴图、捏脸头像或 `RenderTexture` 截图实时压为 ASTC（`4x4`–`12x12`），告别未压缩 RGBA32 显存膨胀。
-- **GPU 零回读管线**：支持非可读 `Texture2D` 与 `RenderTexture`。设备和各级 Mip 尺寸允许时，通过 `CommandBuffer.CopyTexture` 直拷至硬件 ASTC 纹理。Android 上只要有一级 Mip 不按块对齐（包括完整 Mip 链的尾级），2D 纹理就改走 GPU 回读后上传。
+- **全块尺寸 GPU 零回读管线（含 Android Vulkan & GLES3）**：支持非可读 `Texture2D` 与 `RenderTexture`，覆盖**全部 6 种块尺寸（`4x4`–`12x12`）**直接通过 `CommandBuffer.CopyTexture` 交付至硬件 ASTC 纹理；包括非整除分辨率（如 `5x5`/`6x6` 编码 `1024×1024`）及 Android Vulkan / OpenGLES3 完整 11 级 Mip 链（GLES3 采用纯 GPU 两步 `glCopyImageSubData` ASTC Scratch 拷贝，彻底消除 PBO 停顿与 CPU 回读）。
 - **双后端统一切换（`Auto` / `Gpu` / `Cpu`）**：默认 `EncodeBackend.Auto`，设备支持时优先走 GPU，不支持时无缝回退至带上下文池化的原生 CPU 编码器。
-- **开箱即用的生产配套**：内置帧预算优先级调度队列（`AstcCompressionQueue`）、标准 KTX v1 容器与原子磁盘缓存（`AstcKtxContainer` / `AstcDiskCache`）、零分配原始像素直压（`CompressRawPixelsInto`）以及 Editor 质检窗口。
+- **开箱即用的生产配套**：内置帧预算优先级调度队列（`AstcCompressionQueue`）与流式分块编码（`GpuStripHeight`）、CPU/GPU 统一 Shader 与特性裁剪（`ASTC_STRIP_*`）、标准 KTX v1 容器与原子磁盘缓存（`AstcKtxContainer` / `AstcDiskCache`）、零分配原始像素直压（`CompressRawPixelsInto`）以及 Editor 质检窗口。
 
 ---
 
@@ -29,9 +29,9 @@
 | :--- | :--- | :--- |
 | **最适用场景** | 实时 `RenderTexture`、虚拟纹理、动态图集更新、非可读贴图 | 离线级高画质压缩、后台线程 UGC 压缩、CPU 软件解码 |
 | **输入要求** | 任意 2D `Texture2D`（无需 `isReadable`）或非 MSAA `RenderTexture` | 可读 `Texture2D`（`isReadable == true`）或原始 `NativeArray<byte>` / `byte[]` |
-| **块尺寸与格式** | 全部 6 种（`4x4`–`12x12`），LDR / sRGB / Normal（`GGGR`）/ HDR（`CEM 11/14/15`） | 全部 6 种（`4x4`–`12x12`），24 种 `GraphicsFormat`（8/16-bit LDR、16/32-bit HDR、法线） |
-| **画质档位** | 实时 `Fast` → `Medium`（Dual-Plane + 端点重拟合）→ `Thorough`（2-Partition） | 完整 ARM `astc-encoder v5.7.1` 档位（`Fastest` ~ `Exhaustive`） |
-| **CPU 回读与并发** | `CopyTexture` **零回读**（需字节数据时走非阻塞 `AsyncGPUReadback`） | 后台线程池 / Unity Job System，静态接口自动池化复用 `AstcContext` |
+| **块尺寸与格式** | 全部 6 种（`4x4`–`12x12`），LDR / sRGB / Normal（`GGGR`）/ HDR（`CEM 7/11/14/15`）；`4x4`、`6x6`、`8x8`（LDR & HDR）配备专用微核管线与融合 Mip Atlas | 全部 6 种（`4x4`–`12x12`），24 种 `GraphicsFormat`（8/16-bit LDR、16/32-bit HDR、法线） |
+| **画质档位** | 实时 `Fast` → `Medium`（Dual-Plane + 端点重拟合）→ `Thorough`（2-Partition），对齐 `astcenc v5.7.1 -medium` 验收标准且 0 非法块 | 完整 ARM `astc-encoder v5.7.1` 档位（`Fastest` ~ `Exhaustive`） |
+| **CPU 回读与并发** | `CopyTexture` + Android GLES3 纯 GPU ASTC Scratch **全程零回读**（仅在显式请求字节数据时走非阻塞 `AsyncGPUReadback`） | 后台线程池 / Unity Job System，静态接口自动池化复用 `AstcContext` |
 | **GPU 依赖** | Compute Shader + `R32G32B32A32_UInt` UAV | 无（凡提供原生库的平台均可运行） |
 
 ---
@@ -102,7 +102,7 @@ public async Task<Texture2D> CompressAsync(Texture source)
 }
 ```
 
-> 若存在大批量运行时流式加载，推荐使用 `AstcCompressionQueue`，支持 `MaxGpuTexelsPerFrame` 每帧像素预算、`MaxConcurrentCpuTasks` 并发上限、优先级调度与单帧单条 `CommandBuffer` GPU 合批。
+> 若存在大批量运行时流式加载，推荐使用 `AstcCompressionQueue`，支持 `MaxGpuTexelsPerFrame` 每帧像素预算、`GpuStripHeight` 分条流式编码、`MaxConcurrentCpuTasks` 并发上限、优先级调度与单帧单条 `CommandBuffer` GPU 合批。
 
 ### 3. GPU 零回读压缩 + Mipmap 生成 / `CommandBuffer` 图集更新
 
@@ -113,7 +113,7 @@ using UnityEngine.Rendering;
 
 public Texture2D CompressRenderTextureWithMips(RenderTexture rt)
 {
-    // 单条 CommandBuffer 内完成 GPU Mipmap 生成 + 全级 ASTC 编码（全程零 CPU 回读）
+    // 单条 CommandBuffer 内完成 GPU Mipmap 生成 + 全级 ASTC 编码（含 Android Vulkan / GLES3 完整 Mip 链，全程零 CPU 回读）
     var options = AstcCompressOptions.Default;
     options.BlockSize = BlockSize.ASTC_6x6;
     options.Quality = CompressQuality.Fast;
@@ -137,7 +137,7 @@ public void UpdateAtlasTile(CommandBuffer cmd, Texture tileSrc, Texture2D astcAt
 | 平台 | CPU 原生后端（`astc-encoder v5.7.1`） | GPU Compute 后端 | 说明 |
 | :--- | :--- | :--- | :--- |
 | **iOS**（12.0+） | ARM64 NEON 静态库（`__Internal`） | Metal | 已内置 `Plugins/iOS/libastcenc-neon-static.a`；CI 同步产出真机+模拟器 `astcenc.xcframework` |
-| **Android**（API 21+） | `arm64-v8a`（NEON）与 `armeabi-v7a`（NONE） | Vulkan / GLES 3.1+ | `c++_static`、16 KB 页对齐、运行时自动 32/64 位分派 |
+| **Android**（API 21+） | `arm64-v8a`（NEON）与 `armeabi-v7a`（NONE） | Vulkan / GLES 3.1+ | `c++_static`、16 KB 页对齐、运行时自动 32/64 位分派；`4x4`–`12x12` 全块尺寸 GPU 零回读直拷（含 GLES3 纯 GPU ASTC Scratch 边缘/尾级传输） |
 | **macOS**（11.0+） | Universal（`arm64` NEON + `x86_64` SSE4.1 + `x86_64h` AVX2） | Metal | Editor & Standalone |
 | **Windows x64** | **AVX2** + **SSE4.1**（运行时自动分派） | D3D11 / D3D12 | 双 DLL 已内置于 `Plugins/x64/`，静态 `/MT` 运行时 |
 | **Linux x64** | SSE4.1（CI 产物 / 本地构建脚本） | Vulkan / OpenGL | 由 GitHub Actions 或 `.github/scripts/build-linux-astcenc.sh` 构建 |
@@ -146,6 +146,27 @@ public void UpdateAtlasTile(CommandBuffer cmd, Texture tileSrc, Texture2D astcAt
 ---
 
 ## 性能基准测试
+
+### 移动端真机实测（Android — 小米 14 / Adreno 750，Vulkan & OpenGLES3）
+
+以下数据在小米 14（Snapdragon 8 Gen 3 / Adreno 750，Android 15）上通过 GPU Timestamp / `GL_EXT_disjoint_timer_query` 实测，覆盖标准 21 张 `1024×1024` 语料（18 张 LDR + 3 张 HDR，画质以 ARM `astcenc v5.7.1 -medium` 为锚点，详见 [GPU 质量与性能验收标准](docs/benchmarks/ASTC_GPU_Quality_Performance_Standard.md)）。全部已验收阶段满足 **0 非法块**、**严格档位单调**（`Fast ≤ Medium ≤ Thorough`）、**100% 零回读纹理交付**以及 **`max |Vulkan - GLES3| ≤ 0.0001 dB`**：
+
+| 块尺寸与语料（`1024×1024`） | 质量档位 | Vulkan `Mip 0` / 全 Mip 链（吞吐） | OpenGLES3 `Mip 0` / 全 Mip 链（吞吐） | 相对 `astcenc -medium` 画质 | 真机验收结果 |
+| :--- | :--- | ---: | ---: | :--- | :--- |
+| **4×4 LDR**（18 图） | `Fast` / `Med` / `Tho` | 全 Mip `0.88–1.60` / `2.92–6.14` / `6.18–23.10 ms` | 全 Mip `0.86–2.01` / `0.99–4.86` / `4.62–26.11 ms` | Arm & Spark 画质门禁 100% PASS | 108/108 Mip-0（`Fast ≤ 1.30× Spark`）、54/54 全 Mip、24/24 流式分块（`P95 ≤ 1.30 ms`） |
+| **4×4 HDR**（3 图） | `Fast` | `0.49–0.99 ms`（`1059–2119 MP/s`） | `1.47–1.49 ms`（`703–714 MP/s`） | `ΔmPSNR -1.75 dB`，`P99 1.54×` | 18/18 PASS（`Med -0.97 dB`，`Tho -0.39 dB`；较基线最高提速 **2.9×**） |
+| **6×6 LDR**（18 图） | `Fast` | `0.90` / `1.19 ms`（`1161 MP/s`） | `0.88` / `1.46 ms`（`1186 MP/s`） | `Min-Ch -1.64 dB`，`P99 1.15×` | 108/108 PASS，`max \|VK - GLES3\| = 0.0000 dB` |
+| **6×6 LDR**（18 图） | `Medium` / `Thorough` | `2.81` / `3.12 ms` · `5.82` / `6.11 ms` | `2.81` / `3.38 ms` · `5.55` / `6.10 ms` | `Min-Ch -0.54` / `+0.11 dB` | 最差 Mip-0：Med `4.77 / 4.37 ms`，Tho `17.15 / 15.79 ms` |
+| **6×6 HDR**（3 图） | `Fast` | `0.73` / `1.01 ms`（`1439 MP/s`） | `1.40` / `2.00 ms`（`751 MP/s`） | `ΔmPSNR -2.00 dB`，`P99 1.52×` | 57/57 PASS，`max \|VK - GLES3\| = 0.0001 dB` |
+| **6×6 HDR**（3 图） | `Medium` / `Thorough` | `4.17` / `4.34 ms` · `15.14` / `15.44 ms` | `4.78` / `5.59 ms` · `14.93` / `15.65 ms` | `ΔmPSNR -0.99` / `-0.40 dB` | `P99 1.21×` / `1.09×` |
+| **8×8 LDR + HDR**（21 图） | `Fast` | `1.11` / `1.48 ms`（`945 MP/s`） | `1.36` / `1.73 ms`（`771 MP/s`） | `RGB -1.95 dB`，`HDR -2.30 dB`，`P99 1.46×` | 126 用例、42/42 画质门禁 PASS，`max \|VK - GLES3\| = 0.0000 dB` |
+| **8×8 LDR + HDR**（21 图） | `Medium` | `4.59` / `4.90 ms`（`228 MP/s`） | `4.63` / `4.95 ms`（`227 MP/s`） | `RGB -0.91 dB`，`HDR -1.30 dB`，`P99 1.27×` | VK / GLES3 全 11 级 Mip 零回读 |
+| **8×8 LDR + HDR**（21 图） | `Thorough` | `12.67` / `12.02 ms`（`83 MP/s`） | `13.83` / `14.17 ms`（`76 MP/s`） | `RGB -0.31 dB`，`HDR -0.61 dB`，`P99 1.03×` | 法线误差 `-0.01° / -0.68°`（8×8 HDR 较通用核提速 **16–50×**） |
+| **5×5–12×12** GLES3 Mip 尾级 | 全档位 | 直接 `CopyTexture` | **`0.08–0.20 ms`**（11 级 Mip） | 纯 GPU ASTC Scratch 逐比特直拷 | 较原 `2.24–2.62 ms` PBO 上传停顿**提速 13–28×** |
+
+> `6×6` 与 `8×8` 耗时为语料各图 `P50` GPU 时间戳的均值（预热后 21 轮采样）；`4×4` 展示全语料 `P50` 最小–最大区间。
+
+### CI 自动化基准测试（macOS Metal 与跨平台 CPU）
 
 <!-- BENCHMARK_START -->
 以下数据由 GitHub Actions 在 **`Apple Paravirtual device`（Metal）+ `Apple M1 (Virtual)`（3 核） / Unity `2021.3.6f1`** 上自动实测生成（无 Editor 开销的 Standalone Player，预热 + 多次采样中位数）：
@@ -195,6 +216,7 @@ public void UpdateAtlasTile(CommandBuffer cmd, Texture tileSrc, Texture2D astcAt
 ## Editor 工具与示例
 
 - **可视化对比与质检窗口**：打开 **Window → ASTC Encoder → Benchmark & Inspector**，同屏对比 CPU 与 GPU 解码结果、放大误差热力图、PSNR / RMSE / 法线角度误差与显存节省率，并支持导出 `.ktx` / `.astc`。
+- **Shader 与特性裁剪窗口**：打开 **Window → ASTC Encoder → Shader & Feature Stripping**，可视化管理 `ASTC_STRIP_*` 宏定义（覆盖块尺寸 `4x4`–`12x12`、HDR 与画质档位 `Fast` / `Medium` / `Thorough`），统一控制 C# 编译期枚举检查、运行时校验（`AstcStripConfig`）与构建期 `IPreprocessComputeShaders` 变体裁剪。
 - **单元测试**：内置 EditMode 交叉解码黄金测试套件（`Aperture.Astcenc.Tests`）。
 - **示例场景**：打开 `Assets/Scenes/SampleScene.unity`（`Assets/Scripts/Sample.cs`），可直接在 Inspector 中切换 `EncodeBackend`（`Auto` / `Gpu` / `Cpu`）。
 
@@ -204,7 +226,9 @@ public void UpdateAtlasTile(CommandBuffer cmd, Texture tileSrc, Texture2D astcAt
 
 - **[完整 API 参考（docs/API.md）](docs/API.md)** — `Encoder`、`AstcContext`、`AstcCompressionQueue`、`AstcKtxContainer`、`AstcDiskCache`、`AstcRaw`、24 种输入格式映射表，以及零分配原始像素直压、KTX 磁盘缓存、`.astc` 导出示例。
 - **[架构与实现细节（docs/Architecture.md）](docs/Architecture.md)** — 数据流架构图、GPU Compute Shader 算法与寄存器优化、CPU 上下文池化与指令集分派，以及 GitHub Actions CI 流水线。
-- **[完整性能基准报告（docs/Benchmarks.md）](docs/Benchmarks.md)** — 全矩阵 GPU/CPU 硬件实测数据与回归基线（`docs/benchmarks/baseline.json`）。
+- **[完整性能基准报告（docs/Benchmarks.md）](docs/Benchmarks.md)** — 全矩阵 GPU/CPU 硬件实测数据与 CI 基准历史。
+- **[GPU 质量与性能验收标准（docs/benchmarks/ASTC_GPU_Quality_Performance_Standard.md）](docs/benchmarks/ASTC_GPU_Quality_Performance_Standard.md)** — 基于 `astcenc v5.7.1 -medium` 与 `spark-unity` 的 21 图标准语料、画质/性能门禁与公平测量规程。
+- **[优化工程复盘（docs/Runtime-ASTC-Optimization-Retrospective-CN.md）](docs/Runtime-ASTC-Optimization-Retrospective-CN.md)** — 移动 GPU ASTC 编码器优化方法、寄存器/占用率调优与真机测量实践。
 - **[多平台 CI 与端到端测试指南（docs/CI_E2E_GUIDE.md）](docs/CI_E2E_GUIDE.md)** — GameCI EditMode 单元测试与 5 平台端到端构建配置说明。
 - **[更新日志（CHANGELOG.md）](Assets/ASTC%20Encoder/CHANGELOG.md)** — `com.aperture.astcenc` 版本变更记录。
 
