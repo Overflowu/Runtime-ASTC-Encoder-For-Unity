@@ -30,7 +30,7 @@ A production-ready **runtime ASTC texture compression package** for Unity (`com.
 | **Best For** | Real-time `RenderTexture`, virtual textures, dynamic atlases, non-readable textures | Offline-grade quality, background UGC compression, software ASTC decompression |
 | **Input Requirements** | Any 2D `Texture2D` (no `isReadable` needed) or non-MSAA `RenderTexture` | Readable `Texture2D` (`isReadable == true`) or raw `NativeArray<byte>` / `byte[]` |
 | **Block Sizes & Formats** | All 6 (`4x4`–`12x12`), LDR / sRGB / Normal (`GGGR`) / HDR (`CEM 7/11/14/15`); dedicated micro-kernel pipelines + fused mip atlases for `4x4`, `6x6`, `8x8` (LDR & HDR) | All 6 (`4x4`–`12x12`), 24 `GraphicsFormat`s (8/16-bit LDR, 16/32-bit HDR, Normal) |
-| **Quality Range** | Real-time `Fast` → `Medium` (Dual-Plane + refit) → `Thorough` (2-Partition), calibrated against `astcenc v5.7.1 -medium` with 0 illegal blocks | Full ARM `astc-encoder v5.7.1` range (`Fastest` ~ `Exhaustive`) |
+| **Quality Range** | Real-time `Fast` → `Medium` (Dual-Plane + refit) → `Thorough` (2-Partition); 0 illegal blocks, strict tier monotonicity, Vulkan/GLES3 parity | Full ARM `astc-encoder v5.7.1` range (`Fastest` ~ `Exhaustive`) |
 | **CPU Readback** | **Zero readback** via `CopyTexture` & pure-GPU Android GLES3 ASTC scratch copy (non-blocking `AsyncGPUReadback` only when raw bytes are requested) | Runs on worker threads / Unity Job System with pooled `AstcContext` |
 | **GPU Requirement** | Compute Shaders + `R32G32B32A32_UInt` UAV | None (works everywhere native binaries are present) |
 
@@ -148,24 +148,37 @@ public void UpdateAtlasTile(CommandBuffer cmd, Texture tileSrc, Texture2D astcAt
 
 ## Performance Benchmarks
 
-### Mobile Hardware Verification (Android — Xiaomi 14 / Adreno 750, Vulkan & OpenGLES3)
+### Real-Device Mobile GPU Benchmarks (Android — Xiaomi 14 / Adreno 750)
 
-Measured on device (Snapdragon 8 Gen 3 / Adreno 750, Android 15) using GPU Timestamp / `GL_EXT_disjoint_timer_query` across the standard 21-asset `1024×1024` corpus (18 LDR + 3 HDR; quality anchored to ARM `astcenc v5.7.1 -medium`, see [GPU Quality & Performance Standard](docs/benchmarks/ASTC_GPU_Quality_Performance_Standard.md)). All verified stages achieve **0 illegal blocks**, **strict tier monotonicity** (`Fast ≤ Medium ≤ Thorough`), **100% zero-readback texture delivery**, and **`max |Vulkan - GLES3| ≤ 0.0001 dB`**:
+Measured directly on **Xiaomi 14 (Snapdragon 8 Gen 3 / Adreno 750, Android 15)** using hardware GPU Timestamps (Vulkan) and `GL_EXT_disjoint_timer_query` (OpenGLES3) across a 21-asset `1024×1024` test corpus (18 LDR assets covering UI, gradients, alpha, normal maps, ORM/PBR, and natural photos + 3 HDR assets, 21 measured runs after warmup):
 
-| Block & Corpus (`1024×1024`) | Quality | Vulkan `Mip 0` / Full Mip (Throughput) | OpenGLES3 `Mip 0` / Full Mip (Throughput) | Quality vs. `astcenc -medium` | Real-Device Verification |
-| :--- | :--- | ---: | ---: | :--- | :--- |
-| **4×4 LDR** (18 assets) | `Fast` / `Med` / `Tho` | Full Mip `0.88–1.60` / `2.92–6.14` / `6.18–23.10 ms` | Full Mip `0.86–2.01` / `0.99–4.86` / `4.62–26.11 ms` | 100% Arm & Spark gates PASS | 108/108 Mip-0 (`Fast ≤ 1.30× Spark`), 54/54 Full Mip, 24/24 Tiled Streaming (`P95 ≤ 1.30 ms`) |
-| **4×4 HDR** (3 assets) | `Fast` | `0.49–0.99 ms` (`1059–2119 MP/s`) | `1.47–1.49 ms` (`703–714 MP/s`) | `ΔmPSNR -1.75 dB`, `P99 1.54×` | 18/18 PASS (`Med -0.97 dB`, `Tho -0.39 dB`; up to **2.9×** faster than baseline) |
-| **6×6 LDR** (18 assets) | `Fast` | `0.90` / `1.19 ms` (`1161 MP/s`) | `0.88` / `1.46 ms` (`1186 MP/s`) | `Min-Ch -1.64 dB`, `P99 1.15×` | 108/108 PASS, `max \|VK - GLES3\| = 0.0000 dB` |
-| **6×6 LDR** (18 assets) | `Medium` / `Thorough` | `2.81` / `3.12 ms` · `5.82` / `6.11 ms` | `2.81` / `3.38 ms` · `5.55` / `6.10 ms` | `Min-Ch -0.54` / `+0.11 dB` | Worst-case Mip-0: Med `4.77 / 4.37 ms`, Tho `17.15 / 15.79 ms` |
-| **6×6 HDR** (3 assets) | `Fast` | `0.73` / `1.01 ms` (`1439 MP/s`) | `1.40` / `2.00 ms` (`751 MP/s`) | `ΔmPSNR -2.00 dB`, `P99 1.52×` | 57/57 PASS, `max \|VK - GLES3\| = 0.0001 dB` |
-| **6×6 HDR** (3 assets) | `Medium` / `Thorough` | `4.17` / `4.34 ms` · `15.14` / `15.44 ms` | `4.78` / `5.59 ms` · `14.93` / `15.65 ms` | `ΔmPSNR -0.99` / `-0.40 dB` | `P99 1.21×` / `1.09×` |
-| **8×8 LDR + HDR** (21 assets) | `Fast` | `1.11` / `1.48 ms` (`945 MP/s`) | `1.36` / `1.73 ms` (`771 MP/s`) | `RGB -1.95 dB`, `HDR -2.30 dB`, `P99 1.46×` | 126 cases, 42/42 quality gates PASS, `max \|VK - GLES3\| = 0.0000 dB` |
-| **8×8 LDR + HDR** (21 assets) | `Medium` | `4.59` / `4.90 ms` (`228 MP/s`) | `4.63` / `4.95 ms` (`227 MP/s`) | `RGB -0.91 dB`, `HDR -1.30 dB`, `P99 1.27×` | Full 11-mip zero-readback on VK & GLES3 |
-| **8×8 LDR + HDR** (21 assets) | `Thorough` | `12.67` / `12.02 ms` (`83 MP/s`) | `13.83` / `14.17 ms` (`76 MP/s`) | `RGB -0.31 dB`, `HDR -0.61 dB`, `P99 1.03×` | `Normal -0.01° / -0.68°` vs `astcenc -medium` (8×8 HDR up to **16–50×** faster than generic shader) |
-| **5×5–12×12** GLES3 Mip Tail | All | Direct `CopyTexture` | **`0.08–0.20 ms`** (11 mips) | Bit-exact pure-GPU scratch copy | **13–28× faster** than legacy `2.24–2.62 ms` PBO upload stall |
+- **Sub-Millisecond `1024×1024` Real-Time Encoding**: `0.65–1.19 ms` (`883–1,625 MP/s`) on Vulkan and `0.88–1.49 ms` (`703–1,186 MP/s`) on OpenGLES3 at `Fast` quality.
+- **Full 11-Mip Chain in 1–2 ms (Zero CPU Readback)**: GPU mipmap generation + full 11-level ASTC encoding + direct hardware texture delivery completes in `0.85–1.60 ms` (Vulkan) / `0.86–2.01 ms` (OpenGLES3) at `Fast` quality.
+- **Verified Correctness & Cross-API Parity**: **0 illegal blocks**, strict tier monotonicity (`Fast ≤ Medium ≤ Thorough`), **100% zero-readback texture delivery**, and **`max |Vulkan - OpenGLES3| ≤ 0.0001 dB`**.
 
-> Latency figures for `6×6` and `8×8` report corpus means of per-asset `P50` GPU timestamps (21 iterations after warmup); `4×4` reports full-corpus min–max `P50` ranges.
+| Block & Format (`1024×1024`) | Quality | Vulkan `Mip 0` / Full Mip | Vulkan Throughput | GLES3 `Mip 0` / Full Mip | GLES3 Throughput | Measured Quality (Corpus Mean) | VRAM Saved |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- | ---: |
+| **ASTC 4×4** LDR (18 assets) | `Fast` | Full Mip `0.88–1.60 ms` | — | Full Mip `0.86–2.01 ms` | — | Full 11-mip zero-readback | -75.0% |
+| **ASTC 4×4** LDR (18 assets) | `Medium` / `Thorough` | Full Mip `2.92–6.14` / `6.18–23.10 ms` | — | Full Mip `0.99–4.86` / `4.62–26.11 ms` | — | Full 11-mip zero-readback | -75.0% |
+| **ASTC 4×4** HDR (3 assets) | `Fast` | `0.49–0.99 ms` | `1,059–2,119 MP/s` | `1.47–1.49 ms` | `703–714 MP/s` | 0 non-finite pixels, 0 illegal blocks | -75.0% |
+| **ASTC 6×6** LDR (18 assets) | `Fast` | `0.90` / `1.19 ms` | **`1,161 MP/s`** | `0.88` / `1.46 ms` | **`1,186 MP/s`** | `45.9 dB` PSNR · `0.9806` SSIM · `0.91°` Normal | -88.8% |
+| **ASTC 6×6** LDR (18 assets) | `Medium` | `2.81` / `3.12 ms` | `373 MP/s` | `2.81` / `3.38 ms` | `373 MP/s` | `48.0 dB` PSNR · `0.9868` SSIM · `0.64°` Normal | -88.8% |
+| **ASTC 6×6** LDR (18 assets) | `Thorough` | `5.82` / `6.11 ms` | `180 MP/s` | `5.55` / `6.10 ms` | `189 MP/s` | `48.7 dB` PSNR · `0.9896` SSIM · `0.62°` Normal | -88.8% |
+| **ASTC 6×6** HDR (3 assets) | `Fast` | `0.73` / `1.01 ms` | **`1,439 MP/s`** | `1.40` / `2.00 ms` | `751 MP/s` | `46.9 dB` mPSNR | -88.8% |
+| **ASTC 6×6** HDR (3 assets) | `Medium` | `4.17` / `4.34 ms` | `252 MP/s` | `4.78` / `5.59 ms` | `219 MP/s` | `47.9 dB` mPSNR | -88.8% |
+| **ASTC 6×6** HDR (3 assets) | `Thorough` | `15.14` / `15.44 ms` | `69 MP/s` | `14.93` / `15.65 ms` | `70 MP/s` | `48.5 dB` mPSNR | -88.8% |
+| **ASTC 8×8** LDR (18 assets) | `Fast` | `1.19` / `1.58 ms` | `883 MP/s` | `1.38` / `1.71 ms` | `760 MP/s` | `42.5 dB` PSNR · `0.9629` SSIM · `1.70°` Normal | -93.8% |
+| **ASTC 8×8** LDR (18 assets) | `Medium` | `4.87` / `5.21 ms` | `215 MP/s` | `4.81` / `5.15 ms` | `218 MP/s` | `44.0 dB` PSNR · `0.9696` SSIM · `1.26°` Normal | -93.8% |
+| **ASTC 8×8** LDR (18 assets) | `Thorough` | `12.48` / `11.70 ms` | `84 MP/s` | `13.62` / `13.98 ms` | `77 MP/s` | `44.7 dB` PSNR · `0.9737` SSIM · `1.19°` Normal | -93.8% |
+| **ASTC 8×8** HDR (3 assets) | `Fast` | `0.65` / `0.85 ms` | **`1,625 MP/s`** | `1.24` / `1.83 ms` | `842 MP/s` | `43.9 dB` mPSNR | -93.8% |
+| **ASTC 8×8** HDR (3 assets) | `Medium` | `2.93` / `3.03 ms` | `358 MP/s` | `3.57` / `3.74 ms` | `294 MP/s` | `44.9 dB` mPSNR | -93.8% |
+| **ASTC 8×8** HDR (3 assets) | `Thorough` | `13.85` / `13.98 ms` | `76 MP/s` | `15.13` / `15.30 ms` | `69 MP/s` | `45.6 dB` mPSNR | -93.8% |
+
+**Additional Real-Device Pipeline Measurements**:
+- **Frame-Budgeted Tiled Streaming (`4×4`, `GpuStripHeight = 32`)**: Per-frame GPU cost stays within **`0.18–1.30 ms` (P95)** across Fast / Medium / Thorough on both Vulkan and OpenGLES3, producing byte-identical output to untiled encoding.
+- **Pure-GPU GLES3 Mip-Tail Transfer (`5×5`–`12×12`)**: Non-block-aligned 11-mip edge and tail delivery completes in **`0.08–0.20 ms`** via two-step `glCopyImageSubData` ASTC scratch copy (down from `2.24–2.62 ms` with PBO upload, **13–28× faster**).
+
+> `6×6` and `8×8` latencies report the corpus mean of per-asset `P50` GPU timestamps; `4×4` reports the full-corpus min–max `P50` range. `6×6` LDR PSNR mean is computed over the 16 finite-PSNR assets (2 UI assets achieve lossless `∞ dB` reconstruction).
 
 ### Automated CI Benchmarks (macOS Metal & Cross-Platform CPU)
 
@@ -228,7 +241,7 @@ Measured automatically via GitHub Actions on **`Apple Paravirtual device` (Metal
 - **[API Reference](docs/API.md)** — Full `Encoder`, `AstcContext`, `AstcCompressionQueue`, `AstcKtxContainer`, `AstcDiskCache`, `AstcRaw`, 24-format mapping table, and advanced code samples (zero-alloc raw pixels, KTX caching, `.astc` export).
 - **[Architecture & Implementation](docs/Architecture.md)** — Dataflow diagram, GPU Compute Shader internals, CPU context pooling & ISA dispatch, and GitHub Actions CI workflows.
 - **[Performance Benchmarks](docs/Benchmarks.md)** — Full hardware-verified GPU/CPU matrix and CI benchmark history.
-- **[GPU Quality & Performance Standard](docs/benchmarks/ASTC_GPU_Quality_Performance_Standard.md)** — Acceptance standard, 21-asset corpus definition, and measurement protocol anchored to `astcenc v5.7.1 -medium` and `spark-unity`.
+- **[GPU Quality & Performance Standard](docs/benchmarks/ASTC_GPU_Quality_Performance_Standard.md)** — Acceptance standard, 21-asset corpus definition, and GPU timestamp measurement protocol.
 - **[Optimization Retrospective (CN)](docs/Runtime-ASTC-Optimization-Retrospective-CN.md)** — Engineering deep dive into GPU ASTC compression, mobile register/occupancy tuning, and measurement methodology.
 - **[Multi-Platform CI & E2E Guide](docs/CI_E2E_GUIDE.md)** — Setup and execution guide for GameCI EditMode tests and 5-platform end-to-end builds.
 - **[Changelog](Assets/ASTC%20Encoder/CHANGELOG.md)** — Version release history for `com.aperture.astcenc`.
