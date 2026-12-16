@@ -5,7 +5,7 @@
 [![Verify Shaders & Metadata](https://github.com/Overflowu/Runtime-ASTC-Encoder-For-Unity/actions/workflows/verify-shaders-and-code.yml/badge.svg)](https://github.com/Overflowu/Runtime-ASTC-Encoder-For-Unity/actions/workflows/verify-shaders-and-code.yml)
 [![Unity Multi-Platform E2E](https://github.com/Overflowu/Runtime-ASTC-Encoder-For-Unity/actions/workflows/unity-multiplatform-e2e.yml/badge.svg)](https://github.com/Overflowu/Runtime-ASTC-Encoder-For-Unity/actions/workflows/unity-multiplatform-e2e.yml)
 [![Build Native Plugins](https://github.com/Overflowu/Runtime-ASTC-Encoder-For-Unity/actions/workflows/build-native-plugins.yml/badge.svg)](https://github.com/Overflowu/Runtime-ASTC-Encoder-For-Unity/actions/workflows/build-native-plugins.yml)
-![Unity 2021.3+](https://img.shields.io/badge/Unity-2021.3%2B-black?logo=unity)
+![Unity 2022.3+](https://img.shields.io/badge/Unity-2022.3%2B-black?logo=unity)
 ![UPM v2.3.2](https://img.shields.io/badge/UPM-v2.3.2-blue)
 ![astc-encoder v5.7.1](https://img.shields.io/badge/astc--encoder-v5.7.1-informational)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](Assets/ASTC%20Encoder/LICENSE.md)
@@ -38,7 +38,7 @@
 
 ## 安装
 
-> **环境要求**：Unity **2021.3+**，且需启用 **Git LFS**（预编译原生库由 LFS 管理）。
+> **环境要求**：Unity **2022.3+**，且需启用 **Git LFS**（预编译原生库由 LFS 管理）。
 
 ### 方式一：Unity Package Manager（推荐）
 
