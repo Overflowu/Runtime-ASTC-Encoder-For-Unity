@@ -126,6 +126,38 @@ jobs:
         with:
           lfs: true
 
+      - name: Sanitize Tuanjie-only project metadata for GameCI Unity
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+
+          unity_ver = os.environ["UNITY_VERSION"]
+
+          # Strip Tuanjie-only builtin module (e.g. com.unity.modules.infinity) if present
+          for path in ("Packages/manifest.json", "Packages/packages-lock.json"):
+              if not os.path.exists(path):
+                  continue
+              with open(path, "r", encoding="utf-8") as f:
+                  data = json.load(f)
+              deps = data.get("dependencies")
+              if isinstance(deps, dict) and "com.unity.modules.infinity" in deps:
+                  del deps["com.unity.modules.infinity"]
+                  with open(path, "w", encoding="utf-8") as f:
+                      json.dump(data, f, indent=2)
+                      f.write("\n")
+                  print(f"Removed com.unity.modules.infinity from {path}")
+
+          # Normalize Tuanjie 't' editor version so international Unity doesn't warn/fail parsing
+          ver_path = "ProjectSettings/ProjectVersion.txt"
+          if os.path.exists(ver_path):
+              with open(ver_path, "r", encoding="utf-8") as f:
+                  txt = f.read()
+              if re.search(r"m_EditorVersion:\s*\d+\.\d+\.\d+t\d+", txt) or "m_TuanjieEditorVersion:" in txt:
+                  with open(ver_path, "w", encoding="utf-8") as f:
+                      f.write(f"m_EditorVersion: {unity_ver}\n")
+                  print(f"Normalized {ver_path} to {unity_ver}")
+          PY
+
       - name: Cache Unity Library
         uses: actions/cache@v4
         with:
@@ -217,7 +249,7 @@ jobs:
 
   publish-benchmark-report:
     name: Aggregate Benchmarks, Regression Diff & Sync Docs
-    needs: [native-cpu-bench, unity-metal-gpu-bench]
+    needs: [check-unity-license, native-cpu-bench, unity-metal-gpu-bench]
     if: always() && (needs.native-cpu-bench.result == 'success' || needs.unity-metal-gpu-bench.result == 'success')
     runs-on: ubuntu-latest
     steps:
@@ -270,7 +302,7 @@ jobs:
           retention-days: 30
 
       - name: Commit updated READMEs and baseline (when commit_results == true)
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.commit_results == true }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.commit_results == true && (needs.check-unity-license.outputs.has_license != 'true' || needs.unity-metal-gpu-bench.result == 'success') }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
