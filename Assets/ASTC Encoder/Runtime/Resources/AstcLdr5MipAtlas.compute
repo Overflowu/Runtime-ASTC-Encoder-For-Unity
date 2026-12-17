@@ -1,0 +1,294 @@
+#pragma only_renderers vulkan gles3
+#pragma use_dxc
+#pragma kernel FiveMipEncode1To4_Rgba_Srgb       F5M_BIG=1 ASTC5_SRGB=1
+#pragma kernel FiveMipEncode1To4_Rgba_Lin        F5M_BIG=1
+#pragma kernel FiveMipEncode1To4_Rgba_Srgb_Tail  F5M_BIG=1 ASTC5_SRGB=1 F5M_TAIL=1
+#pragma kernel FiveMipEncode1To4_Rgba_Lin_Tail   F5M_BIG=1 F5M_TAIL=1
+#pragma kernel FiveMipEncode1To4_Norm            F5M_BIG=1 F5M_NORM=1
+#pragma kernel FiveMipEncode1To4_Norm_Tail       F5M_BIG=1 F5M_NORM=1 F5M_TAIL=1
+#pragma kernel FiveMipEncode5To10_Rgba           F5M_SMALL=1
+#pragma kernel FiveMipEncode5To10_Norm           F5M_SMALL=1 F5M_NORM=1
+
+#include "../Gpu/Shaders/AstcGpuFiveTile.hlsl"
+
+#if defined(F5M_TAIL)
+RWTexture2D<uint4> _FiveMipBlockAtlas;
+RWStructuredBuffer<uint4> _FiveMipTailBlocks;
+#else
+#if defined(F5M_BIG)
+RWTexture2D<uint4> _FiveMipBlk1;
+RWTexture2D<uint4> _FiveMipBlk2;
+RWTexture2D<uint4> _FiveMipBlk3;
+RWTexture2D<uint4> _FiveMipBlk4;
+#else
+RWTexture2D<uint4> _FiveMipBlk5;
+RWTexture2D<uint4> _FiveMipBlk6;
+RWTexture2D<uint4> _FiveMipBlk7;
+RWTexture2D<uint4> _FiveMipBlk8;
+RWTexture2D<uint4> _FiveMipBlk9;
+RWTexture2D<uint4> _FiveMipBlk10;
+#endif
+#endif
+
+uint SampleMipPx5(uint x, uint y, float scale, uint isSrgb, uint isNorm)
+{
+    float2 uv = (float2(x, y) * scale + 0.5 * scale) * (1.0 / 1024.0);
+    if (isNorm != 0u)
+    {
+        float2 rg = saturate(_AstcSourceTex.SampleLevel(sampler_LinearClamp, uv, 0.0).rg);
+        uint2 rgi = (uint2)floor(rg * 255.0 + 0.5);
+        return (rgi.y & 255u) | ((rgi.x & 255u) << 8u); // .x = L (G), .y = A (R)
+    }
+    float4 c = saturate(_AstcSourceTex.SampleLevel(sampler_LinearClamp, uv, 0.0));
+    if (isSrgb != 0u)
+    {
+        float3 sq = sqrt(max(c.rgb, 0.0));
+        float3 q  = sqrt(sq);
+        float3 nl = (-0.12917134 * q + 0.93648667) * sq + 0.26622543 * q - 0.07379132;
+        c.rgb = saturate((c.rgb <= 0.0031308) ? (c.rgb * 12.92) : nl);
+    }
+    uint4 u = (uint4)floor(c * 255.0 + 0.5);
+    return PackU4Bytes5(u);
+}
+
+uint4 EncodeQuick3x3From4_5(uint p00, uint p10, uint p01, uint p11, uint isNorm)
+{
+    if (isNorm != 0u)
+    {
+        uint2 u0 = uint2(p00 & 255u, (p00 >> 8u) & 255u);
+        uint2 u1 = uint2(p10 & 255u, (p10 >> 8u) & 255u);
+        uint2 u2 = uint2(p01 & 255u, (p01 >> 8u) & 255u);
+        uint2 u3 = uint2(p11 & 255u, (p11 >> 8u) & 255u);
+        uint2 minLA = min(min(u0, u1), min(u2, u3));
+        uint2 maxLA = max(max(u0, u1), max(u2, u3));
+        if (all(minLA == maxLA))
+        {
+            return AstcEncodeVoidExtentLDR(uint4(minLA.x, minLA.x, minLA.x, minLA.y) * 257u);
+        }
+        float2 f0 = (float2)minLA, f1 = (float2)maxLA;
+        float2 inv = float2((f1.x > f0.x) ? (1.0 / (f1.x - f0.x)) : 0.0, (f1.y > f0.y) ? (1.0 / (f1.y - f0.y)) : 0.0);
+        uint2 a00 = min((uint2)(saturate(((float2)u0 - f0) * inv) * 7.0 + 0.5), 7u);
+        uint2 a10 = min((uint2)(saturate(((float2)u1 - f0) * inv) * 7.0 + 0.5), 7u);
+        uint2 a01 = min((uint2)(saturate(((float2)u2 - f0) * inv) * 7.0 + 0.5), 7u);
+        uint2 a11 = min((uint2)(saturate(((float2)u3 - f0) * inv) * 7.0 + 0.5), 7u);
+        uint2 a0m = (a00 + a10 + 1u) >> 1u;
+        uint2 am0 = (a00 + a01 + 1u) >> 1u;
+        uint2 amm = (a00 + a10 + a01 + a11 + 2u) >> 2u;
+        uint2 am1 = (a10 + a11 + 1u) >> 1u;
+        uint2 a1m = (a01 + a11 + 1u) >> 1u;
+        uint4 pr = 0u;
+        WriteBits4_5(pr,  0u, 3u, a00.x); WriteBits4_5(pr,  3u, 3u, a00.y);
+        WriteBits4_5(pr,  6u, 3u, a0m.x); WriteBits4_5(pr,  9u, 3u, a0m.y);
+        WriteBits4_5(pr, 12u, 3u, a10.x); WriteBits4_5(pr, 15u, 3u, a10.y);
+        WriteBits4_5(pr, 18u, 3u, am0.x); WriteBits4_5(pr, 21u, 3u, am0.y);
+        WriteBits4_5(pr, 24u, 3u, amm.x); WriteBits4_5(pr, 27u, 3u, amm.y);
+        WriteBits4_5(pr, 30u, 3u, am1.x); WriteBits4_5(pr, 33u, 3u, am1.y);
+        WriteBits4_5(pr, 36u, 3u, a01.x); WriteBits4_5(pr, 39u, 3u, a01.y);
+        WriteBits4_5(pr, 42u, 3u, a1m.x); WriteBits4_5(pr, 45u, 3u, a1m.y);
+        WriteBits4_5(pr, 48u, 3u, a11.x); WriteBits4_5(pr, 51u, 3u, a11.y);
+        uint4 ep0 = 0u; uint2 ep1 = 0u, du0, du1;
+        QuantNormPow2_5(f0, f1, 8u, 0u, ep0, ep1, du0, du1);
+        return Finalize1P_DP_Pow2_5(0x5bfu, 4u, 3u, 8u, 4u, ep0, ep1, pr, 54u);
+    }
+
+    uint4 u0 = UnpackU4Bytes5(p00), u1 = UnpackU4Bytes5(p10), u2 = UnpackU4Bytes5(p01), u3 = UnpackU4Bytes5(p11);
+    uint4 minC = min(min(u0, u1), min(u2, u3));
+    uint4 maxC = max(max(u0, u1), max(u2, u3));
+    if (all(minC == maxC))
+    {
+        return AstcEncodeVoidExtentLDR(minC * 257u);
+    }
+    uint isAlpha = (_AstcMode != 0u && minC.a < 255u) ? 1u : 0u;
+    float4 mask = (isAlpha != 0u) ? float4(1, 1, 1, 1) : float4(1, 1, 1, 0);
+    float4 e0 = (float4)minC, e1 = (float4)maxC;
+    if (isAlpha == 0u) { e0.a = 255.0; e1.a = 255.0; }
+    float4 dv = (e1 - e0) * mask;
+    float4 prj = dv / max(dot(dv, dv), 1e-6);
+    uint w00 = min((uint)(saturate(dot(((float4)u0 - e0) * mask, prj)) * 7.0 + 0.5), 7u);
+    uint w10 = min((uint)(saturate(dot(((float4)u1 - e0) * mask, prj)) * 7.0 + 0.5), 7u);
+    uint w01 = min((uint)(saturate(dot(((float4)u2 - e0) * mask, prj)) * 7.0 + 0.5), 7u);
+    uint w11 = min((uint)(saturate(dot(((float4)u3 - e0) * mask, prj)) * 7.0 + 0.5), 7u);
+    uint w0m = (w00 + w10 + 1u) >> 1u;
+    uint wm0 = (w00 + w01 + 1u) >> 1u;
+    uint wmm = (w00 + w10 + w01 + w11 + 2u) >> 2u;
+    uint wm1 = (w10 + w11 + 1u) >> 1u;
+    uint w1m = (w01 + w11 + 1u) >> 1u;
+    uint4 pr = uint4(
+        w00 | (w0m << 3u) | (w10 << 6u) | (wm0 << 9u) | (wmm << 12u) | (wm1 << 15u) | (w01 << 18u) | (w1m << 21u) | (w11 << 24u),
+        0u, 0u, 0u);
+    uint4 ep0 = 0u; uint2 ep1 = 0u; uint fl = 0u;
+    if (isAlpha != 0u)
+    {
+        uint4 qu0, qu1;
+        QuantRgbaPow2_5(e0, e1, 8u, 0u, ep0, ep1, qu0, qu1, fl);
+        return Finalize1P_Pow2_5(0x1bfu, 12u, 8u, 8u, ep0, ep1, pr, 27u, fl);
+    }
+    uint3 qu0, qu1;
+    QuantRgbPow2_5(e0.rgb, e1.rgb, 8u, 0u, ep0, ep1, qu0, qu1, fl);
+    return Finalize1P_Pow2_5(0x1bfu, 8u, 8u, 6u, ep0, ep1, pr, 27u, fl);
+}
+
+uint4 EncodeMipBlock5(uint mip, uint2 tile, uint isSrgb, uint isNorm)
+{
+    uint mipSide = max(1u, 1024u >> mip);
+    float scale = (float)(1u << mip);
+    uint lastS = mipSide - 1u;
+    uint2 origin = tile * 5u;
+    uint x0 = min(origin.x + 1u, lastS), x1 = min(origin.x + 3u, lastS);
+    uint y0 = min(origin.y + 1u, lastS), y1 = min(origin.y + 3u, lastS);
+    uint p00 = SampleMipPx5(x0, y0, scale, isSrgb, isNorm);
+    uint p10 = SampleMipPx5(x1, y0, scale, isSrgb, isNorm);
+    uint p01 = SampleMipPx5(x0, y1, scale, isSrgb, isNorm);
+    uint p11 = SampleMipPx5(x1, y1, scale, isSrgb, isNorm);
+    return EncodeQuick3x3From4_5(p00, p10, p01, p11, isNorm);
+}
+
+void WriteMipBlock5(uint mip, uint2 tile, uint4 blk)
+{
+#if defined(F5M_TAIL)
+    uint fullCols = (mip == 1u) ? 102u : ((mip == 2u) ? 51u : ((mip == 3u) ? 25u : ((mip == 4u) ? 12u
+                  : ((mip == 5u) ? 6u : ((mip == 6u) ? 3u : ((mip == 7u) ? 1u : 0u))))));
+    if (tile.x < fullCols && tile.y < fullCols)
+    {
+        uint2 atlasOrg = (mip == 1u) ? uint2(0u, 0u) : ((mip == 2u) ? uint2(0u, 102u) : ((mip == 3u) ? uint2(51u, 102u)
+                       : ((mip == 4u) ? uint2(76u, 102u) : ((mip == 5u) ? uint2(88u, 102u) : ((mip == 6u) ? uint2(94u, 102u) : uint2(97u, 102u))))));
+        _FiveMipBlockAtlas[atlasOrg + tile] = blk;
+    }
+    else
+    {
+        uint mipOff = (mip == 1u) ? 409u : ((mip == 2u) ? 614u : ((mip == 3u) ? 717u : ((mip == 4u) ? 768u
+                    : ((mip == 5u) ? 793u : ((mip == 6u) ? 806u : ((mip == 7u) ? 813u : (808u + mip)))))));
+        uint edgeIdx = (tile.x == fullCols && tile.y < fullCols) ? tile.y
+                     : ((tile.y == fullCols && tile.x < fullCols) ? (fullCols + tile.x) : (2u * fullCols));
+        _FiveMipTailBlocks[mipOff + edgeIdx] = blk;
+    }
+#elif defined(F5M_BIG)
+    if (mip == 1u)      _FiveMipBlk1[tile] = blk;
+    else if (mip == 2u) _FiveMipBlk2[tile] = blk;
+    else if (mip == 3u) _FiveMipBlk3[tile] = blk;
+    else                _FiveMipBlk4[tile] = blk;
+#else
+    if (mip == 5u)      _FiveMipBlk5[tile] = blk;
+    else if (mip == 6u) _FiveMipBlk6[tile] = blk;
+    else if (mip == 7u) _FiveMipBlk7[tile] = blk;
+    else if (mip == 8u) _FiveMipBlk8[tile] = blk;
+    else if (mip == 9u) _FiveMipBlk9[tile] = blk;
+    else                _FiveMipBlk10[tile] = blk;
+#endif
+}
+
+#if defined(F5M_BIG)
+void FiveMipEncode1To4_Impl(uint2 id)
+{
+    uint mip = 0u;
+    uint2 tile = 0u;
+    if (id.y < 103u && id.x < 103u)
+    {
+        mip = 1u; tile = id;
+    }
+    else if (id.y >= 103u && id.y < 155u && id.x < 52u)
+    {
+        mip = 2u; tile = uint2(id.x, id.y - 103u);
+    }
+    else if (id.y >= 103u && id.y < 129u && id.x >= 52u && id.x < 78u)
+    {
+        mip = 3u; tile = uint2(id.x - 52u, id.y - 103u);
+    }
+    else if (id.y >= 103u && id.y < 116u && id.x >= 78u && id.x < 91u)
+    {
+        mip = 4u; tile = uint2(id.x - 78u, id.y - 103u);
+    }
+#if defined(F5M_TAIL)
+    else if (id.y >= 103u && id.y < 110u && id.x >= 91u && id.x < 98u)
+    {
+        mip = 5u; tile = uint2(id.x - 91u, id.y - 103u);
+    }
+    else if (id.y >= 103u && id.y < 107u && id.x >= 98u && id.x < 102u)
+    {
+        mip = 6u; tile = uint2(id.x - 98u, id.y - 103u);
+    }
+    else if (id.y >= 107u && id.y < 109u && id.x >= 98u && id.x < 100u)
+    {
+        mip = 7u; tile = uint2(id.x - 98u, id.y - 107u);
+    }
+    else if (id.y == 107u && id.x >= 100u && id.x <= 102u)
+    {
+        mip = 8u + (id.x - 100u); tile = uint2(0u, 0u);
+    }
+#endif
+    else
+    {
+        return;
+    }
+
+#if defined(F5M_NORM)
+    uint4 blk = EncodeMipBlock5(mip, tile, 0u, 1u);
+#elif defined(ASTC5_SRGB)
+    uint4 blk = EncodeMipBlock5(mip, tile, 1u, 0u);
+#else
+    uint4 blk = EncodeMipBlock5(mip, tile, 0u, 0u);
+#endif
+    WriteMipBlock5(mip, tile, blk);
+}
+
+#if defined(F5M_NORM)
+    #if defined(F5M_TAIL)
+    [numthreads(8, 8, 1)] void FiveMipEncode1To4_Norm_Tail(uint3 id : SV_DispatchThreadID)      { FiveMipEncode1To4_Impl(id.xy); }
+    #else
+    [numthreads(8, 8, 1)] void FiveMipEncode1To4_Norm(uint3 id : SV_DispatchThreadID)           { FiveMipEncode1To4_Impl(id.xy); }
+    #endif
+#elif defined(ASTC5_SRGB)
+    #if defined(F5M_TAIL)
+    [numthreads(8, 8, 1)] void FiveMipEncode1To4_Rgba_Srgb_Tail(uint3 id : SV_DispatchThreadID) { FiveMipEncode1To4_Impl(id.xy); }
+    #else
+    [numthreads(8, 8, 1)] void FiveMipEncode1To4_Rgba_Srgb(uint3 id : SV_DispatchThreadID)      { FiveMipEncode1To4_Impl(id.xy); }
+    #endif
+#else
+    #if defined(F5M_TAIL)
+    [numthreads(8, 8, 1)] void FiveMipEncode1To4_Rgba_Lin_Tail(uint3 id : SV_DispatchThreadID)  { FiveMipEncode1To4_Impl(id.xy); }
+    #else
+    [numthreads(8, 8, 1)] void FiveMipEncode1To4_Rgba_Lin(uint3 id : SV_DispatchThreadID)       { FiveMipEncode1To4_Impl(id.xy); }
+    #endif
+#endif
+#endif
+
+#if defined(F5M_SMALL)
+void FiveMipEncode5To10_Impl(uint2 id)
+{
+    uint mip = 0u;
+    uint2 tile = 0u;
+    if (id.x < 7u && id.y < 7u)
+    {
+        mip = 5u; tile = id;
+    }
+    else if (id.x >= 7u && id.x < 11u && id.y < 4u)
+    {
+        mip = 6u; tile = uint2(id.x - 7u, id.y);
+    }
+    else if (id.x >= 11u && id.x < 13u && id.y < 2u)
+    {
+        mip = 7u; tile = uint2(id.x - 11u, id.y);
+    }
+    else if (id.y == 0u && id.x >= 13u && id.x <= 15u)
+    {
+        mip = 8u + (id.x - 13u); tile = uint2(0u, 0u);
+    }
+    else
+    {
+        return;
+    }
+
+#if defined(F5M_NORM)
+    uint4 blk = EncodeMipBlock5(mip, tile, 0u, 1u);
+#else
+    uint4 blk = EncodeMipBlock5(mip, tile, _AstcPassParam, 0u);
+#endif
+    WriteMipBlock5(mip, tile, blk);
+}
+
+#if defined(F5M_NORM)
+[numthreads(8, 8, 1)] void FiveMipEncode5To10_Norm(uint3 id : SV_DispatchThreadID) { FiveMipEncode5To10_Impl(id.xy); }
+#else
+[numthreads(8, 8, 1)] void FiveMipEncode5To10_Rgba(uint3 id : SV_DispatchThreadID) { FiveMipEncode5To10_Impl(id.xy); }
+#endif
+#endif

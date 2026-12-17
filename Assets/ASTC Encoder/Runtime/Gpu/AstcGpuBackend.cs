@@ -1134,6 +1134,7 @@ namespace Aperture.Astcenc.Runtime
         internal static void ReleaseCache()
         {
             ReleaseBlockSelection();
+            ReleaseFiveLdr();
             ReleaseSixLdr();
             ReleaseSixHdr();
             ReleaseEightLdr();
@@ -1456,7 +1457,9 @@ namespace Aperture.Astcenc.Runtime
                     bool alphaFour = false;
                     bool weathered = mip == 0 && TryDispatchOwnedWeatheredFour(source, blockRT, textureType, blockSize,
                         qualityTier, mode, useAlphaWeight);
-                    if (!weathered && !(sixLdr = TryDispatchSixLdr(encodeSrc, encodeSrcMip, blockRT, mipW, mipH,
+                    if (!weathered && !(sixLdr = TryDispatchFiveLdr(encodeSrc, encodeSrcMip, blockRT, mipW, mipH,
+                        blockCountX, blockCountY, blockSize, qualityTier, mode, encodeIsSRGB, useAlphaWeight) ||
+                        TryDispatchSixLdr(encodeSrc, encodeSrcMip, blockRT, mipW, mipH,
                         blockCountX, blockCountY, blockSize, qualityTier, mode, encodeIsSRGB, useAlphaWeight)) &&
                         CanSelectBlocks(source.graphicsFormat, textureType, useAlphaWeight, blockSize, qualityTier, mipW, mipH))
                         SelectBlocksImmediate(encodeSrc, encodeSrcMip, blockRT, mipW, mipH, blockSize, qualityTier, mode, refinementKernel);
@@ -1876,7 +1879,9 @@ namespace Aperture.Astcenc.Runtime
             if (hdrArguments?.Weathered == true && fullMip && sourceMip == 0)
                 RecordOrmWeatheredFour(cmd, refineSource, tempRT, mipW, mipH, blockCountX, blockCountY,
                     qualityTier, timestamp, hdrArguments);
-            else if (TryRecordSixLdr(cmd, refineSource, needsSliceExtract ? 0 : sourceMip, tempRT, mipW, mipH,
+            else if (TryRecordFiveLdr(cmd, refineSource, needsSliceExtract ? 0 : sourceMip, tempRT, mipW, mipH,
+                blockCountX, blockCountY, blockSize, qualityTier, mode, isSRGB, useAlphaWeight, timestamp) ||
+                TryRecordSixLdr(cmd, refineSource, needsSliceExtract ? 0 : sourceMip, tempRT, mipW, mipH,
                 blockCountX, blockCountY, blockSize, qualityTier, mode, isSRGB, useAlphaWeight, timestamp) ||
                 TryRecordSixHdr(cmd, refineSource, needsSliceExtract ? 0 : sourceMip, tempRT, mipW, mipH,
                 blockCountX, blockCountY, blockSize, qualityTier, mode, useAlphaWeight, timestamp) ||
@@ -2186,7 +2191,9 @@ namespace Aperture.Astcenc.Runtime
                 }
                 firstGeneratedMip = 5;
             }
-            if (TryRecordSixLdrMipAtlas(cmd, source, dst, textureType, blockSize, mode,
+            if (TryRecordFiveLdrMipAtlas(cmd, source, dst, textureType, blockSize, mode,
+                isSRGB && textureType != TextureType.Normal, useAlphaWeight, mipCount, glesTail) ||
+                TryRecordSixLdrMipAtlas(cmd, source, dst, textureType, blockSize, mode,
                 isSRGB && textureType != TextureType.Normal, useAlphaWeight, mipCount, glesTail) ||
                 TryRecordSixHdrMipAtlas(cmd, source, dst, blockSize, mode, useAlphaWeight, mipCount, glesTail) ||
                 TryRecordEightLdrMipAtlas(cmd, source, dst, textureType, blockSize, mode,
@@ -2247,7 +2254,9 @@ namespace Aperture.Astcenc.Runtime
 
                 bool encodeIsSRGB = isSRGB && textureType != TextureType.Normal;
                 cmd.GetTemporaryRT(s_PropTempBlocksRT, CreateBlockRTDescriptor(blockCountX, blockCountY), FilterMode.Point);
-                bool mipSixLdr = TryRecordSixLdr(cmd, currMipRT, 0, tempBlocksRT, mipW, mipH,
+                bool mipSixLdr = TryRecordFiveLdr(cmd, currMipRT, 0, tempBlocksRT, mipW, mipH,
+                    blockCountX, blockCountY, blockSize, qualityTier, mode, encodeIsSRGB, useAlphaWeight) ||
+                    TryRecordSixLdr(cmd, currMipRT, 0, tempBlocksRT, mipW, mipH,
                     blockCountX, blockCountY, blockSize, qualityTier, mode, encodeIsSRGB, useAlphaWeight) ||
                     TryRecordSixHdr(cmd, currMipRT, 0, tempBlocksRT, mipW, mipH,
                     blockCountX, blockCountY, blockSize, qualityTier, mode, useAlphaWeight) ||

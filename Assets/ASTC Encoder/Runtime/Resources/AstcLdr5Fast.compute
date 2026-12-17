@@ -1,0 +1,3666 @@
+#pragma only_renderers vulkan gles3
+#pragma use_dxc
+#pragma kernel Five5ResetQueues          F5_RESET=1
+#pragma kernel Five5CompactQueue         F5_COMPACT=1
+#pragma kernel Fast5Rgb_Only_Srgb        F5_RGB_ONLY=1 ASTC5_SRGB=1
+#pragma kernel Fast5Rgb_Only_Lin         F5_RGB_ONLY=1
+#pragma kernel Fast5Opaque_Only_Srgb          F5_OPAQUE_ONLY=1 ASTC5_SRGB=1
+#pragma kernel Fast5Opaque_Only_Lin           F5_OPAQUE_ONLY=1
+#pragma kernel Fast5Opaque_Fallback_Only_Srgb F5_OPAQUE_FB_ONLY=1 ASTC5_SRGB=1
+#pragma kernel Fast5Opaque_Fallback_Only_Lin  F5_OPAQUE_FB_ONLY=1
+#pragma kernel Fast5Alpha_Only_Srgb           F5_ALPHA_ONLY=1 ASTC5_SRGB=1
+#pragma kernel Fast5Alpha_Only_Lin            F5_ALPHA_ONLY=1
+#pragma kernel Fast5Alpha_Sharp_Only_Srgb     F5_ALPHA_SHARP_ONLY=1 ASTC5_SRGB=1
+#pragma kernel Fast5Alpha_Sharp_Only_Lin      F5_ALPHA_SHARP_ONLY=1
+#pragma kernel Fast5Alpha_Hard_Only_Srgb      F5_ALPHA_HARD_ONLY=1 ASTC5_SRGB=1
+#pragma kernel Fast5Alpha_Hard_Only_Lin       F5_ALPHA_HARD_ONLY=1
+#pragma kernel Fast5Norm_Only            F5_NORM=1 F5_NORM_ONLY=1
+#pragma kernel Fast5Rgb_Srgb             F5_RGB_SEED=1 ASTC5_SRGB=1
+#pragma kernel Fast5Rgb_Lin              F5_RGB_SEED=1
+#pragma kernel Fast5Opaque_Srgb          F5_OPAQUE_SEED=1 ASTC5_SRGB=1
+#pragma kernel Fast5Opaque_Lin           F5_OPAQUE_SEED=1
+#pragma kernel Fast5Alpha_Srgb           F5_ALPHA_SEED=1 ASTC5_SRGB=1
+#pragma kernel Fast5Alpha_Lin            F5_ALPHA_SEED=1
+#pragma kernel Fast5Alpha_Hard_Srgb      F5_ALPHA_HARD_SEED=1 ASTC5_SRGB=1
+#pragma kernel Fast5Alpha_Hard_Lin       F5_ALPHA_HARD_SEED=1
+#pragma kernel Fast5Norm                 F5_NORM=1
+
+#include "../Gpu/Shaders/AstcGpuFiveTile.hlsl"
+
+#if defined(F5_RESET)
+[numthreads(1, 1, 1)]
+void Five5ResetQueues(uint3 id : SV_DispatchThreadID)
+{
+    if (_AstcPassParam == 0u)
+    {
+        _AstcQueueA.Store4(0u, uint4(0u, 1u, 1u, 0u));
+        _AstcQueueB.Store4(0u, uint4(0u, 1u, 1u, 0u));
+        _AstcQueueC.Store4(0u, uint4(0u, 1u, 1u, 0u));
+        _AstcQueueD.Store4(0u, uint4(0u, 1u, 1u, 0u));
+    }
+    else if (_AstcPassParam == 1u)
+    {
+        _AstcQueueA.Store4(0u, uint4(0u, 1u, 1u, 0u));
+    }
+    else if (_AstcPassParam == 2u)
+    {
+        _AstcQueueA.Store4(0u, uint4(0u, 1u, 1u, 0u));
+        _AstcQueueB.Store4(0u, uint4(0u, 1u, 1u, 0u));
+        _AstcQueueD.Store4(0u, uint4(0u, 1u, 1u, 0u));
+    }
+    else if (_AstcPassParam == 4u)
+    {
+        _AstcQueueD.Store4(0u, uint4(0u, 1u, 1u, 0u));
+    }
+    else
+    {
+        _AstcQueueC.Store4(0u, uint4(0u, 1u, 1u, 0u));
+    }
+}
+#endif
+
+#if defined(F5_COMPACT)
+[numthreads(64, 1, 1)]
+void Five5CompactQueue(uint3 id : SV_DispatchThreadID)
+{
+    uint tid = id.x;
+    uint cnt = _AstcQueueRead.Load(12u);
+    if (tid >= cnt) return;
+    uint packed = _AstcQueueRead.Load(16u + tid * 4u);
+    uint2 tile = uint2(packed & 0xFFFFu, packed >> 16u);
+    uint prevErr = _AstcErrorTex[tile];
+    if (prevErr == 0u) return;
+
+    uint metaW = _AstcBlockMeta[tile].w;
+    uint minA = metaW & 255u;
+    uint maxA = (metaW >> 8u) & 255u;
+    uint flags = metaW >> 24u;
+    uint hasAlpha = flags & 1u;
+    uint isSharp  = (flags >> 2u) & 1u;
+    uint dpLikely = (flags >> 3u) & 1u;
+    uint isSmooth = (flags >> 4u) & 1u;
+    uint aniso    = (flags >> 5u) & 3u;
+    uint isZeroA  = (hasAlpha != 0u && minA == maxA) ? 1u : 0u;
+
+    // Pass 0: Med5Opaque_1P_Direct
+    uint keep0 = 0u;
+    if (hasAlpha == 0u)
+    {
+        if (_AstcQuality >= 2u)
+        {
+            uint gate = (_AstcIsSRGB != 0u) ? 1150u : 80u;
+            keep0 = ((dpLikely == 0u || _AstcIsSRGB != 0u) && prevErr > gate) ? 1u : 0u;
+        }
+        else
+        {
+            uint gate = (_AstcIsSRGB != 0u) ? 6000u : 560u;
+            keep0 = (dpLikely == 0u && prevErr > gate) ? 1u : 0u;
+        }
+    }
+
+    // Pass 4: Med5Opaque_1P_Grid
+    uint keep4 = 0u;
+    if (isZeroA != 0u)
+    {
+        uint zGate = (_AstcIsSRGB == 0u)
+            ? ((_AstcQuality >= 2u) ? 16u : 32u)
+            : ((_AstcQuality >= 2u) ? ((minA == 0u) ? 240u : 24u) : 600u);
+        keep4 = (prevErr > zGate) ? 1u : 0u;
+    }
+    else if (hasAlpha == 0u && dpLikely == 0u)
+    {
+        if (isSmooth != 0u)
+        {
+            uint smGate = (_AstcQuality >= 2u)
+                ? ((_AstcIsSRGB != 0u) ? 16u : 8u)
+                : ((_AstcIsSRGB != 0u) ? 220u : 64u);
+            keep4 = (prevErr > smGate) ? 1u : 0u;
+        }
+        else if (_AstcQuality >= 2u)
+        {
+            keep4 = ((_AstcIsSRGB == 0u) ? (prevErr > 80u) : (aniso != 0u && prevErr > 1250u)) ? 1u : 0u;
+        }
+        else
+        {
+            keep4 = ((_AstcIsSRGB == 0u) ? (prevErr > 560u) : (aniso != 0u && prevErr > 4400u)) ? 1u : 0u;
+        }
+    }
+
+    // Pass 3: Med5Alpha_1P
+    uint keep3 = 0u;
+    if (hasAlpha != 0u && minA < maxA)
+    {
+        uint gate = (_AstcQuality >= 2u) ? 16u : 650u;
+        keep3 = (prevErr > gate) ? 1u : 0u;
+    }
+
+    // Pass 1: Med5Rgb_DP
+    uint keep1 = 0u;
+    if (hasAlpha == 0u)
+    {
+        if (_AstcQuality >= 2u)
+        {
+            keep1 = ((_AstcIsSRGB == 0u)
+                ? ((dpLikely != 0u || prevErr > 260u) && prevErr > 155u)
+                : (dpLikely != 0u && prevErr > 1200u)) ? 1u : 0u;
+        }
+        else
+        {
+            uint minG = (_AstcIsSRGB != 0u) ? 3600u : 310u;
+            keep1 = (dpLikely != 0u && prevErr > minG) ? 1u : 0u;
+        }
+    }
+
+    // Pass 6: Med5Alpha_DP
+    uint keep6 = 0u;
+    if (hasAlpha != 0u && minA < maxA)
+    {
+        uint hiG  = (_AstcQuality >= 2u) ? 500u : 2200u;
+        uint minG = (_AstcQuality >= 2u) ? 64u : 1150u;
+        keep6 = ((dpLikely != 0u || prevErr > hiG) && prevErr > minG) ? 1u : 0u;
+    }
+    else if (isZeroA != 0u)
+    {
+        uint zDpG = (_AstcQuality >= 2u) ? ((minA == 0u && _AstcIsSRGB != 0u) ? 900u : 450u) : 1400u;
+        keep6 = (prevErr > zDpG) ? 1u : 0u;
+    }
+
+    // Pass 2: Med5Rgb_P2
+    uint keep2 = 0u;
+    if (hasAlpha == 0u)
+    {
+        uint gate;
+        if (_AstcIsSRGB == 0u)
+        {
+            gate = (isSharp != 0u)
+                ? ((_AstcQuality >= 2u) ? 320u : 1200u)
+                : ((_AstcQuality >= 2u) ? 950u : 3200u);
+        }
+        else
+        {
+            gate = (isSharp != 0u)
+                ? ((_AstcQuality >= 2u) ? 5400u : 11200u)
+                : ((_AstcQuality >= 2u) ? 10500u : 19000u);
+        }
+        keep2 = (prevErr > gate) ? 1u : 0u;
+    }
+
+    // Pass 5: Med5Alpha_P2
+    uint keep5 = 0u;
+    if (hasAlpha != 0u)
+    {
+        uint gate = (minA < maxA)
+            ? ((_AstcQuality >= 2u) ? 380u : 1800u)
+            : ((_AstcQuality >= 2u) ? ((minA == 0u && _AstcIsSRGB != 0u) ? 1100u : 450u) : 1800u);
+        keep5 = (prevErr > gate) ? 1u : 0u;
+    }
+
+    if (_AstcPassParam == 10u)
+    {
+        if (keep0 != 0u) { ENQUEUE_FIVE_TILE(_AstcQueueA, tile); }
+        if (keep4 != 0u) { ENQUEUE_FIVE_TILE(_AstcQueueB, tile); }
+        if (keep3 != 0u) { ENQUEUE_FIVE_TILE(_AstcQueueD, tile); }
+        return;
+    }
+    if (_AstcPassParam == 11u)
+    {
+        if (keep1 != 0u) { ENQUEUE_FIVE_TILE(_AstcQueueA, tile); }
+        if (keep6 != 0u) { ENQUEUE_FIVE_TILE(_AstcQueueB, tile); }
+        return;
+    }
+    if (_AstcPassParam == 12u)
+    {
+        if (keep2 != 0u) { ENQUEUE_FIVE_TILE(_AstcQueueA, tile); }
+        if (keep5 != 0u) { ENQUEUE_FIVE_TILE(_AstcQueueB, tile); }
+        return;
+    }
+    if (_AstcPassParam == 13u)
+    {
+        if (keep1 != 0u) { ENQUEUE_FIVE_TILE(_AstcQueueA, tile); }
+        if (keep2 != 0u) { ENQUEUE_FIVE_TILE(_AstcQueueB, tile); }
+        return;
+    }
+
+    uint keep = (_AstcPassParam == 0u) ? keep0
+              : ((_AstcPassParam == 4u) ? keep4
+              : ((_AstcPassParam == 3u) ? keep3
+              : ((_AstcPassParam == 1u) ? keep1
+              : ((_AstcPassParam == 6u) ? keep6
+              : ((_AstcPassParam == 2u) ? keep2 : keep5)))));
+    if (keep != 0u)
+    {
+        ENQUEUE_FIVE_TILE(_AstcQueueA, tile);
+    }
+}
+#endif
+
+// ---------- Shared Zero-Reload Pure-Pow2 Cached Refit Helpers ----------
+
+#if defined(F5_RGB_ONLY) || defined(F5_RGB_SEED) || defined(F5_OPAQUE_SEED)
+void ProjectRefit1P_5x5_Q8_RgbCached5(
+    GridProj5 gpR, GridProj5 gpG, GridProj5 gpB,
+    float3 e0, float3 e1,
+    out uint4 pr, out float3 ne0, out float3 ne1, out LsStatsRgb5 st)
+{
+    float3 dv = e1 - e0;
+    float3 proj = dv / max(dot(dv, dv), 1e-4);
+    uint r0 = 0u, r1 = 0u, r2 = 0u, r3 = 0u, r4 = 0u;
+    float sw = 0.0, sw2 = 0.0, sp2 = 0.0;
+    float3 sp = 0.0, swp = 0.0;
+    [loop] for (uint y = 0u; y < 5u; ++y)
+    {
+        uint rloR, r4R, rloG, r4G, rloB, r4B;
+        GetGridRow5(gpR, y, rloR, r4R);
+        GetGridRow5(gpG, y, rloG, r4G);
+        GetGridRow5(gpB, y, rloB, r4B);
+        uint rowBits = 0u;
+        [unroll] for (uint x = 0u; x < 5u; ++x)
+        {
+            float3 cf = GetCachedRgbRowPx5(rloR, r4R, rloG, r4G, rloB, r4B, x);
+            float w64 = saturate(dot(cf - e0, proj)) * 64.0;
+            uint rk = (w64 < 32.0) ? min((uint)((w64 + 4.5) * (1.0 / 9.0)), 3u) : min((uint)((w64 + 3.5) * (1.0 / 9.0)), 7u);
+            rowBits |= (rk << (x * 3u));
+            float wf = (float)UnquantW5_Q8(rk) * (1.0 / 64.0);
+            float3 dp = cf - e0;
+            sw += wf; sw2 += wf * wf; sp += dp; swp += dp * wf; sp2 += dot(dp, dp);
+        }
+        if (y == 0u) r0 = rowBits;
+        else if (y == 1u) r1 = rowBits;
+        else if (y == 2u) r2 = rowBits;
+        else if (y == 3u) r3 = rowBits;
+        else r4 = rowBits;
+    }
+    pr = PackRows5x5_3b_5(r0, r1, r2, r3, r4);
+    st.sp2 = sp2; st.sp = sp; st.swp = swp; st.sw = sw; st.sw2 = sw2;
+    ne0 = e0; ne1 = e1;
+    float dt = 25.0 * sw2 - sw * sw;
+    if (dt > 1e-4)
+    {
+        float3 d = (25.0 * swp - sw * sp) / dt;
+        float3 raw0 = e0 + (sp - d * sw) * (1.0 / 25.0);
+        ne0 = clamp(raw0, 0.0, 255.0);
+        ne1 = clamp(raw0 + d, 0.0, 255.0);
+    }
+}
+#endif
+
+// ---------- PURE 3-CHANNEL RGB FAST / SEED KERNEL (Single 2D Dispatch, Zero Alpha/QueueB Overhead) ----------
+
+#if defined(F5_RGB_ONLY) || defined(F5_RGB_SEED)
+void Fast5Rgb_Core(uint2 tile)
+{
+    if (tile.x >= _AstcBlockCountX || tile.y >= _AstcBlockCountY) return;
+    uint2 origin = tile * 5u;
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+
+    uint3 minCu = uint3(255u, 255u, 255u), maxCu = 0u;
+    float3 sumC = 0.0;
+#if defined(F5_RGB_ONLY) && defined(ASTC5_SRGB)
+    float sumL = 0.0, sumL2 = 0.0;
+    float3 covL = 0.0;
+#else
+    float3 sumC2 = 0.0;
+    float c01 = 0.0, c02 = 0.0, c12 = 0.0;
+#if defined(F5_RGB_SEED)
+    uint diffH = 0u, diffV = 0u;
+    uint3 prevUp1 = 0u, prevUp3 = 0u;
+#endif
+#endif
+
+    GridProj5 gpR, gpG, gpB;
+    gpR.rowLo = 0u; gpR.row4Lo = 0u; gpR.col4Pk = 0u;
+    gpG.rowLo = 0u; gpG.row4Lo = 0u; gpG.col4Pk = 0u;
+    gpB.rowLo = 0u; gpB.row4Lo = 0u; gpB.col4Pk = 0u;
+
+    uint firstPk = 0u, secondPk = 0xFFFFFFFFu, thirdPk = 0xFFFFFFFFu;
+    uint twoColorOk = 1u, threeColorOk = 1u, maskSecond25 = 0u, maskThird25 = 0u;
+
+    [loop] for (uint y = 0u; y < 5u; ++y)
+    {
+#if defined(F5_RGB_SEED)
+        uint3 prevC = 0u;
+#endif
+        uint loR = 0u, c4R = 0u, loG = 0u, c4G = 0u, loB = 0u, c4B = 0u;
+        [unroll] for (uint x = 0u; x < 5u; ++x)
+        {
+            uint3 p = LoadPxRgb5(origin, last, x, y);
+            minCu = min(minCu, p);
+            maxCu = max(maxCu, p);
+            if (x < 4u)
+            {
+                uint sh = x * 8u;
+                loR |= p.r << sh; loG |= p.g << sh; loB |= p.b << sh;
+            }
+            else
+            {
+                c4R = p.r; c4G = p.g; c4B = p.b;
+            }
+
+            uint pIdx = y * 5u + x;
+            if (pIdx == 0u)
+            {
+                firstPk = (p.r & 255u) | ((p.g & 255u) << 8u) | ((p.b & 255u) << 16u);
+            }
+            else if (threeColorOk != 0u)
+            {
+                uint pk = (p.r & 255u) | ((p.g & 255u) << 8u) | ((p.b & 255u) << 16u);
+                if (pk != firstPk)
+                {
+                    if (secondPk == 0xFFFFFFFFu || pk == secondPk)
+                    {
+                        secondPk = pk;
+                        maskSecond25 |= (1u << pIdx);
+                    }
+                    else
+                    {
+                        twoColorOk = 0u;
+#if defined(ASTC5_SRGB)
+                        if (thirdPk == 0xFFFFFFFFu || pk == thirdPk)
+                        {
+                            thirdPk = pk;
+                            maskThird25 |= (1u << pIdx);
+                        }
+                        else
+                        {
+                            threeColorOk = 0u;
+                        }
+#else
+                        threeColorOk = 0u;
+#endif
+                    }
+                }
+            }
+
+            float3 cf = (float3)p;
+            sumC += cf;
+#if defined(F5_RGB_ONLY) && defined(ASTC5_SRGB)
+            float l = cf.r + cf.g + cf.b;
+            sumL += l; sumL2 += l * l; covL += cf * l;
+#else
+            sumC2 += cf * cf;
+            c01 += cf.x * cf.y;
+            c02 += cf.x * cf.z;
+            c12 += cf.y * cf.z;
+
+#if defined(F5_RGB_SEED)
+            if (x > 0u)
+            {
+                int3 dx = (int3)p - (int3)prevC;
+                diffH += (uint)(abs(dx.r) + abs(dx.g) + abs(dx.b));
+            }
+            prevC = p;
+            if (x == 1u)
+            {
+                if (y > 0u) { int3 dy = (int3)p - (int3)prevUp1; diffV += (uint)(abs(dy.r) + abs(dy.g) + abs(dy.b)); }
+                prevUp1 = p;
+            }
+            else if (x == 3u)
+            {
+                if (y > 0u) { int3 dy = (int3)p - (int3)prevUp3; diffV += (uint)(abs(dy.r) + abs(dy.g) + abs(dy.b)); }
+                prevUp3 = p;
+            }
+#endif
+#endif
+        }
+        SetGridRow5(gpR, y, loR, c4R);
+        SetGridRow5(gpG, y, loG, c4G);
+        SetGridRow5(gpB, y, loB, c4B);
+    }
+#if defined(F5_RGB_SEED)
+    diffV = (diffV * 5u) >> 1u;
+#endif
+
+    // 1-color exact void extent
+    if (secondPk == 0xFFFFFFFFu)
+    {
+        uint3 c0 = uint3(firstPk & 255u, (firstPk >> 8u) & 255u, (firstPk >> 16u) & 255u);
+        _AstcDestTex[tile] = AstcEncodeVoidExtentLDR(uint4(c0, 255u) * 257u);
+#if defined(F5_RGB_SEED)
+        _AstcErrorTex[tile] = 0u;
+#endif
+        return;
+    }
+
+    uint3 spanU = maxCu - minCu;
+    uint maxSpan = max(spanU.r, max(spanU.g, spanU.b));
+
+    uint bBm = 0x0f3u, bCem = 8u, bEpB = 6u, bEpCnt = 6u, bWBits = 75u, bFl = 0u, bIsDp = 0u;
+    uint4 bPr = 0u, bEp0 = 0u;
+    uint2 bEp1 = 0u;
+    uint bestErr = 0xFFFFFFFFu;
+    uint bestCcs = 0u, horizDom = 0u, aniso = 0u, isSmooth = 0u, isSharp = 0u;
+#if defined(F5_RGB_SEED)
+    uint dpMeta = 0u;
+#endif
+    float3 meanC = sumC * (1.0 / 25.0);
+    float3 bestE0 = meanC, bestE1 = meanC;
+
+    uint handledExact = 0u;
+    if (twoColorOk != 0u)
+    {
+        uint3 c0 = uint3(firstPk & 255u, (firstPk >> 8u) & 255u, (firstPk >> 16u) & 255u);
+        uint3 c1 = uint3(secondPk & 255u, (secondPk >> 8u) & 255u, (secondPk >> 16u) & 255u);
+        if (c0.r + c0.g + c0.b > c1.r + c1.g + c1.b) { uint3 t = c0; c0 = c1; c1 = t; bFl = 1u; }
+        StoreEpByte5(bEp0, bEp1, 0u, c0.r); StoreEpByte5(bEp0, bEp1, 1u, c1.r);
+        StoreEpByte5(bEp0, bEp1, 2u, c0.g); StoreEpByte5(bEp0, bEp1, 3u, c1.g);
+        StoreEpByte5(bEp0, bEp1, 4u, c0.b); StoreEpByte5(bEp0, bEp1, 5u, c1.b);
+        bBm = 0x0e1u; bCem = 8u; bEpB = 8u; bEpCnt = 6u;
+        bPr = uint4(maskSecond25, 0u, 0u, 0u); bWBits = 25u; bIsDp = 0u; bestErr = 0u;
+        handledExact = 1u;
+    }
+#if defined(ASTC5_SRGB)
+    else if (threeColorOk != 0u && maxSpan >= 16u)
+    {
+        uint4 blk3; uint err3;
+        if (TryEncodeThreeColorMask5(firstPk, secondPk, thirdPk, maskSecond25, maskThird25, blk3, err3) != 0u)
+        {
+            _AstcDestTex[tile] = blk3;
+#if defined(F5_RGB_SEED)
+            _AstcErrorTex[tile] = err3;
+#endif
+            return;
+        }
+    }
+#endif
+
+    if (handledExact == 0u)
+    {
+        float3 e0, e1;
+        float perpSum;
+        isSmooth = (maxSpan <= 36u) ? 1u : 0u;
+
+#if defined(F5_RGB_ONLY) && defined(ASTC5_SRGB)
+        float meanL = sumL * (1.0 / 25.0);
+        float varL = max(sumL2 - sumL * meanL, 0.0);
+        float3 cL = covL - sumC * meanL;
+        float cl2 = dot(cL, cL);
+        float3 ax = (varL > 1e-4 && cl2 > 1e-8) ? (cL * rsqrt(cl2)) : float3(0.57735027, 0.57735027, 0.57735027);
+        if (ax.r + ax.g + ax.b < 0.0) ax = -ax;
+        EndpointsFromAxis3_5(meanC, (float3)minCu, (float3)maxCu, ax, float3(1.0, 1.0, 1.0), e0, e1);
+        perpSum = 999.0;
+        uint dpFast = 0u;
+#else
+#if defined(F5_RGB_SEED)
+        horizDom = (diffH >= diffV) ? 1u : 0u;
+        aniso = (diffV * 2u < diffH) ? 1u : ((diffH * 2u < diffV) ? 2u : 0u);
+#endif
+
+        float3 varC = max(sumC2 - sumC * meanC, 0.0);
+        float s01 = c01 - sumC.x * meanC.y;
+        float s02 = c02 - sumC.x * meanC.z;
+        float s12 = c12 - sumC.y * meanC.z;
+        float totVar = varC.r + varC.g + varC.b;
+
+        float3 ax, perpV;
+        PcaAxis3_5(varC, s01, s02, s12, (float3)spanU, float3(1.0, 1.0, 1.0), ax, perpV);
+        EndpointsFromAxis3_5(meanC, (float3)minCu, (float3)maxCu, ax, float3(1.0, 1.0, 1.0), e0, e1);
+
+        perpSum = perpV.r + perpV.g + perpV.b;
+        float varA = max(totVar - perpSum, 0.0);
+        bestCcs = (perpV.r >= perpV.g && perpV.r >= perpV.b) ? 0u : ((perpV.g >= perpV.b) ? 1u : 2u);
+        isSharp  = (maxSpan >= 48u && varA > 0.14 * 25.0 * (float)(maxSpan * maxSpan)) ? 1u : 0u;
+
+        uint dpFast = (_AstcIsSRGB != 0u)
+            ? ((perpSum > 180.0 && perpSum > 0.08 * totVar) ? 1u : 0u)
+            : ((perpSum > 36.0) ? 1u : 0u);
+#if defined(F5_RGB_SEED)
+        dpMeta = (_AstcIsSRGB != 0u)
+            ? ((perpSum > 120.0 && perpSum > 0.07 * totVar) ? 1u : 0u)
+            : ((perpSum > 24.0) ? 1u : 0u);
+#endif
+#endif
+
+#if !(defined(F5_RGB_ONLY) && defined(ASTC5_SRGB))
+        if (dpFast != 0u)
+        {
+            float3 mask1 = float3((bestCcs == 0u) ? 1.0 : 0.0, (bestCcs == 1u) ? 1.0 : 0.0, (bestCcs == 2u) ? 1.0 : 0.0);
+            float3 mask0 = 1.0 - mask1;
+            float3 ax0, perp0;
+            PcaAxis3_5(varC, s01, s02, s12, (float3)spanU, mask0, ax0, perp0);
+            float3 de0_0, de1_0;
+            EndpointsFromAxis3_5(meanC, (float3)minCu, (float3)maxCu, ax0, mask0, de0_0, de1_0);
+            float cMin1 = dot((float3)minCu, mask1), cMax1 = dot((float3)maxCu, mask1);
+            float invSpan1 = (cMax1 > cMin1) ? (1.0 / (cMax1 - cMin1)) : 0.0;
+            float3 de0 = de0_0 + cMin1 * mask1;
+            float3 de1 = de1_0 + cMax1 * mask1;
+            float3 dv0 = (de1 - de0) * mask0;
+            float3 proj0 = dv0 / max(dot(dv0, dv0), 1e-4);
+
+            uint useQ8 = (maxSpan < 28u) ? 1u : 0u;
+            uint qD    = (useQ8 != 0u) ? ASTC_QUANT_8 : ASTC_QUANT_16;
+            bBm   = (useQ8 != 0u) ? 0x5bfu : 0x7aeu;
+            bEpB  = (useQ8 != 0u) ? 8u : 6u;
+            bWBits = (useQ8 != 0u) ? 54u : 72u;
+            bEpCnt = 6u; bIsDp = 1u;
+
+            uint3 a0 = 0u, a1 = 0u, a2 = 0u, b0 = 0u, b1 = 0u, b2 = 0u;
+#if defined(F5_RGB_ONLY)
+            float3 qr0, qr1, qr2, qg0, qg1, qg2, qb0, qb1, qb2;
+            TransposeSum3x3_5(gpR, qr0, qr1, qr2);
+            TransposeSum3x3_5(gpG, qg0, qg1, qg2);
+            TransposeSum3x3_5(gpB, qb0, qb1, qb2);
+            float3 w0_0 = 0.0, w0_1 = 0.0, w0_2 = 0.0;
+            float3 w1_0 = 0.0, w1_1 = 0.0, w1_2 = 0.0;
+            float3 sumQw0 = 0.0;
+            float sumQw1C = 0.0;
+            [unroll] for (uint gy = 0u; gy < 3u; ++gy)
+            {
+                float3 rv = (gy == 0u) ? qr0 : ((gy == 1u) ? qr1 : qr2);
+                float3 gv = (gy == 0u) ? qg0 : ((gy == 1u) ? qg1 : qg2);
+                float3 bv = (gy == 0u) ? qb0 : ((gy == 1u) ? qb1 : qb2);
+                float invAy = (gy == 1u) ? 0.5 : (1.0 / 1.5);
+                [unroll] for (uint gx = 0u; gx < 3u; ++gx)
+                {
+                    float invA = invAy * ((gx == 1u) ? 0.5 : (1.0 / 1.5));
+                    float3 qv = float3(
+                        (gx == 0u) ? rv.x : ((gx == 1u) ? rv.y : rv.z),
+                        (gx == 0u) ? gv.x : ((gx == 1u) ? gv.y : gv.z),
+                        (gx == 0u) ? bv.x : ((gx == 1u) ? bv.y : bv.z));
+                    float3 cf = qv * invA;
+                    uint r0 = QuantW5_Pow2(saturate(dot((cf - de0) * mask0, proj0)), qD);
+                    uint r1 = QuantW5_Pow2(saturate((dot(cf, mask1) - cMin1) * invSpan1), qD);
+                    float wf0 = (float)UnquantW5_Pow2(r0, qD) * (1.0 / 64.0);
+                    float wf1 = (float)UnquantW5_Pow2(r1, qD) * (1.0 / 64.0);
+                    sumQw0 += qv * wf0;
+                    sumQw1C += dot(qv, mask1) * wf1;
+                    if (gy == 0u)
+                    {
+                        if (gx == 0u) { a0.x = r0; b0.x = r1; w0_0.x = wf0; w1_0.x = wf1; }
+                        else if (gx == 1u) { a0.y = r0; b0.y = r1; w0_0.y = wf0; w1_0.y = wf1; }
+                        else { a0.z = r0; b0.z = r1; w0_0.z = wf0; w1_0.z = wf1; }
+                    }
+                    else if (gy == 1u)
+                    {
+                        if (gx == 0u) { a1.x = r0; b1.x = r1; w0_1.x = wf0; w1_1.x = wf1; }
+                        else if (gx == 1u) { a1.y = r0; b1.y = r1; w0_1.y = wf0; w1_1.y = wf1; }
+                        else { a1.z = r0; b1.z = r1; w0_1.z = wf0; w1_1.z = wf1; }
+                    }
+                    else
+                    {
+                        if (gx == 0u) { a2.x = r0; b2.x = r1; w0_2.x = wf0; w1_2.x = wf1; }
+                        else if (gx == 1u) { a2.y = r0; b2.y = r1; w0_2.y = wf0; w1_2.y = wf1; }
+                        else { a2.z = r0; b2.z = r1; w0_2.z = wf0; w1_2.z = wf1; }
+                    }
+                }
+            }
+            bPr = PackDp3x3_Pow2_5(a0, a1, a2, b0, b1, b2, useQ8);
+            float sw0 = dot(float3(2.25, 3.0, 2.25), w0_0 + w0_2) + dot(float3(3.0, 4.0, 3.0), w0_1);
+            float sw20 = EvalSw2_3x3_5(w0_0, w0_1, w0_2);
+            float sw1 = dot(float3(2.25, 3.0, 2.25), w1_0 + w1_2) + dot(float3(3.0, 4.0, 3.0), w1_1);
+            float sw21 = EvalSw2_3x3_5(w1_0, w1_1, w1_2);
+            float3 sp = sumC - 25.0 * de0;
+            float3 swp0 = sumQw0 - de0 * sw0;
+            float swp1C = sumQw1C - cMin1 * sw1;
+            float3 sp2 = max(sumC2 - 2.0 * de0 * sumC + 25.0 * de0 * de0, 0.0);
+#else
+            uint3 ua0 = 0u, ua1 = 0u, ua2 = 0u, ub0 = 0u, ub1 = 0u, ub2 = 0u;
+            [loop] for (uint gx = 0u; gx < 3u; ++gx)
+            {
+                float4 wx0; float wx1;
+                PinvWeights5(3u, gx, wx0, wx1);
+                float4 colR0 = 0.0, colG0 = 0.0, colB0 = 0.0;
+                float  colR4 = 0.0, colG4 = 0.0, colB4 = 0.0;
+                [unroll] for (uint ry = 0u; ry < 5u; ++ry)
+                {
+                    uint rloR, r4R, rloG, r4G, rloB, r4B;
+                    GetGridRow5(gpR, ry, rloR, r4R); GetGridRow5(gpG, ry, rloG, r4G); GetGridRow5(gpB, ry, rloB, r4B);
+                    float rvR = EvalPinv1D_Row5(rloR, r4R, wx0, wx1);
+                    float rvG = EvalPinv1D_Row5(rloG, r4G, wx0, wx1);
+                    float rvB = EvalPinv1D_Row5(rloB, r4B, wx0, wx1);
+                    if (ry < 4u) { SetF4_5(colR0, ry, rvR); SetF4_5(colG0, ry, rvG); SetF4_5(colB0, ry, rvB); }
+                    else         { colR4 = rvR; colG4 = rvG; colB4 = rvB; }
+                }
+                [unroll] for (uint gy = 0u; gy < 3u; ++gy)
+                {
+                    float4 wy0; float wy1;
+                    PinvWeights5(3u, gy, wy0, wy1);
+                    float3 cf = float3(
+                        dot(colR0, wy0) + colR4 * wy1,
+                        dot(colG0, wy0) + colG4 * wy1,
+                        dot(colB0, wy0) + colB4 * wy1);
+                    uint r0 = QuantW5_Pow2(saturate(dot((cf - de0) * mask0, proj0)), qD);
+                    uint r1 = QuantW5_Pow2(saturate((dot(cf, mask1) - cMin1) * invSpan1), qD);
+                    uint u0w = UnquantW5_Pow2(r0, qD);
+                    uint u1w = UnquantW5_Pow2(r1, qD);
+                    if (gy == 0u)
+                    {
+                        if (gx == 0u) { a0.x = r0; b0.x = r1; ua0.x = u0w; ub0.x = u1w; }
+                        else if (gx == 1u) { a0.y = r0; b0.y = r1; ua0.y = u0w; ub0.y = u1w; }
+                        else { a0.z = r0; b0.z = r1; ua0.z = u0w; ub0.z = u1w; }
+                    }
+                    else if (gy == 1u)
+                    {
+                        if (gx == 0u) { a1.x = r0; b1.x = r1; ua1.x = u0w; ub1.x = u1w; }
+                        else if (gx == 1u) { a1.y = r0; b1.y = r1; ua1.y = u0w; ub1.y = u1w; }
+                        else { a1.z = r0; b1.z = r1; ua1.z = u0w; ub1.z = u1w; }
+                    }
+                    else
+                    {
+                        if (gx == 0u) { a2.x = r0; b2.x = r1; ua2.x = u0w; ub2.x = u1w; }
+                        else if (gx == 1u) { a2.y = r0; b2.y = r1; ua2.y = u0w; ub2.y = u1w; }
+                        else { a2.z = r0; b2.z = r1; ua2.z = u0w; ub2.z = u1w; }
+                    }
+                }
+            }
+            bPr = PackDp3x3_Pow2_5(a0, a1, a2, b0, b1, b2, useQ8);
+
+            float sw0 = 0.0, sw20 = 0.0, sw1 = 0.0, sw21 = 0.0, swp1C = 0.0;
+            float3 sp = 0.0, swp0 = 0.0, sp2 = 0.0;
+            [loop] for (uint y2 = 0u; y2 < 5u; ++y2)
+            {
+                uint rloR, r4R, rloG, r4G, rloB, r4B;
+                GetGridRow5(gpR, y2, rloR, r4R); GetGridRow5(gpG, y2, rloG, r4G); GetGridRow5(gpB, y2, rloB, r4B);
+                [unroll] for (uint x2 = 0u; x2 < 5u; ++x2)
+                {
+                    float w0 = (float)PickUpsample3x3_5(ua0, ua1, ua2, x2, y2) * (1.0 / 64.0);
+                    float w1 = (float)PickUpsample3x3_5(ub0, ub1, ub2, x2, y2) * (1.0 / 64.0);
+                    float3 dp = GetCachedRgbRowPx5(rloR, r4R, rloG, r4G, rloB, r4B, x2) - de0;
+                    sw0 += w0; sw20 += w0 * w0; swp0 += dp * w0;
+                    sw1 += w1; sw21 += w1 * w1; swp1C += dot(dp, mask1) * w1;
+                    sp += dp; sp2 += dp * dp;
+                }
+            }
+#endif
+            float3 ne0 = de0, ne1 = de1;
+            float dt0 = 25.0 * sw20 - sw0 * sw0;
+            if (dt0 > 1e-4)
+            {
+                float3 d0 = (25.0 * swp0 - sw0 * sp) / dt0;
+                float3 raw0 = de0 + (sp - d0 * sw0) * (1.0 / 25.0);
+                ne0 = clamp(raw0, 0.0, 255.0);
+                ne1 = clamp(raw0 + d0, 0.0, 255.0);
+            }
+            float dt1 = 25.0 * sw21 - sw1 * sw1;
+            if (dt1 > 1e-4)
+            {
+                float spC = dot(sp, mask1);
+                float d1 = (25.0 * swp1C - sw1 * spC) / dt1;
+                float raw1 = cMin1 + (spC - d1 * sw1) * (1.0 / 25.0);
+                ne0 = ne0 * mask0 + clamp(raw1, 0.0, 255.0) * mask1;
+                ne1 = ne1 * mask0 + clamp(raw1 + d1, 0.0, 255.0) * mask1;
+            }
+            bestE0 = ne0; bestE1 = ne1;
+            uint3 u0, u1;
+            bCem = 8u;
+            QuantRgbPow2_5(ne0, ne1, bEpB, 0u, bEp0, bEp1, u0, u1, bFl);
+            bestErr = EvalLsSseDpRgb5(sp2, sp, swp0, sw0, sw20, swp1C, sw1, sw21, 25.0, de0, mask0, bestCcs, u0, u1, bFl);
+            if (useQ8 == 0u && maxSpan <= 48u)
+            {
+                uint4 ep0 = 0u; uint2 ep1 = 0u; uint fl = 0u;
+                QuantCem9Pow2_6_5(ne0, ne1, 0u, ep0, ep1, u0, u1, fl);
+                uint sse9 = EvalLsSseDpRgb5(sp2, sp, swp0, sw0, sw20, swp1C, sw1, sw21, 25.0, de0, mask0, bestCcs, u0, u1, fl);
+                if (sse9 < bestErr) { bestErr = sse9; bCem = 9u; bEp0 = ep0; bEp1 = ep1; bFl = fl; }
+            }
+        }
+        else
+#endif
+        {
+            uint4 pr8; float3 ne0, ne1; LsStatsRgb5 st8;
+            ProjectRefit1P_5x5_Q8_RgbCached5(gpR, gpG, gpB, e0, e1, pr8, ne0, ne1, st8);
+            bestE0 = ne0; bestE1 = ne1;
+            bBm = 0x0f3u; bPr = pr8; bWBits = 75u; bIsDp = 0u;
+
+            uint3 u0, u1;
+            bCem = 8u; bEpB = 6u; bEpCnt = 6u;
+            QuantRgbPow2_5(ne0, ne1, 6u, 0u, bEp0, bEp1, u0, u1, bFl);
+            bestErr = EvalLsSseRgb5(st8, 25.0, e0, u0, u1, bFl);
+
+            if (maxSpan <= 36u)
+            {
+                uint4 ep0 = 0u; uint2 ep1 = 0u; uint fl = 0u;
+                QuantCem9Pow2_6_5(ne0, ne1, 0u, ep0, ep1, u0, u1, fl);
+                uint sse9 = EvalLsSseRgb5(st8, 25.0, e0, u0, u1, fl);
+                if (sse9 < bestErr) { bestErr = sse9; bCem = 9u; bEpB = 6u; bEpCnt = 6u; bEp0 = ep0; bEp1 = ep1; bFl = fl; }
+            }
+#if defined(F5_RGB_ONLY)
+            if (perpSum <= 10.0)
+#else
+            if ((_AstcIsSRGB != 0u && perpSum <= 16.0) || perpSum <= 10.0)
+#endif
+            {
+                uint4 ep0 = 0u; uint2 ep1 = 0u; uint fl = 0u;
+                QuantCem6Pow2_5(ne0, ne1, 8u, 0u, ep0, ep1, u0, u1, fl);
+                uint sse6 = EvalLsSseRgb5(st8, 25.0, e0, u0, u1, fl);
+                if (sse6 < bestErr) { bestErr = sse6; bCem = 6u; bEpB = 8u; bEpCnt = 4u; bEp0 = ep0; bEp1 = ep1; bFl = fl; }
+            }
+        }
+    }
+
+    uint4 wRev = AstcReverse128(PackW_Pow2_5(bPr, bWBits, bFl));
+    uint4 hdr = uint4(bBm | (bCem << 13u), 0u, 0u, 0u);
+    PackEpPow2_5(hdr, 17u, bEpB, bEpCnt, bEp0, bEp1);
+    if (bIsDp != 0u) WriteEpBits128_5(hdr, 126u - bWBits, 2u, bestCcs);
+    _AstcDestTex[tile] = hdr | wRev;
+
+#if defined(F5_RGB_SEED)
+    _AstcErrorTex[tile] = bestErr;
+    uint seedMinErr = (isSmooth != 0u)
+        ? ((_AstcQuality >= 2u) ? 8u : ((_AstcIsSRGB != 0u) ? 180u : 12u))
+        : ((_AstcQuality >= 2u) ? ((_AstcIsSRGB != 0u) ? 800u : 80u)
+                                : ((_AstcIsSRGB != 0u) ? 3600u : 240u));
+    if (bestErr > seedMinErr)
+    {
+        uint flags = (horizDom << 1u) | (isSharp << 2u) | (dpMeta << 3u) | (isSmooth << 4u) | (aniso << 5u);
+        _AstcBlockMeta[tile] = PackBlockMeta5(float4(bestE0, 255.0), float4(bestE1, 255.0), float4(meanC, 255.0), bestCcs, 255u, 255u, flags);
+        ENQUEUE_FIVE_TILE(_AstcQueueA, tile);
+    }
+#endif
+}
+
+#if defined(F5_RGB_ONLY)
+    #if defined(ASTC5_SRGB)
+    [numthreads(8, 8, 1)] void Fast5Rgb_Only_Srgb(uint3 id : SV_DispatchThreadID) { Fast5Rgb_Core(id.xy); }
+    #else
+    [numthreads(8, 8, 1)] void Fast5Rgb_Only_Lin(uint3 id : SV_DispatchThreadID)  { Fast5Rgb_Core(id.xy); }
+    #endif
+#else
+    #if defined(ASTC5_SRGB)
+    [numthreads(8, 8, 1)] void Fast5Rgb_Srgb(uint3 id : SV_DispatchThreadID) { Fast5Rgb_Core(id.xy); }
+    #else
+    [numthreads(8, 8, 1)] void Fast5Rgb_Lin(uint3 id : SV_DispatchThreadID)  { Fast5Rgb_Core(id.xy); }
+    #endif
+#endif
+#endif
+
+// ---------- SPLIT 2D CONST-ALPHA FAST / SEED KERNEL (Early-Exit MixedA -> QueueB, Zero 4D PCA / Zero gpA / Zero 64-Seed Tree) ----------
+
+#if defined(F5_OPAQUE_ONLY)
+groupshared uint gsFbCnt;
+groupshared uint gsFbBase;
+groupshared uint gsMixCnt;
+groupshared uint gsMixBase;
+groupshared uint gsShpCnt;
+groupshared uint gsShpBase;
+
+void Fast5Opaque_Only_Core(uint3 id, uint groupIdx)
+{
+    uint2 tile = id.xy;
+    uint inBounds = (tile.x < _AstcBlockCountX && tile.y < _AstcBlockCountY) ? 1u : 0u;
+    uint2 origin = tile * 5u;
+
+    // Phase 1: 9-SampleLevel ({1.0, 2.5, 4.0} x {1.0, 2.5, 4.0}) hardware bilinear screen
+    float2 invSz = rcp(float2(_AstcSrcWidth, _AstcSrcHeight));
+    float2 maxCoord = float2(_AstcSrcWidth, _AstcSrcHeight) - 0.5;
+    float minAf = 1.0, maxAf = 0.0;
+    uint isMixedA = 0u;
+    uint rgbSmoothOk = 1u;
+    uint needFb = 0u;
+    uint firstA = 255u;
+    float3 minRawRgb = 1.0, maxRawRgb = 0.0;
+#if defined(ASTC5_SRGB)
+    float3 sMin9 = 255.0, sMax9 = 0.0;
+#endif
+    float3 s00 = 0.0, s10 = 0.0, s20 = 0.0;
+    float3 s01 = 0.0, s11 = 0.0, s21 = 0.0;
+    float3 s02 = 0.0, s12 = 0.0, s22 = 0.0;
+
+    if (inBounds != 0u)
+    {
+        [loop] for (uint by = 0u; by < 3u; ++by)
+        {
+            float sy = (by == 0u) ? 1.0 : ((by == 1u) ? 2.5 : 4.0);
+            [unroll] for (uint bx = 0u; bx < 3u; ++bx)
+            {
+                float sx = (bx == 0u) ? 1.0 : ((bx == 1u) ? 2.5 : 4.0);
+                float2 tc = min(float2(origin) + float2(sx, sy), maxCoord);
+                float4 raw = saturate(_AstcSourceTex.SampleLevel(sampler_LinearClamp, tc * invSz, (float)_AstcMipLevel));
+                minAf = min(minAf, raw.a);
+                maxAf = max(maxAf, raw.a);
+                if ((maxAf - minAf) > (53.0 / 255.0)) { isMixedA = 2u; break; }
+                if ((maxAf - minAf) > (0.18 / 255.0)) { isMixedA = 1u; }
+                if (isMixedA == 0u && rgbSmoothOk != 0u)
+                {
+                    minRawRgb = min(minRawRgb, raw.rgb);
+                    maxRawRgb = max(maxRawRgb, raw.rgb);
+#if defined(ASTC5_SRGB)
+                    float3 sf = ToSrgbFloat255Tile5(raw.rgb);
+                    sMin9 = min(sMin9, sf);
+                    sMax9 = max(sMax9, sf);
+                    float sLim = (minAf > (254.5 / 255.0)) ? 18.5 : 26.5;
+                    if (any((sMax9 - sMin9) > sLim))
+                    {
+                        rgbSmoothOk = 0u;
+                    }
+                    else
+                    {
+                        if (by == 0u)      { if (bx == 0u) s00 = sf; else if (bx == 1u) s10 = sf; else s20 = sf; }
+                        else if (by == 1u) { if (bx == 0u) s01 = sf; else if (bx == 1u) s11 = sf; else s21 = sf; }
+                        else               { if (bx == 0u) s02 = sf; else if (bx == 1u) s12 = sf; else s22 = sf; }
+                    }
+#else
+                    float rLim = (minAf > (254.5 / 255.0)) ? (5.5 / 255.0) : (30.0 / 255.0);
+                    if (any((maxRawRgb - minRawRgb) > rLim))
+                    {
+                        rgbSmoothOk = 0u;
+                    }
+                    else
+                    {
+                        float3 sf = raw.rgb * 255.0;
+                        if (by == 0u)      { if (bx == 0u) s00 = sf; else if (bx == 1u) s10 = sf; else s20 = sf; }
+                        else if (by == 1u) { if (bx == 0u) s01 = sf; else if (bx == 1u) s11 = sf; else s21 = sf; }
+                        else               { if (bx == 0u) s02 = sf; else if (bx == 1u) s12 = sf; else s22 = sf; }
+                    }
+#endif
+                }
+            }
+            if (isMixedA == 2u) break;
+        }
+    }
+
+    if (inBounds != 0u && isMixedA == 0u)
+    {
+        firstA = (uint)floor(minAf * 255.0 + 0.5);
+
+        if (rgbSmoothOk == 0u)
+        {
+            needFb = 1u;
+        }
+        // 1-color exact void extent fast exit
+        else if (all((maxRawRgb - minRawRgb) < (0.15 / 255.0)))
+        {
+            _AstcDestTex[tile] = AstcEncodeVoidExtentLDR(uint4((uint3)clamp(floor(s11 + 0.5), 0.0, 255.0), firstA) * 257u);
+        }
+        else
+        {
+            uint handled9 = 0u;
+            if (rgbSmoothOk != 0u)
+            {
+                float3 h00 = clamp((7.0 * s00 - s10) * (1.0 / 6.0), 0.0, 255.0);
+                float3 h20 = clamp((7.0 * s20 - s10) * (1.0 / 6.0), 0.0, 255.0);
+                float3 h01 = clamp((7.0 * s01 - s11) * (1.0 / 6.0), 0.0, 255.0);
+                float3 h21 = clamp((7.0 * s21 - s11) * (1.0 / 6.0), 0.0, 255.0);
+                float3 h02 = clamp((7.0 * s02 - s12) * (1.0 / 6.0), 0.0, 255.0);
+                float3 h22 = clamp((7.0 * s22 - s12) * (1.0 / 6.0), 0.0, 255.0);
+
+                float3 k00 = clamp((7.0 * h00 - h01) * (1.0 / 6.0), 0.0, 255.0);
+                float3 k10 = clamp((7.0 * s10 - s11) * (1.0 / 6.0), 0.0, 255.0);
+                float3 k20 = clamp((7.0 * h20 - h21) * (1.0 / 6.0), 0.0, 255.0);
+                float3 k01 = h01;
+                float3 k11 = s11;
+                float3 k21 = h21;
+                float3 k02 = clamp((7.0 * h02 - h01) * (1.0 / 6.0), 0.0, 255.0);
+                float3 k12 = clamp((7.0 * s12 - s11) * (1.0 / 6.0), 0.0, 255.0);
+                float3 k22 = clamp((7.0 * h22 - h21) * (1.0 / 6.0), 0.0, 255.0);
+
+                float3 kMin = min(min(min(k00, k10), min(k20, k01)), min(min(k11, k21), min(min(k02, k12), k22)));
+                float3 kMax = max(max(max(k00, k10), max(k20, k01)), max(max(k11, k21), max(max(k02, k12), k22)));
+                float3 kSp = kMax - kMin;
+                float kSpan = max(kSp.r, max(kSp.g, kSp.b));
+
+#if defined(ASTC5_SRGB)
+                uint fast9Ok = ((firstA < 255u && kSpan < 26.0) || (firstA == 255u && kSpan <= 18.0)) ? 1u : 0u;
+#else
+                uint fast9Ok = ((firstA < 255u && kSpan < 26.0) || (firstA == 255u && kSpan <= 6.2)) ? 1u : 0u;
+#endif
+                if (fast9Ok != 0u)
+                {
+                    float3 sumC9 = 4.0 * (s00 + s20 + s02 + s22) + 2.0 * (s10 + s01 + s21 + s12) + s11;
+                    float3 meanC9 = sumC9 * (1.0 / 25.0);
+                    float3 sumK = 2.25 * (k00 + k20 + k02 + k22) + 3.0 * (k10 + k01 + k21 + k12) + 4.0 * k11;
+                    float l00 = k00.r + k00.g + k00.b, l10 = k10.r + k10.g + k10.b, l20 = k20.r + k20.g + k20.b;
+                    float l01 = k01.r + k01.g + k01.b, l11 = k11.r + k11.g + k11.b, l21 = k21.r + k21.g + k21.b;
+                    float l02 = k02.r + k02.g + k02.b, l12 = k12.r + k12.g + k12.b, l22 = k22.r + k22.g + k22.b;
+                    float meanL = (sumK.r + sumK.g + sumK.b) * (1.0 / 25.0);
+                    float3 cL = 2.25 * (k00 * l00 + k20 * l20 + k02 * l02 + k22 * l22)
+                              + 3.0  * (k10 * l10 + k01 * l01 + k21 * l21 + k12 * l12)
+                              + 4.0  * (k11 * l11)
+                              - sumK * meanL;
+                    float cl2 = dot(cL, cL);
+                    float3 ax3 = (cl2 > 1e-8) ? (cL * rsqrt(cl2)) : float3(0.57735027, 0.57735027, 0.57735027);
+                    if (ax3.r + ax3.g + ax3.b < 0.0) ax3 = -ax3;
+                    float3 blo = (ax3 >= 0.0) ? kMin : kMax;
+                    float3 bhi = (ax3 >= 0.0) ? kMax : kMin;
+                    float3 e0 = clamp(meanC9 + ax3 * (dot(blo - meanC9, ax3) * 1.04), 0.0, 255.0);
+                    float3 e1 = clamp(meanC9 + ax3 * (dot(bhi - meanC9, ax3) * 1.04), 0.0, 255.0);
+                    if (dot(e1 - e0, e1 - e0) < 1.0) { e0 = kMin; e1 = kMax; }
+
+                    float3 dv = e1 - e0;
+                    float3 proj = dv / max(dot(dv, dv), 1e-4);
+                    uint3 a0 = uint3(
+                        QuantW5_Pow2(saturate(dot(k00 - e0, proj)), ASTC_QUANT_32),
+                        QuantW5_Pow2(saturate(dot(k10 - e0, proj)), ASTC_QUANT_32),
+                        QuantW5_Pow2(saturate(dot(k20 - e0, proj)), ASTC_QUANT_32));
+                    uint3 a1 = uint3(
+                        QuantW5_Pow2(saturate(dot(k01 - e0, proj)), ASTC_QUANT_32),
+                        QuantW5_Pow2(saturate(dot(k11 - e0, proj)), ASTC_QUANT_32),
+                        QuantW5_Pow2(saturate(dot(k21 - e0, proj)), ASTC_QUANT_32));
+                    uint3 a2 = uint3(
+                        QuantW5_Pow2(saturate(dot(k02 - e0, proj)), ASTC_QUANT_32),
+                        QuantW5_Pow2(saturate(dot(k12 - e0, proj)), ASTC_QUANT_32),
+                        QuantW5_Pow2(saturate(dot(k22 - e0, proj)), ASTC_QUANT_32));
+
+                    float3 w0 = float3(UnquantW5_Pow2(a0.x, ASTC_QUANT_32), UnquantW5_Pow2(a0.y, ASTC_QUANT_32), UnquantW5_Pow2(a0.z, ASTC_QUANT_32)) * (1.0 / 64.0);
+                    float3 w1 = float3(UnquantW5_Pow2(a1.x, ASTC_QUANT_32), UnquantW5_Pow2(a1.y, ASTC_QUANT_32), UnquantW5_Pow2(a1.z, ASTC_QUANT_32)) * (1.0 / 64.0);
+                    float3 w2 = float3(UnquantW5_Pow2(a2.x, ASTC_QUANT_32), UnquantW5_Pow2(a2.y, ASTC_QUANT_32), UnquantW5_Pow2(a2.z, ASTC_QUANT_32)) * (1.0 / 64.0);
+                    float sw9 = dot(float3(2.25, 3.0, 2.25), w0 + w2) + dot(float3(3.0, 4.0, 3.0), w1);
+                    float sw2_9 = EvalSw2_3x3_5(w0, w1, w2);
+                    float3 swp9 = (k00 - e0) * (2.25 * w0.x) + (k10 - e0) * (3.0 * w0.y) + (k20 - e0) * (2.25 * w0.z)
+                                + (k01 - e0) * (3.0  * w1.x) + (k11 - e0) * (4.0 * w1.y) + (k21 - e0) * (3.0  * w1.z)
+                                + (k02 - e0) * (2.25 * w2.x) + (k12 - e0) * (3.0 * w2.y) + (k22 - e0) * (2.25 * w2.z);
+                    float3 sp = sumC9 - 25.0 * e0;
+                    float3 ne0 = e0, ne1 = e1;
+                    float dt = 25.0 * sw2_9 - sw9 * sw9;
+                    if (dt > 1e-4)
+                    {
+                        float3 d = (25.0 * swp9 - sw9 * sp) / dt;
+                        float3 r0 = e0 + (sp - d * sw9) * (1.0 / 25.0);
+                        ne0 = clamp(r0, 0.0, 255.0); ne1 = clamp(r0 + d, 0.0, 255.0);
+                    }
+                    uint4 ep0 = 0u; uint2 ep1 = 0u; uint3 u0, u1; uint fl = 0u;
+                    uint cem9 = (firstA == 255u) ? 8u : 12u;
+                    uint epCnt9 = (firstA == 255u) ? 6u : 8u;
+                    if (firstA == 255u) QuantRgbPow2_5(ne0, ne1, 8u, 0u, ep0, ep1, u0, u1, fl);
+                    else                QuantConstAlphaPow2_5(ne0, ne1, firstA, 1u, 8u, ep0, ep1, u0, u1, fl);
+                    _AstcDestTex[tile] = Finalize1P_Pow2_5(0x3bfu, cem9, 8u, epCnt9, ep0, ep1, PackGrid3x3_5b_5(a0, a1, a2), 45u, fl);
+                    handled9 = 1u;
+                }
+            }
+            if (handled9 == 0u) needFb = 1u;
+        }
+    }
+
+    // Wave-coalesced enqueue: QueueA (constA fallback), QueueB (smooth mixedA), QueueC (sharp mixedA)
+    if (groupIdx == 0u) { gsFbCnt = 0u; gsMixCnt = 0u; gsShpCnt = 0u; }
+    GroupMemoryBarrierWithGroupSync();
+    uint qSlot = 0u;
+    if (needFb != 0u)                          InterlockedAdd(gsFbCnt,  1u, qSlot);
+    else if (inBounds != 0u && isMixedA == 1u) InterlockedAdd(gsMixCnt, 1u, qSlot);
+    else if (inBounds != 0u && isMixedA == 2u) InterlockedAdd(gsShpCnt, 1u, qSlot);
+    GroupMemoryBarrierWithGroupSync();
+    if (groupIdx == 0u)
+    {
+        uint ign;
+        if (gsFbCnt > 0u)
+        {
+            _AstcQueueA.InterlockedAdd(12u, gsFbCnt, gsFbBase);
+            _AstcQueueA.InterlockedMax(0u, ((gsFbBase + gsFbCnt - 1u) >> 6u) + 1u, ign);
+        }
+        if (gsMixCnt > 0u)
+        {
+            _AstcQueueB.InterlockedAdd(12u, gsMixCnt, gsMixBase);
+            _AstcQueueB.InterlockedMax(0u, ((gsMixBase + gsMixCnt - 1u) >> 6u) + 1u, ign);
+        }
+        if (gsShpCnt > 0u)
+        {
+            _AstcQueueC.InterlockedAdd(12u, gsShpCnt, gsShpBase);
+            _AstcQueueC.InterlockedMax(0u, ((gsShpBase + gsShpCnt - 1u) >> 6u) + 1u, ign);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (needFb != 0u)
+        _AstcQueueA.Store(16u + (gsFbBase + qSlot) * 4u, tile.x | (tile.y << 12u) | (firstA << 24u));
+    else if (inBounds != 0u && isMixedA == 1u)
+        _AstcQueueB.Store(16u + (gsMixBase + qSlot) * 4u, tile.x | (tile.y << 16u));
+    else if (inBounds != 0u && isMixedA == 2u)
+        _AstcQueueC.Store(16u + (gsShpBase + qSlot) * 4u, tile.x | (tile.y << 16u));
+}
+
+#if defined(ASTC5_SRGB)
+[numthreads(8, 8, 1)] void Fast5Opaque_Only_Srgb(uint3 id : SV_DispatchThreadID, uint groupIdx : SV_GroupIndex) { Fast5Opaque_Only_Core(id, groupIdx); }
+#else
+[numthreads(8, 8, 1)] void Fast5Opaque_Only_Lin(uint3 id : SV_DispatchThreadID, uint groupIdx : SV_GroupIndex)  { Fast5Opaque_Only_Core(id, groupIdx); }
+#endif
+#endif
+
+// ---------- 1D COMPACTED CONST-ALPHA FALLBACK KERNEL (QueueA -> exact 25-pixel Phase 2) ----------
+
+#if defined(F5_OPAQUE_FB_ONLY)
+void Fast5Opaque_Fallback_Only_Core(uint tid)
+{
+    if (tid >= _AstcQueueRead.Load(12u)) return;
+    uint packed = _AstcQueueRead.Load(16u + tid * 4u);
+    uint2 tile = uint2(packed & 0xFFFu, (packed >> 12u) & 0xFFFu);
+    uint firstA = packed >> 24u;
+    uint2 origin = tile * 5u;
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+
+    // Phase 2: Exact 25-pixel fallback (only non-smooth constant-alpha blocks)
+    uint3 minCu = uint3(255u, 255u, 255u), maxCu = 0u;
+    float3 sumC = 0.0, sumC2 = 0.0;
+#if defined(ASTC5_SRGB)
+    float sumL = 0.0, sumL2 = 0.0;
+    float3 covL = 0.0;
+    uint thirdPk = 0xFFFFFFFFu, threeColorOk = 1u;
+#else
+    float c01 = 0.0, c02 = 0.0, c12 = 0.0;
+#endif
+    GridProj5 gpR, gpG, gpB;
+    gpR.rowLo = 0u; gpR.row4Lo = 0u; gpR.col4Pk = 0u;
+    gpG.rowLo = 0u; gpG.row4Lo = 0u; gpG.col4Pk = 0u;
+    gpB.rowLo = 0u; gpB.row4Lo = 0u; gpB.col4Pk = 0u;
+    uint firstPk = 0u, secondPk = 0xFFFFFFFFu, twoColorOk = 1u, maskSecond25 = 0u;
+
+    [loop] for (uint y = 0u; y < 5u; ++y)
+    {
+        uint loR = 0u, c4R = 0u, loG = 0u, c4G = 0u, loB = 0u, c4B = 0u;
+        [unroll] for (uint x = 0u; x < 5u; ++x)
+        {
+            uint3 p = LoadPxRgb5(origin, last, x, y);
+            minCu = min(minCu, p); maxCu = max(maxCu, p);
+            if (x < 4u) { uint sh = x * 8u; loR |= p.r << sh; loG |= p.g << sh; loB |= p.b << sh; }
+            else        { c4R = p.r; c4G = p.g; c4B = p.b; }
+            uint pIdx = y * 5u + x;
+            uint pk = (p.r & 255u) | ((p.g & 255u) << 8u) | ((p.b & 255u) << 16u);
+            if (pIdx == 0u)
+            {
+                firstPk = pk;
+            }
+#if defined(ASTC5_SRGB)
+            else if (threeColorOk != 0u && pk != firstPk)
+            {
+                if (secondPk == 0xFFFFFFFFu || pk == secondPk)
+                {
+                    secondPk = pk;
+                    maskSecond25 |= (1u << pIdx);
+                }
+                else
+                {
+                    twoColorOk = 0u;
+                    if (thirdPk == 0xFFFFFFFFu || pk == thirdPk) thirdPk = pk;
+                    else threeColorOk = 0u;
+                }
+            }
+#else
+            else if (twoColorOk != 0u && pk != firstPk)
+            {
+                if (secondPk == 0xFFFFFFFFu || pk == secondPk) { secondPk = pk; maskSecond25 |= (1u << pIdx); }
+                else twoColorOk = 0u;
+            }
+#endif
+            float3 cf = (float3)p;
+            sumC += cf;
+#if defined(ASTC5_SRGB)
+            if (firstA < 255u) sumC2 += cf * cf;
+            float l = cf.r + cf.g + cf.b;
+            sumL += l; sumL2 += l * l; covL += cf * l;
+#else
+            sumC2 += cf * cf;
+            c01 += cf.x * cf.y; c02 += cf.x * cf.z; c12 += cf.y * cf.z;
+#endif
+        }
+        SetGridRow5(gpR, y, loR, c4R);
+        SetGridRow5(gpG, y, loG, c4G);
+        SetGridRow5(gpB, y, loB, c4B);
+    }
+
+    if (secondPk == 0xFFFFFFFFu)
+    {
+        _AstcDestTex[tile] = AstcEncodeVoidExtentLDR(uint4(minCu, firstA) * 257u);
+        return;
+    }
+    if (twoColorOk != 0u)
+    {
+        uint3 c0 = uint3(firstPk & 255u, (firstPk >> 8u) & 255u, (firstPk >> 16u) & 255u);
+        uint3 c1 = uint3(secondPk & 255u, (secondPk >> 8u) & 255u, (secondPk >> 16u) & 255u);
+        uint fl2 = 0u;
+        if (c0.r + c0.g + c0.b > c1.r + c1.g + c1.b) { uint3 t = c0; c0 = c1; c1 = t; fl2 = 1u; }
+        uint4 ep0_2 = 0u; uint2 ep1_2 = 0u;
+        StoreEpByte5(ep0_2, ep1_2, 0u, c0.r); StoreEpByte5(ep0_2, ep1_2, 1u, c1.r);
+        StoreEpByte5(ep0_2, ep1_2, 2u, c0.g); StoreEpByte5(ep0_2, ep1_2, 3u, c1.g);
+        StoreEpByte5(ep0_2, ep1_2, 4u, c0.b); StoreEpByte5(ep0_2, ep1_2, 5u, c1.b);
+        uint isOp2 = (firstA == 255u) ? 1u : 0u;
+        if (isOp2 == 0u) { StoreEpByte5(ep0_2, ep1_2, 6u, firstA); StoreEpByte5(ep0_2, ep1_2, 7u, firstA); }
+        _AstcDestTex[tile] = Finalize1P_Pow2_5(0x0e1u, (isOp2 != 0u) ? 8u : 12u, 8u, (isOp2 != 0u) ? 6u : 8u, ep0_2, ep1_2, uint4(maskSecond25, 0u, 0u, 0u), 25u, fl2);
+        return;
+    }
+
+    uint3 spanRgb = maxCu - minCu;
+    uint maxSpan = max(spanRgb.r, max(spanRgb.g, spanRgb.b));
+
+#if defined(ASTC5_SRGB)
+    if (threeColorOk != 0u && firstA == 255u && maxSpan >= 16u)
+    {
+        ENQUEUE_FIVE_FAST_TAG3C(_AstcQueueD, tile);
+        return;
+    }
+#endif
+
+    float3 meanC = sumC * (1.0 / 25.0);
+    float3 e0 = meanC, e1 = meanC;
+    uint bestCcs = 0u;
+#if defined(ASTC5_SRGB)
+    {
+        float meanL = sumL * (1.0 / 25.0);
+        float varL = max(sumL2 - sumL * meanL, 0.0);
+        float3 cL = covL - sumC * meanL;
+        float cl2 = dot(cL, cL);
+        float3 ax3 = (varL > 1e-4 && cl2 > 1e-8) ? (cL * rsqrt(cl2)) : float3(0.57735027, 0.57735027, 0.57735027);
+        if (ax3.r + ax3.g + ax3.b < 0.0) ax3 = -ax3;
+        EndpointsFromAxis3_5(meanC, (float3)minCu, (float3)maxCu, ax3, float3(1.0, 1.0, 1.0), e0, e1);
+    }
+#else
+    float3 varC = max(sumC2 - sumC * meanC, 0.0);
+    float cov01 = c01 - sumC.x * meanC.y;
+    float cov02 = c02 - sumC.x * meanC.z;
+    float cov12 = c12 - sumC.y * meanC.z;
+    if (firstA < 255u)
+    {
+        float3 cL = float3(varC.r + cov01 + cov02, cov01 + varC.g + cov12, cov02 + cov12 + varC.b);
+        float cl2 = dot(cL, cL);
+        float3 ax3 = (cl2 > 1e-8) ? (cL * rsqrt(cl2)) : float3(0.57735027, 0.57735027, 0.57735027);
+        if (ax3.r + ax3.g + ax3.b < 0.0) ax3 = -ax3;
+        EndpointsFromAxis3_5(meanC, (float3)minCu, (float3)maxCu, ax3, float3(1.0, 1.0, 1.0), e0, e1);
+    }
+#endif
+
+    uint bBm = 0x0f3u, bCem = 8u, bEpB = 6u, bEpCnt = 6u, bWBits = 75u, bFl = 0u, bIsDp = 0u;
+    uint4 bPr = 0u, bEp0 = 0u;
+    uint2 bEp1 = 0u;
+    uint bestErr = 0u;
+
+    if (firstA < 255u)
+    {
+        // High-contrast isZeroA: exact 9-knot TransposeSum3x3_5+EvalSw2_3x3_5 (0x3bf) vs lightweight 5x5 W2 (0x0e1)
+        float3 dv = e1 - e0;
+        float3 proj = dv / max(dot(dv, dv), 1e-4);
+        float3 sp = sumC - 25.0 * e0;
+        float sp2 = max((sumC2.r + sumC2.g + sumC2.b) - 2.0 * dot(e0, sumC) + 25.0 * dot(e0, e0), 0.0);
+
+        // Candidate A: 0x3bf (3x3 W32 C12 E256) with ZERO PickUpsample3x3_5 loop!
+        {
+            float3 qr0, qr1, qr2, qg0, qg1, qg2, qb0, qb1, qb2;
+            TransposeSum3x3_5(gpR, qr0, qr1, qr2);
+            TransposeSum3x3_5(gpG, qg0, qg1, qg2);
+            TransposeSum3x3_5(gpB, qb0, qb1, qb2);
+            uint3 a0 = 0u, a1 = 0u, a2 = 0u;
+            float3 w0 = 0.0, w1 = 0.0, w2 = 0.0;
+            float3 sumQw = 0.0;
+            [unroll] for (uint gy = 0u; gy < 3u; ++gy)
+            {
+                float3 rv = (gy == 0u) ? qr0 : ((gy == 1u) ? qr1 : qr2);
+                float3 gv = (gy == 0u) ? qg0 : ((gy == 1u) ? qg1 : qg2);
+                float3 bv = (gy == 0u) ? qb0 : ((gy == 1u) ? qb1 : qb2);
+                float invAy = (gy == 1u) ? 0.5 : (1.0 / 1.5);
+                [unroll] for (uint gx = 0u; gx < 3u; ++gx)
+                {
+                    float invA = invAy * ((gx == 1u) ? 0.5 : (1.0 / 1.5));
+                    float3 qv = float3(
+                        (gx == 0u) ? rv.x : ((gx == 1u) ? rv.y : rv.z),
+                        (gx == 0u) ? gv.x : ((gx == 1u) ? gv.y : gv.z),
+                        (gx == 0u) ? bv.x : ((gx == 1u) ? bv.y : bv.z));
+                    uint rk = QuantW5_Pow2(saturate(dot(qv * invA - e0, proj)), ASTC_QUANT_32);
+                    float wf = (float)UnquantW5_Pow2(rk, ASTC_QUANT_32) * (1.0 / 64.0);
+                    sumQw += qv * wf;
+                    if (gy == 0u)      { if (gx == 0u) { a0.x = rk; w0.x = wf; } else if (gx == 1u) { a0.y = rk; w0.y = wf; } else { a0.z = rk; w0.z = wf; } }
+                    else if (gy == 1u) { if (gx == 0u) { a1.x = rk; w1.x = wf; } else if (gx == 1u) { a1.y = rk; w1.y = wf; } else { a1.z = rk; w1.z = wf; } }
+                    else               { if (gx == 0u) { a2.x = rk; w2.x = wf; } else if (gx == 1u) { a2.y = rk; w2.y = wf; } else { a2.z = rk; w2.z = wf; } }
+                }
+            }
+            float sw3 = dot(float3(2.25, 3.0, 2.25), w0 + w2) + dot(float3(3.0, 4.0, 3.0), w1);
+            float sw3_2 = EvalSw2_3x3_5(w0, w1, w2);
+            float3 swp3 = sumQw - e0 * sw3;
+            LsStatsRgb5 st3; st3.sp2 = sp2; st3.sp = sp; st3.swp = swp3; st3.sw = sw3; st3.sw2 = sw3_2;
+            float3 ne0 = e0, ne1 = e1;
+            float dt = 25.0 * sw3_2 - sw3 * sw3;
+            if (dt > 1e-4) { float3 d = (25.0 * swp3 - sw3 * sp) / dt; float3 r0 = e0 + (sp - d * sw3) * (1.0 / 25.0); ne0 = clamp(r0, 0.0, 255.0); ne1 = clamp(r0 + d, 0.0, 255.0); }
+            uint3 u0, u1;
+            QuantConstAlphaPow2_5(ne0, ne1, firstA, 1u, 8u, bEp0, bEp1, u0, u1, bFl);
+            bestErr = EvalLsSseRgb5(st3, 25.0, e0, u0, u1, bFl);
+            bBm = 0x3bfu; bCem = 12u; bEpB = 8u; bEpCnt = 8u; bPr = PackGrid3x3_5b_5(a0, a1, a2); bWBits = 45u; bIsDp = 0u;
+        }
+
+        // Candidate B: 0x0e1 (5x5 W2 C12 E256) lightweight bitmask loop
+        {
+            uint wMask25 = 0u;
+            float sw2 = 0.0;
+            float3 swp2 = 0.0;
+            [loop] for (uint y2 = 0u; y2 < 5u; ++y2)
+            {
+                uint rloR, r4R, rloG, r4G, rloB, r4B;
+                GetGridRow5(gpR, y2, rloR, r4R); GetGridRow5(gpG, y2, rloG, r4G); GetGridRow5(gpB, y2, rloB, r4B);
+                [unroll] for (uint x2 = 0u; x2 < 5u; ++x2)
+                {
+                    float3 dp = GetCachedRgbRowPx5(rloR, r4R, rloG, r4G, rloB, r4B, x2) - e0;
+                    if (dot(dp, proj) >= 0.5) { wMask25 |= (1u << (y2 * 5u + x2)); sw2 += 1.0; swp2 += dp; }
+                }
+            }
+            LsStatsRgb5 st2; st2.sp2 = sp2; st2.sp = sp; st2.swp = swp2; st2.sw = sw2; st2.sw2 = sw2;
+            float3 ne0 = e0, ne1 = e1;
+            float dt = 25.0 * sw2 - sw2 * sw2;
+            if (dt > 1e-4) { float3 d = (25.0 * swp2 - sw2 * sp) / dt; float3 r0 = e0 + (sp - d * sw2) * (1.0 / 25.0); ne0 = clamp(r0, 0.0, 255.0); ne1 = clamp(r0 + d, 0.0, 255.0); }
+            uint4 ep0_2; uint2 ep1_2; uint3 u0, u1; uint fl2;
+            QuantConstAlphaPow2_5(ne0, ne1, firstA, 1u, 8u, ep0_2, ep1_2, u0, u1, fl2);
+            uint sse2 = EvalLsSseRgb5(st2, 25.0, e0, u0, u1, fl2);
+            if (sse2 < bestErr)
+            {
+                bestErr = sse2; bBm = 0x0e1u; bPr = uint4(wMask25, 0u, 0u, 0u); bWBits = 25u;
+                bEp0 = ep0_2; bEp1 = ep1_2; bFl = fl2;
+            }
+        }
+    }
+    else
+    {
+#if !defined(ASTC5_SRGB)
+        // Closed-form 2x2 optimal dual-plane 3x3 DP (zero PcaAxis3_5, zero 1P W8 divergence, zero CEM9/6)
+        float dGB = varC.g - varC.b, discGB = sqrt(max(dGB * dGB + 4.0 * cov12 * cov12, 0.0));
+        float dRB = varC.r - varC.b, discRB = sqrt(max(dRB * dRB + 4.0 * cov02 * cov02, 0.0));
+        float dRG = varC.r - varC.g, discRG = sqrt(max(dRG * dRG + 4.0 * cov01 * cov01, 0.0));
+        float l0 = varC.g + varC.b - discGB;
+        float l1 = varC.r + varC.b - discRB;
+        float l2 = varC.r + varC.g - discRG;
+        bestCcs = (l0 <= l1 && l0 <= l2) ? 0u : ((l1 <= l2) ? 1u : 2u);
+
+        float3 mask1 = float3((bestCcs == 0u) ? 1.0 : 0.0, (bestCcs == 1u) ? 1.0 : 0.0, (bestCcs == 2u) ? 1.0 : 0.0);
+        float3 mask0 = 1.0 - mask1;
+
+        float va  = (bestCcs == 0u) ? varC.g : varC.r;
+        float vb  = (bestCcs == 2u) ? varC.g : varC.b;
+        float cab = (bestCcs == 0u) ? cov12  : ((bestCcs == 1u) ? cov02  : cov01);
+        float dsc = (bestCcs == 0u) ? discGB : ((bestCcs == 1u) ? discRB : discRG);
+        float dff = va - vb;
+        float vx  = (va >= vb) ? (0.5 * (dff + dsc)) : cab;
+        float vy  = (va >= vb) ? cab : (0.5 * (-dff + dsc));
+        float n2  = vx * vx + vy * vy;
+        float2 ax2 = (n2 > 1e-12) ? (float2(vx, vy) * rsqrt(n2)) : ((va >= vb) ? float2(1.0, 0.0) : float2(0.0, 1.0));
+        if (ax2.x + ax2.y < 0.0) ax2 = -ax2;
+        float3 ax0 = (bestCcs == 0u) ? float3(0.0, ax2.x, ax2.y)
+                   : ((bestCcs == 1u) ? float3(ax2.x, 0.0, ax2.y) : float3(ax2.x, ax2.y, 0.0));
+
+        float3 de0_0, de1_0;
+        EndpointsFromAxis3_5(meanC, (float3)minCu, (float3)maxCu, ax0, mask0, de0_0, de1_0);
+        float cMin1 = dot((float3)minCu, mask1), cMax1 = dot((float3)maxCu, mask1);
+        float invSpan1 = (cMax1 > cMin1) ? (1.0 / (cMax1 - cMin1)) : 0.0;
+        float3 de0 = de0_0 + cMin1 * mask1;
+        float3 de1 = de1_0 + cMax1 * mask1;
+        float3 dv0 = (de1 - de0) * mask0;
+        float3 proj0 = dv0 / max(dot(dv0, dv0), 1e-4);
+
+        uint useQ8 = (maxSpan < 28u) ? 1u : 0u;
+        uint qD    = (useQ8 != 0u) ? ASTC_QUANT_8 : ASTC_QUANT_16;
+        bBm   = (useQ8 != 0u) ? 0x5bfu : 0x7aeu;
+        bEpB  = (useQ8 != 0u) ? 8u : 6u;
+        bWBits = (useQ8 != 0u) ? 54u : 72u;
+        bEpCnt = 6u; bIsDp = 1u; bCem = 8u;
+
+        float3 qr0, qr1, qr2, qg0, qg1, qg2, qb0, qb1, qb2;
+        TransposeSum3x3_5(gpR, qr0, qr1, qr2);
+        TransposeSum3x3_5(gpG, qg0, qg1, qg2);
+        TransposeSum3x3_5(gpB, qb0, qb1, qb2);
+        uint3 a0 = 0u, a1 = 0u, a2 = 0u, b0 = 0u, b1 = 0u, b2 = 0u;
+        float3 w0_0 = 0.0, w0_1 = 0.0, w0_2 = 0.0;
+        float3 w1_0 = 0.0, w1_1 = 0.0, w1_2 = 0.0;
+        float3 sumQw0 = 0.0;
+        float sumQw1C = 0.0;
+        [unroll] for (uint gy = 0u; gy < 3u; ++gy)
+        {
+            float3 rv = (gy == 0u) ? qr0 : ((gy == 1u) ? qr1 : qr2);
+            float3 gv = (gy == 0u) ? qg0 : ((gy == 1u) ? qg1 : qg2);
+            float3 bv = (gy == 0u) ? qb0 : ((gy == 1u) ? qb1 : qb2);
+            float invAy = (gy == 1u) ? 0.5 : (1.0 / 1.5);
+            [unroll] for (uint gx = 0u; gx < 3u; ++gx)
+            {
+                float invA = invAy * ((gx == 1u) ? 0.5 : (1.0 / 1.5));
+                float3 qv = float3(
+                    (gx == 0u) ? rv.x : ((gx == 1u) ? rv.y : rv.z),
+                    (gx == 0u) ? gv.x : ((gx == 1u) ? gv.y : gv.z),
+                    (gx == 0u) ? bv.x : ((gx == 1u) ? bv.y : bv.z));
+                float3 cf = qv * invA;
+                uint r0 = QuantW5_Pow2(saturate(dot((cf - de0) * mask0, proj0)), qD);
+                uint r1 = QuantW5_Pow2(saturate((dot(cf, mask1) - cMin1) * invSpan1), qD);
+                float wf0 = (float)UnquantW5_Pow2(r0, qD) * (1.0 / 64.0);
+                float wf1 = (float)UnquantW5_Pow2(r1, qD) * (1.0 / 64.0);
+                sumQw0 += qv * wf0;
+                sumQw1C += dot(qv, mask1) * wf1;
+                if (gy == 0u)      { if (gx == 0u) { a0.x = r0; b0.x = r1; w0_0.x = wf0; w1_0.x = wf1; } else if (gx == 1u) { a0.y = r0; b0.y = r1; w0_0.y = wf0; w1_0.y = wf1; } else { a0.z = r0; b0.z = r1; w0_0.z = wf0; w1_0.z = wf1; } }
+                else if (gy == 1u) { if (gx == 0u) { a1.x = r0; b1.x = r1; w0_1.x = wf0; w1_1.x = wf1; } else if (gx == 1u) { a1.y = r0; b1.y = r1; w0_1.y = wf0; w1_1.y = wf1; } else { a1.z = r0; b1.z = r1; w0_1.z = wf0; w1_1.z = wf1; } }
+                else               { if (gx == 0u) { a2.x = r0; b2.x = r1; w0_2.x = wf0; w1_2.x = wf1; } else if (gx == 1u) { a2.y = r0; b2.y = r1; w0_2.y = wf0; w1_2.y = wf1; } else { a2.z = r0; b2.z = r1; w0_2.z = wf0; w1_2.z = wf1; } }
+            }
+        }
+        bPr = PackDp3x3_Pow2_5(a0, a1, a2, b0, b1, b2, useQ8);
+        float sw0 = dot(float3(2.25, 3.0, 2.25), w0_0 + w0_2) + dot(float3(3.0, 4.0, 3.0), w0_1);
+        float sw20 = EvalSw2_3x3_5(w0_0, w0_1, w0_2);
+        float sw1 = dot(float3(2.25, 3.0, 2.25), w1_0 + w1_2) + dot(float3(3.0, 4.0, 3.0), w1_1);
+        float sw21 = EvalSw2_3x3_5(w1_0, w1_1, w1_2);
+        float3 sp = sumC - 25.0 * de0;
+        float3 swp0 = sumQw0 - de0 * sw0;
+        float swp1C = sumQw1C - cMin1 * sw1;
+
+        float3 ne0 = de0, ne1 = de1;
+        float dt0 = 25.0 * sw20 - sw0 * sw0;
+        if (dt0 > 1e-4) { float3 d0 = (25.0 * swp0 - sw0 * sp) / dt0; float3 raw0 = de0 + (sp - d0 * sw0) * (1.0 / 25.0); ne0 = clamp(raw0, 0.0, 255.0); ne1 = clamp(raw0 + d0, 0.0, 255.0); }
+        float dt1 = 25.0 * sw21 - sw1 * sw1;
+        if (dt1 > 1e-4) { float spC = dot(sp, mask1); float d1 = (25.0 * swp1C - sw1 * spC) / dt1; float raw1 = cMin1 + (spC - d1 * sw1) * (1.0 / 25.0); ne0 = ne0 * mask0 + clamp(raw1, 0.0, 255.0) * mask1; ne1 = ne1 * mask0 + clamp(raw1 + d1, 0.0, 255.0) * mask1; }
+        uint3 u0, u1;
+        QuantRgbPow2_5(ne0, ne1, bEpB, 0u, bEp0, bEp1, u0, u1, bFl);
+        float3 sp2Dp = max(sumC2 - 2.0 * de0 * sumC + 25.0 * de0 * de0, 0.0);
+        bestErr = EvalLsSseDpRgb5(sp2Dp, sp, swp0, sw0, sw20, swp1C, sw1, sw21, 25.0, de0, mask0, bestCcs, u0, u1, bFl);
+#else
+        // Ultra-lean linear-rank 5x5 W8 C8 E64 refit (zero sp2, zero UnquantW5_Q8, zero CEM9/CEM6)
+        float3 dv = e1 - e0;
+        float3 prj7 = dv * (7.0 / max(dot(dv, dv), 1e-4));
+        float bias7 = 0.5 - dot(e0, prj7);
+        uint r0 = 0u, r1 = 0u, r2 = 0u, r3 = 0u, r4 = 0u;
+        float sw = 0.0, sw2 = 0.0;
+        float3 swp = 0.0;
+        [loop] for (uint y2 = 0u; y2 < 5u; ++y2)
+        {
+            uint rloR, r4R, rloG, r4G, rloB, r4B;
+            GetGridRow5(gpR, y2, rloR, r4R); GetGridRow5(gpG, y2, rloG, r4G); GetGridRow5(gpB, y2, rloB, r4B);
+            uint rowBits = 0u;
+            [unroll] for (uint x2 = 0u; x2 < 5u; ++x2)
+            {
+                float3 cf = GetCachedRgbRowPx5(rloR, r4R, rloG, r4G, rloB, r4B, x2);
+                uint rk = (uint)clamp(dot(cf, prj7) + bias7, 0.0, 7.0);
+                rowBits |= (rk << (x2 * 3u));
+                float wf = (float)rk;
+                sw += wf; sw2 += wf * wf; swp += cf * wf;
+            }
+            if (y2 == 0u) r0 = rowBits;
+            else if (y2 == 1u) r1 = rowBits;
+            else if (y2 == 2u) r2 = rowBits;
+            else if (y2 == 3u) r3 = rowBits;
+            else r4 = rowBits;
+        }
+        float3 ne0 = e0, ne1 = e1;
+        float dt = 25.0 * sw2 - sw * sw;
+        if (dt > 1e-4)
+        {
+            float3 d = (25.0 * swp - sw * sumC) / dt;
+            float3 raw0 = (sumC - d * sw) * (1.0 / 25.0);
+            ne0 = clamp(raw0, 0.0, 255.0);
+            ne1 = clamp(raw0 + d * 7.0, 0.0, 255.0);
+        }
+        bBm = 0x0f3u; bCem = 8u; bEpB = 6u; bEpCnt = 6u;
+        bPr = PackRows5x5_3b_5(r0, r1, r2, r3, r4); bWBits = 75u; bIsDp = 0u;
+        uint3 u0, u1;
+        QuantRgbPow2_5(ne0, ne1, 6u, 0u, bEp0, bEp1, u0, u1, bFl);
+#endif
+    }
+
+    uint4 wRev = AstcReverse128(PackW_Pow2_5(bPr, bWBits, bFl));
+    uint4 hdr = uint4(bBm | (bCem << 13u), 0u, 0u, 0u);
+    PackEpPow2_5(hdr, 17u, bEpB, bEpCnt, bEp0, bEp1);
+    if (bIsDp != 0u) WriteEpBits128_5(hdr, 126u - bWBits, 2u, bestCcs);
+    _AstcDestTex[tile] = hdr | wRev;
+
+#if defined(ASTC5_SRGB)
+    uint hardGate = (firstA == 255u) ? 0xFFFFFFFFu : 1500u;
+#else
+    uint hardGate = (firstA == 255u) ? 2200u : 1400u;
+#endif
+    if (bestErr > hardGate)
+    {
+        ENQUEUE_FIVE_FAST_ERR11(_AstcQueueD, tile, bestErr);
+    }
+}
+
+#if defined(ASTC5_SRGB)
+[numthreads(64, 1, 1)] void Fast5Opaque_Fallback_Only_Srgb(uint3 id : SV_DispatchThreadID) { Fast5Opaque_Fallback_Only_Core(id.x); }
+#else
+[numthreads(64, 1, 1)] void Fast5Opaque_Fallback_Only_Lin(uint3 id : SV_DispatchThreadID)  { Fast5Opaque_Fallback_Only_Core(id.x); }
+#endif
+#endif
+
+#if defined(F5_OPAQUE_SEED)
+groupshared uint gsMixCnt;
+groupshared uint gsMixBase;
+
+void Fast5Opaque_Core(uint3 id, uint groupIdx)
+{
+    uint2 tile = id.xy;
+    uint inBounds = (tile.x < _AstcBlockCountX && tile.y < _AstcBlockCountY) ? 1u : 0u;
+    uint2 origin = tile * 5u;
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+
+    uint3 minCu = uint3(255u, 255u, 255u), maxCu = 0u;
+    float3 sumC = 0.0;
+#if defined(F5_OPAQUE_ONLY) && defined(ASTC5_SRGB)
+    float sumL = 0.0, sumL2 = 0.0;
+    float3 covL = 0.0;
+#else
+    float3 sumC2 = 0.0;
+    float c01 = 0.0, c02 = 0.0, c12 = 0.0;
+    uint diffH = 0u, diffV = 0u;
+    uint3 prevUp1 = 0u, prevUp3 = 0u;
+#endif
+
+    GridProj5 gpR, gpG, gpB;
+    gpR.rowLo = 0u; gpR.row4Lo = 0u; gpR.col4Pk = 0u;
+    gpG.rowLo = 0u; gpG.row4Lo = 0u; gpG.col4Pk = 0u;
+    gpB.rowLo = 0u; gpB.row4Lo = 0u; gpB.col4Pk = 0u;
+
+    uint firstA = 255u, isMixedA = 0u;
+    uint firstPk = 0u, secondPk = 0xFFFFFFFFu;
+    uint twoColorOk = 1u, maskSecond25 = 0u;
+#if defined(ASTC5_SRGB)
+    uint thirdPk = 0xFFFFFFFFu, threeColorOk = 1u;
+#endif
+
+    if (inBounds != 0u)
+    {
+        [loop] for (uint y = 0u; y < 5u; ++y)
+        {
+#if !(defined(F5_OPAQUE_ONLY) && defined(ASTC5_SRGB))
+            uint3 prevC = 0u;
+#endif
+            uint py = min(origin.y + y, last.y);
+            uint loR = 0u, c4R = 0u, loG = 0u, c4G = 0u, loB = 0u, c4B = 0u;
+            [unroll] for (uint x = 0u; x < 5u; ++x)
+            {
+                float4 raw = saturate(_AstcSourceTex.Load(int3(min(origin.x + x, last.x), py, (int)_AstcMipLevel)));
+                uint a8 = (uint)floor(raw.a * 255.0 + 0.5);
+                if (x == 0u && y == 0u) firstA = a8;
+                else if (a8 != firstA) { isMixedA = 1u; break; }
+
+#if defined(ASTC5_SRGB)
+                uint3 p = (uint3)ToSrgbBytesTile5(raw.rgb);
+#else
+                uint3 p = (uint3)floor(raw.rgb * 255.0 + 0.5);
+#endif
+                minCu = min(minCu, p);
+                maxCu = max(maxCu, p);
+                if (x < 4u)
+                {
+                    uint sh = x * 8u;
+                    loR |= p.r << sh; loG |= p.g << sh; loB |= p.b << sh;
+                }
+                else
+                {
+                    c4R = p.r; c4G = p.g; c4B = p.b;
+                }
+
+                uint pIdx = y * 5u + x;
+                uint pk = (p.r & 255u) | ((p.g & 255u) << 8u) | ((p.b & 255u) << 16u);
+                if (pIdx == 0u)
+                {
+                    firstPk = pk;
+                }
+#if defined(ASTC5_SRGB)
+                else if (threeColorOk != 0u && pk != firstPk)
+                {
+                    if (secondPk == 0xFFFFFFFFu || pk == secondPk)
+                    {
+                        secondPk = pk;
+                        maskSecond25 |= (1u << pIdx);
+                    }
+                    else
+                    {
+                        twoColorOk = 0u;
+                        if (thirdPk == 0xFFFFFFFFu || pk == thirdPk) thirdPk = pk;
+                        else threeColorOk = 0u;
+                    }
+                }
+#else
+                else if (twoColorOk != 0u && pk != firstPk)
+                {
+                    if (secondPk == 0xFFFFFFFFu || pk == secondPk)
+                    {
+                        secondPk = pk;
+                        maskSecond25 |= (1u << pIdx);
+                    }
+                    else
+                    {
+                        twoColorOk = 0u;
+                    }
+                }
+#endif
+
+                float3 cf = (float3)p;
+                sumC += cf;
+#if defined(F5_OPAQUE_ONLY) && defined(ASTC5_SRGB)
+                float l = cf.r + cf.g + cf.b;
+                sumL += l; sumL2 += l * l; covL += cf * l;
+#else
+                sumC2 += cf * cf;
+                c01 += cf.x * cf.y; c02 += cf.x * cf.z; c12 += cf.y * cf.z;
+                if (x > 0u)
+                {
+                    int3 dx = (int3)p - (int3)prevC;
+                    diffH += (uint)(abs(dx.r) + abs(dx.g) + abs(dx.b));
+                }
+                prevC = p;
+                if (x == 1u)
+                {
+                    if (y > 0u) { int3 dy = (int3)p - (int3)prevUp1; diffV += (uint)(abs(dy.r) + abs(dy.g) + abs(dy.b)); }
+                    prevUp1 = p;
+                }
+                else if (x == 3u)
+                {
+                    if (y > 0u) { int3 dy = (int3)p - (int3)prevUp3; diffV += (uint)(abs(dy.r) + abs(dy.g) + abs(dy.b)); }
+                    prevUp3 = p;
+                }
+#endif
+            }
+            if (isMixedA != 0u) break;
+            SetGridRow5(gpR, y, loR, c4R);
+            SetGridRow5(gpG, y, loG, c4G);
+            SetGridRow5(gpB, y, loB, c4B);
+        }
+    }
+
+    // Wave-coalesced enqueue of mixed-alpha blocks to QueueB
+    if (groupIdx == 0u) gsMixCnt = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    uint localSlot = 0u;
+    if (isMixedA != 0u) InterlockedAdd(gsMixCnt, 1u, localSlot);
+    GroupMemoryBarrierWithGroupSync();
+    if (gsMixCnt > 0u)
+    {
+        if (groupIdx == 0u)
+        {
+            _AstcQueueB.InterlockedAdd(12u, gsMixCnt, gsMixBase);
+            uint ignored;
+            _AstcQueueB.InterlockedMax(0u, ((gsMixBase + gsMixCnt - 1u) >> 6u) + 1u, ignored);
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (isMixedA != 0u)
+    {
+        _AstcQueueB.Store(16u + (gsMixBase + localSlot) * 4u, tile.x | (tile.y << 16u));
+        return;
+    }
+    if (inBounds == 0u) return;
+
+#if !(defined(F5_OPAQUE_ONLY) && defined(ASTC5_SRGB))
+    diffV = (diffV * 5u) >> 1u;
+#endif
+
+    // 1-color exact void extent
+    if (secondPk == 0xFFFFFFFFu)
+    {
+        _AstcDestTex[tile] = AstcEncodeVoidExtentLDR(uint4(minCu, firstA) * 257u);
+#if defined(F5_OPAQUE_SEED)
+        _AstcErrorTex[tile] = 0u;
+#endif
+        return;
+    }
+
+    // 2-color exact lossless 1P 5x5 W2 E256 (0x0e1)
+    if (twoColorOk != 0u)
+    {
+        uint3 c0 = uint3(firstPk & 255u, (firstPk >> 8u) & 255u, (firstPk >> 16u) & 255u);
+        uint3 c1 = uint3(secondPk & 255u, (secondPk >> 8u) & 255u, (secondPk >> 16u) & 255u);
+        uint fl2 = 0u;
+        if (c0.r + c0.g + c0.b > c1.r + c1.g + c1.b) { uint3 t = c0; c0 = c1; c1 = t; fl2 = 1u; }
+        uint4 ep0_2 = 0u; uint2 ep1_2 = 0u;
+        StoreEpByte5(ep0_2, ep1_2, 0u, c0.r); StoreEpByte5(ep0_2, ep1_2, 1u, c1.r);
+        StoreEpByte5(ep0_2, ep1_2, 2u, c0.g); StoreEpByte5(ep0_2, ep1_2, 3u, c1.g);
+        StoreEpByte5(ep0_2, ep1_2, 4u, c0.b); StoreEpByte5(ep0_2, ep1_2, 5u, c1.b);
+        uint isOp2 = (firstA == 255u) ? 1u : 0u;
+        if (isOp2 == 0u) { StoreEpByte5(ep0_2, ep1_2, 6u, firstA); StoreEpByte5(ep0_2, ep1_2, 7u, firstA); }
+        _AstcDestTex[tile] = Finalize1P_Pow2_5(0x0e1u, (isOp2 != 0u) ? 8u : 12u, 8u, (isOp2 != 0u) ? 6u : 8u, ep0_2, ep1_2, uint4(maskSecond25, 0u, 0u, 0u), 25u, fl2);
+#if defined(F5_OPAQUE_SEED)
+        _AstcErrorTex[tile] = 0u;
+#endif
+        return;
+    }
+
+    uint3 spanRgb = maxCu - minCu;
+    uint maxSpan = max(spanRgb.r, max(spanRgb.g, spanRgb.b));
+
+#if defined(ASTC5_SRGB)
+    if (threeColorOk != 0u && firstA == 255u && maxSpan >= 16u)
+    {
+#if defined(F5_OPAQUE_SEED)
+        _AstcBlockMeta[tile] = PackBlockMeta5(float4((float3)minCu, 255.0), float4((float3)maxCu, 255.0), float4(sumC * (1.0 / 25.0), 255.0), 0u, 255u, 255u, 0u);
+        _AstcErrorTex[tile] = 0xFFFFFFFFu;
+        ENQUEUE_FIVE_TILE(_AstcQueueA, tile);
+#endif
+        ENQUEUE_FIVE_FAST_TAG3C(_AstcQueueD, tile);
+        return;
+    }
+#endif
+
+    uint op255 = (firstA == 255u) ? 1u : 0u;
+    float3 meanC = sumC * (1.0 / 25.0);
+    float3 e0, e1;
+    uint bestCcs = 0u, horizDom = 0u, aniso = 0u, isSharp = 0u;
+    uint isSmooth = (maxSpan <= 36u) ? 1u : 0u;
+    float perpSum = 999.0;
+#if !(defined(F5_OPAQUE_ONLY) && defined(ASTC5_SRGB))
+    float3 varC = max(sumC2 - sumC * meanC, 0.0);
+    float s01 = c01 - sumC.x * meanC.y;
+    float s02 = c02 - sumC.x * meanC.z;
+    float s12 = c12 - sumC.y * meanC.z;
+    float totVarRgb = varC.r + varC.g + varC.b;
+    horizDom = (diffH >= diffV) ? 1u : 0u;
+    aniso = (diffV * 2u < diffH) ? 1u : ((diffH * 2u < diffV) ? 2u : 0u);
+    {
+        float3 ax3, perpV;
+        PcaAxis3_5(varC, s01, s02, s12, (float3)spanRgb, float3(1.0, 1.0, 1.0), ax3, perpV);
+        EndpointsFromAxis3_5(meanC, (float3)minCu, (float3)maxCu, ax3, float3(1.0, 1.0, 1.0), e0, e1);
+        bestCcs = (perpV.r >= perpV.g && perpV.r >= perpV.b) ? 0u : ((perpV.g >= perpV.b) ? 1u : 2u);
+        perpSum = perpV.r + perpV.g + perpV.b;
+        float varA = max(totVarRgb - perpSum, 0.0);
+        isSharp = (maxSpan >= 48u && varA > 0.14 * 25.0 * (float)(maxSpan * maxSpan)) ? 1u : 0u;
+    }
+#else
+    {
+        float meanL = sumL * (1.0 / 25.0);
+        float varL = max(sumL2 - sumL * meanL, 0.0);
+        float3 cL = covL - sumC * meanL;
+        float cl2 = dot(cL, cL);
+        float3 ax3 = (varL > 1e-4 && cl2 > 1e-8) ? (cL * rsqrt(cl2)) : float3(0.57735027, 0.57735027, 0.57735027);
+        if (ax3.r + ax3.g + ax3.b < 0.0) ax3 = -ax3;
+        EndpointsFromAxis3_5(meanC, (float3)minCu, (float3)maxCu, ax3, float3(1.0, 1.0, 1.0), e0, e1);
+    }
+#endif
+
+    uint bBm = 0x0f3u, bCem = 8u, bEpB = 6u, bEpCnt = 6u, bWBits = 75u, bFl = 0u, bIsDp = 0u;
+    uint4 bPr = 0u, bEp0 = 0u;
+    uint2 bEp1 = 0u;
+    uint bestErr = 0u;
+    float3 bestE0 = e0, bestE1 = e1;
+
+    uint useSmoothW9 = ((op255 == 0u && maxSpan < 36u) || (op255 != 0u && _AstcIsSRGB != 0u && maxSpan <= 24u)) ? 1u : 0u;
+
+    if (useSmoothW9 != 0u)
+    {
+        // Exact algebraic 9-knot TransposeSum3x3_5 + EvalSw2_3x3_5 refit into 0x3bf (3x3 W32 C8/C12 E256)
+        float3 dv = e1 - e0;
+        float3 proj = dv / max(dot(dv, dv), 1e-4);
+        float3 qr0, qr1, qr2, qg0, qg1, qg2, qb0, qb1, qb2;
+        TransposeSum3x3_5(gpR, qr0, qr1, qr2);
+        TransposeSum3x3_5(gpG, qg0, qg1, qg2);
+        TransposeSum3x3_5(gpB, qb0, qb1, qb2);
+        uint3 a0 = 0u, a1 = 0u, a2 = 0u;
+        float3 w0 = 0.0, w1 = 0.0, w2 = 0.0;
+        float3 sumQw = 0.0;
+        [unroll] for (uint gy = 0u; gy < 3u; ++gy)
+        {
+            float3 rv = (gy == 0u) ? qr0 : ((gy == 1u) ? qr1 : qr2);
+            float3 gv = (gy == 0u) ? qg0 : ((gy == 1u) ? qg1 : qg2);
+            float3 bv = (gy == 0u) ? qb0 : ((gy == 1u) ? qb1 : qb2);
+            float invAy = (gy == 1u) ? 0.5 : (1.0 / 1.5);
+            [unroll] for (uint gx = 0u; gx < 3u; ++gx)
+            {
+                float invA = invAy * ((gx == 1u) ? 0.5 : (1.0 / 1.5));
+                float3 qv = float3(
+                    (gx == 0u) ? rv.x : ((gx == 1u) ? rv.y : rv.z),
+                    (gx == 0u) ? gv.x : ((gx == 1u) ? gv.y : gv.z),
+                    (gx == 0u) ? bv.x : ((gx == 1u) ? bv.y : bv.z));
+                uint rk = QuantW5_Pow2(saturate(dot(qv * invA - e0, proj)), ASTC_QUANT_32);
+                float wf = (float)UnquantW5_Pow2(rk, ASTC_QUANT_32) * (1.0 / 64.0);
+                sumQw += qv * wf;
+                if (gy == 0u)      { if (gx == 0u) { a0.x = rk; w0.x = wf; } else if (gx == 1u) { a0.y = rk; w0.y = wf; } else { a0.z = rk; w0.z = wf; } }
+                else if (gy == 1u) { if (gx == 0u) { a1.x = rk; w1.x = wf; } else if (gx == 1u) { a1.y = rk; w1.y = wf; } else { a1.z = rk; w1.z = wf; } }
+                else               { if (gx == 0u) { a2.x = rk; w2.x = wf; } else if (gx == 1u) { a2.y = rk; w2.y = wf; } else { a2.z = rk; w2.z = wf; } }
+            }
+        }
+        float sw9 = dot(float3(2.25, 3.0, 2.25), w0 + w2) + dot(float3(3.0, 4.0, 3.0), w1);
+        float sw2_9 = EvalSw2_3x3_5(w0, w1, w2);
+        float3 swp9 = sumQw - e0 * sw9;
+        float3 sp = sumC - 25.0 * e0;
+        float3 ne0 = e0, ne1 = e1;
+        float dt = 25.0 * sw2_9 - sw9 * sw9;
+        if (dt > 1e-4)
+        {
+            float3 d = (25.0 * swp9 - sw9 * sp) / dt;
+            float3 raw0 = e0 + (sp - d * sw9) * (1.0 / 25.0);
+            ne0 = clamp(raw0, 0.0, 255.0); ne1 = clamp(raw0 + d, 0.0, 255.0);
+        }
+        bestE0 = ne0; bestE1 = ne1;
+        bBm = 0x3bfu; bWBits = 45u; bPr = PackGrid3x3_5b_5(a0, a1, a2); bIsDp = 0u;
+        uint3 u0, u1;
+        if (op255 != 0u)
+        {
+            bCem = 8u; bEpB = 8u; bEpCnt = 6u;
+            QuantRgbPow2_5(ne0, ne1, 8u, 0u, bEp0, bEp1, u0, u1, bFl);
+        }
+        else
+        {
+            bCem = 12u; bEpB = 8u; bEpCnt = 8u;
+            QuantConstAlphaPow2_5(ne0, ne1, firstA, 1u, 8u, bEp0, bEp1, u0, u1, bFl);
+        }
+        float sp2 = max((sumC2.r + sumC2.g + sumC2.b) - 2.0 * dot(e0, sumC) + 25.0 * dot(e0, e0), 0.0);
+        LsStatsRgb5 st9; st9.sp2 = sp2; st9.sp = sp; st9.swp = swp9; st9.sw = sw9; st9.sw2 = sw2_9;
+        bestErr = EvalLsSseRgb5(st9, 25.0, e0, u0, u1, bFl);
+    }
+    else if (op255 == 0u)
+    {
+        // High-contrast isZeroA (maxSpan >= 36): fused 5x5 W2 C12 E256 (0x0e1) + 3x3 W32 C12 E256 (0x3bf)
+        float3 dv = e1 - e0;
+        float3 proj = dv / max(dot(dv, dv), 1e-4);
+        uint3 kr0, kr1, kr2, kg0, kg1, kg2, kb0, kb1, kb2;
+        FilterGrid3x3_5(gpR, kr0, kr1, kr2);
+        FilterGrid3x3_5(gpG, kg0, kg1, kg2);
+        FilterGrid3x3_5(gpB, kb0, kb1, kb2);
+        uint3 a0 = 0u, a1 = 0u, a2 = 0u, ua0 = 0u, ua1 = 0u, ua2 = 0u;
+        [unroll] for (uint gy = 0u; gy < 3u; ++gy)
+        {
+            uint3 rv = (gy == 0u) ? kr0 : ((gy == 1u) ? kr1 : kr2);
+            uint3 gv = (gy == 0u) ? kg0 : ((gy == 1u) ? kg1 : kg2);
+            uint3 bv = (gy == 0u) ? kb0 : ((gy == 1u) ? kb1 : kb2);
+            [unroll] for (uint gx = 0u; gx < 3u; ++gx)
+            {
+                float3 cf = float3(
+                    (float)((gx == 0u) ? rv.x : ((gx == 1u) ? rv.y : rv.z)),
+                    (float)((gx == 0u) ? gv.x : ((gx == 1u) ? gv.y : gv.z)),
+                    (float)((gx == 0u) ? bv.x : ((gx == 1u) ? bv.y : bv.z)));
+                uint rk = QuantW5_Pow2(saturate(dot(cf - e0, proj)), ASTC_QUANT_32);
+                uint uw = UnquantW5_Pow2(rk, ASTC_QUANT_32);
+                if (gy == 0u)      { if (gx == 0u) { a0.x = rk; ua0.x = uw; } else if (gx == 1u) { a0.y = rk; ua0.y = uw; } else { a0.z = rk; ua0.z = uw; } }
+                else if (gy == 1u) { if (gx == 0u) { a1.x = rk; ua1.x = uw; } else if (gx == 1u) { a1.y = rk; ua1.y = uw; } else { a1.z = rk; ua1.z = uw; } }
+                else               { if (gx == 0u) { a2.x = rk; ua2.x = uw; } else if (gx == 1u) { a2.y = rk; ua2.y = uw; } else { a2.z = rk; ua2.z = uw; } }
+            }
+        }
+        uint4 pr33 = PackGrid3x3_5b_5(a0, a1, a2);
+
+        uint wMask25 = 0u;
+        float sp2 = 0.0, sw2 = 0.0, sw3 = 0.0, sw3_2 = 0.0;
+        float3 sp = 0.0, swp2 = 0.0, swp3 = 0.0;
+        [loop] for (uint y2 = 0u; y2 < 5u; ++y2)
+        {
+            uint rloR, r4R, rloG, r4G, rloB, r4B;
+            GetGridRow5(gpR, y2, rloR, r4R); GetGridRow5(gpG, y2, rloG, r4G); GetGridRow5(gpB, y2, rloB, r4B);
+            [unroll] for (uint x2 = 0u; x2 < 5u; ++x2)
+            {
+                float3 cf = GetCachedRgbRowPx5(rloR, r4R, rloG, r4G, rloB, r4B, x2);
+                float3 dp = cf - e0;
+                sp += dp; sp2 += dot(dp, dp);
+                uint rk2 = (dot(dp, proj) >= 0.5) ? 1u : 0u;
+                if (rk2 != 0u) { wMask25 |= (1u << (y2 * 5u + x2)); sw2 += 1.0; swp2 += dp; }
+                float wf3 = (float)PickUpsample3x3_5(ua0, ua1, ua2, x2, y2) * (1.0 / 64.0);
+                sw3 += wf3; sw3_2 += wf3 * wf3; swp3 += dp * wf3;
+            }
+        }
+        {
+            LsStatsRgb5 st2; st2.sp2 = sp2; st2.sp = sp; st2.swp = swp2; st2.sw = sw2; st2.sw2 = sw2;
+            float3 ne0 = e0, ne1 = e1;
+            float dt = 25.0 * sw2 - sw2 * sw2;
+            if (dt > 1e-4) { float3 d = (25.0 * swp2 - sw2 * sp) / dt; float3 r0 = e0 + (sp - d * sw2) * (1.0 / 25.0); ne0 = clamp(r0, 0.0, 255.0); ne1 = clamp(r0 + d, 0.0, 255.0); }
+            uint3 u0, u1;
+            QuantConstAlphaPow2_5(ne0, ne1, firstA, 1u, 8u, bEp0, bEp1, u0, u1, bFl);
+            bestErr = EvalLsSseRgb5(st2, 25.0, e0, u0, u1, bFl);
+            bestE0 = ne0; bestE1 = ne1;
+            bBm = 0x0e1u; bCem = 12u; bEpB = 8u; bEpCnt = 8u; bPr = uint4(wMask25, 0u, 0u, 0u); bWBits = 25u; bIsDp = 0u;
+        }
+        {
+            LsStatsRgb5 st3; st3.sp2 = sp2; st3.sp = sp; st3.swp = swp3; st3.sw = sw3; st3.sw2 = sw3_2;
+            float3 ne0 = e0, ne1 = e1;
+            float dt = 25.0 * sw3_2 - sw3 * sw3;
+            if (dt > 1e-4) { float3 d = (25.0 * swp3 - sw3 * sp) / dt; float3 r0 = e0 + (sp - d * sw3) * (1.0 / 25.0); ne0 = clamp(r0, 0.0, 255.0); ne1 = clamp(r0 + d, 0.0, 255.0); }
+            uint4 ep0_3; uint2 ep1_3; uint3 u0, u1; uint fl3;
+            QuantConstAlphaPow2_5(ne0, ne1, firstA, 1u, 8u, ep0_3, ep1_3, u0, u1, fl3);
+            uint sse3 = EvalLsSseRgb5(st3, 25.0, e0, u0, u1, fl3);
+            if (sse3 < bestErr)
+            {
+                bestErr = sse3; bestE0 = ne0; bestE1 = ne1;
+                bBm = 0x3bfu; bPr = pr33; bWBits = 45u; bEp0 = ep0_3; bEp1 = ep1_3; bFl = fl3;
+            }
+        }
+    }
+    else
+    {
+        // Opaque (firstA == 255)
+#if !defined(ASTC5_SRGB)
+        // Closed-form 2x2 optimal dual-plane 3x3 DP (matches Fast5Opaque_Fallback_Only_Lin bit-for-bit!)
+        float dGB = varC.g - varC.b, discGB = sqrt(max(dGB * dGB + 4.0 * s12 * s12, 0.0));
+        float dRB = varC.r - varC.b, discRB = sqrt(max(dRB * dRB + 4.0 * s02 * s02, 0.0));
+        float dRG = varC.r - varC.g, discRG = sqrt(max(dRG * dRG + 4.0 * s01 * s01, 0.0));
+        float l0 = varC.g + varC.b - discGB;
+        float l1 = varC.r + varC.b - discRB;
+        float l2 = varC.r + varC.g - discRG;
+        bestCcs = (l0 <= l1 && l0 <= l2) ? 0u : ((l1 <= l2) ? 1u : 2u);
+
+        float3 mask1 = float3((bestCcs == 0u) ? 1.0 : 0.0, (bestCcs == 1u) ? 1.0 : 0.0, (bestCcs == 2u) ? 1.0 : 0.0);
+        float3 mask0 = 1.0 - mask1;
+
+        float va  = (bestCcs == 0u) ? varC.g : varC.r;
+        float vb  = (bestCcs == 2u) ? varC.g : varC.b;
+        float cab = (bestCcs == 0u) ? s12    : ((bestCcs == 1u) ? s02    : s01);
+        float dsc = (bestCcs == 0u) ? discGB : ((bestCcs == 1u) ? discRB : discRG);
+        float dff = va - vb;
+        float vx  = (va >= vb) ? (0.5 * (dff + dsc)) : cab;
+        float vy  = (va >= vb) ? cab : (0.5 * (-dff + dsc));
+        float n2  = vx * vx + vy * vy;
+        float2 ax2 = (n2 > 1e-12) ? (float2(vx, vy) * rsqrt(n2)) : ((va >= vb) ? float2(1.0, 0.0) : float2(0.0, 1.0));
+        if (ax2.x + ax2.y < 0.0) ax2 = -ax2;
+        float3 ax0 = (bestCcs == 0u) ? float3(0.0, ax2.x, ax2.y)
+                   : ((bestCcs == 1u) ? float3(ax2.x, 0.0, ax2.y) : float3(ax2.x, ax2.y, 0.0));
+
+        float3 de0_0, de1_0;
+        EndpointsFromAxis3_5(meanC, (float3)minCu, (float3)maxCu, ax0, mask0, de0_0, de1_0);
+        float cMin1 = dot((float3)minCu, mask1), cMax1 = dot((float3)maxCu, mask1);
+        float invSpan1 = (cMax1 > cMin1) ? (1.0 / (cMax1 - cMin1)) : 0.0;
+        float3 de0 = de0_0 + cMin1 * mask1;
+        float3 de1 = de1_0 + cMax1 * mask1;
+        float3 dv0 = (de1 - de0) * mask0;
+        float3 proj0 = dv0 / max(dot(dv0, dv0), 1e-4);
+
+        uint useQ8 = (maxSpan < 28u) ? 1u : 0u;
+        uint qD    = (useQ8 != 0u) ? ASTC_QUANT_8 : ASTC_QUANT_16;
+        bBm   = (useQ8 != 0u) ? 0x5bfu : 0x7aeu;
+        bEpB  = (useQ8 != 0u) ? 8u : 6u;
+        bWBits = (useQ8 != 0u) ? 54u : 72u;
+        bEpCnt = 6u; bIsDp = 1u; bCem = 8u;
+
+        float3 qr0, qr1, qr2, qg0, qg1, qg2, qb0, qb1, qb2;
+        TransposeSum3x3_5(gpR, qr0, qr1, qr2);
+        TransposeSum3x3_5(gpG, qg0, qg1, qg2);
+        TransposeSum3x3_5(gpB, qb0, qb1, qb2);
+        uint3 a0 = 0u, a1 = 0u, a2 = 0u, b0 = 0u, b1 = 0u, b2 = 0u;
+        float3 w0_0 = 0.0, w0_1 = 0.0, w0_2 = 0.0;
+        float3 w1_0 = 0.0, w1_1 = 0.0, w1_2 = 0.0;
+        float3 sumQw0 = 0.0;
+        float sumQw1C = 0.0;
+        [unroll] for (uint gy = 0u; gy < 3u; ++gy)
+        {
+            float3 rv = (gy == 0u) ? qr0 : ((gy == 1u) ? qr1 : qr2);
+            float3 gv = (gy == 0u) ? qg0 : ((gy == 1u) ? qg1 : qg2);
+            float3 bv = (gy == 0u) ? qb0 : ((gy == 1u) ? qb1 : qb2);
+            float invAy = (gy == 1u) ? 0.5 : (1.0 / 1.5);
+            [unroll] for (uint gx = 0u; gx < 3u; ++gx)
+            {
+                float invA = invAy * ((gx == 1u) ? 0.5 : (1.0 / 1.5));
+                float3 qv = float3(
+                    (gx == 0u) ? rv.x : ((gx == 1u) ? rv.y : rv.z),
+                    (gx == 0u) ? gv.x : ((gx == 1u) ? gv.y : gv.z),
+                    (gx == 0u) ? bv.x : ((gx == 1u) ? bv.y : bv.z));
+                float3 cf = qv * invA;
+                uint r0 = QuantW5_Pow2(saturate(dot((cf - de0) * mask0, proj0)), qD);
+                uint r1 = QuantW5_Pow2(saturate((dot(cf, mask1) - cMin1) * invSpan1), qD);
+                float wf0 = (float)UnquantW5_Pow2(r0, qD) * (1.0 / 64.0);
+                float wf1 = (float)UnquantW5_Pow2(r1, qD) * (1.0 / 64.0);
+                sumQw0 += qv * wf0;
+                sumQw1C += dot(qv, mask1) * wf1;
+                if (gy == 0u)      { if (gx == 0u) { a0.x = r0; b0.x = r1; w0_0.x = wf0; w1_0.x = wf1; } else if (gx == 1u) { a0.y = r0; b0.y = r1; w0_0.y = wf0; w1_0.y = wf1; } else { a0.z = r0; b0.z = r1; w0_0.z = wf0; w1_0.z = wf1; } }
+                else if (gy == 1u) { if (gx == 0u) { a1.x = r0; b1.x = r1; w0_1.x = wf0; w1_1.x = wf1; } else if (gx == 1u) { a1.y = r0; b1.y = r1; w0_1.y = wf0; w1_1.y = wf1; } else { a1.z = r0; b1.z = r1; w0_1.z = wf0; w1_1.z = wf1; } }
+                else               { if (gx == 0u) { a2.x = r0; b2.x = r1; w0_2.x = wf0; w1_2.x = wf1; } else if (gx == 1u) { a2.y = r0; b2.y = r1; w0_2.y = wf0; w1_2.y = wf1; } else { a2.z = r0; b2.z = r1; w0_2.z = wf0; w1_2.z = wf1; } }
+            }
+        }
+        bPr = PackDp3x3_Pow2_5(a0, a1, a2, b0, b1, b2, useQ8);
+        float sw0 = dot(float3(2.25, 3.0, 2.25), w0_0 + w0_2) + dot(float3(3.0, 4.0, 3.0), w0_1);
+        float sw20 = EvalSw2_3x3_5(w0_0, w0_1, w0_2);
+        float sw1 = dot(float3(2.25, 3.0, 2.25), w1_0 + w1_2) + dot(float3(3.0, 4.0, 3.0), w1_1);
+        float sw21 = EvalSw2_3x3_5(w1_0, w1_1, w1_2);
+        float3 sp = sumC - 25.0 * de0;
+        float3 swp0 = sumQw0 - de0 * sw0;
+        float swp1C = sumQw1C - cMin1 * sw1;
+
+        float3 ne0 = de0, ne1 = de1;
+        float dt0 = 25.0 * sw20 - sw0 * sw0;
+        if (dt0 > 1e-4) { float3 d0 = (25.0 * swp0 - sw0 * sp) / dt0; float3 raw0 = de0 + (sp - d0 * sw0) * (1.0 / 25.0); ne0 = clamp(raw0, 0.0, 255.0); ne1 = clamp(raw0 + d0, 0.0, 255.0); }
+        float dt1 = 25.0 * sw21 - sw1 * sw1;
+        if (dt1 > 1e-4) { float spC = dot(sp, mask1); float d1 = (25.0 * swp1C - sw1 * spC) / dt1; float raw1 = cMin1 + (spC - d1 * sw1) * (1.0 / 25.0); ne0 = ne0 * mask0 + clamp(raw1, 0.0, 255.0) * mask1; ne1 = ne1 * mask0 + clamp(raw1 + d1, 0.0, 255.0) * mask1; }
+        bestE0 = ne0; bestE1 = ne1;
+        uint3 u0, u1;
+        QuantRgbPow2_5(ne0, ne1, bEpB, 0u, bEp0, bEp1, u0, u1, bFl);
+        float3 sp2Dp = max(sumC2 - 2.0 * de0 * sumC + 25.0 * de0 * de0, 0.0);
+        bestErr = EvalLsSseDpRgb5(sp2Dp, sp, swp0, sw0, sw20, swp1C, sw1, sw21, 25.0, de0, mask0, bestCcs, u0, u1, bFl);
+#else
+        {
+            uint4 pr8; float3 ne0, ne1; LsStatsRgb5 st8;
+            ProjectRefit1P_5x5_Q8_RgbCached5(gpR, gpG, gpB, e0, e1, pr8, ne0, ne1, st8);
+            bestE0 = ne0; bestE1 = ne1;
+            bBm = 0x0f3u; bPr = pr8; bWBits = 75u; bIsDp = 0u;
+
+            uint3 u0, u1;
+            bCem = 8u; bEpB = 6u; bEpCnt = 6u;
+            QuantRgbPow2_5(ne0, ne1, 6u, 0u, bEp0, bEp1, u0, u1, bFl);
+            bestErr = EvalLsSseRgb5(st8, 25.0, e0, u0, u1, bFl);
+
+            if (maxSpan <= 36u)
+            {
+                uint4 ep0 = 0u; uint2 ep1 = 0u; uint fl = 0u;
+                QuantCem9Pow2_6_5(ne0, ne1, 0u, ep0, ep1, u0, u1, fl);
+                uint sse9 = EvalLsSseRgb5(st8, 25.0, e0, u0, u1, fl);
+                if (sse9 < bestErr) { bestErr = sse9; bCem = 9u; bEpB = 6u; bEpCnt = 6u; bEp0 = ep0; bEp1 = ep1; bFl = fl; }
+            }
+            if (perpSum <= 10.0)
+            {
+                uint4 ep0 = 0u; uint2 ep1 = 0u; uint fl = 0u;
+                QuantCem6Pow2_5(ne0, ne1, 8u, 0u, ep0, ep1, u0, u1, fl);
+                uint sse6 = EvalLsSseRgb5(st8, 25.0, e0, u0, u1, fl);
+                if (sse6 < bestErr) { bestErr = sse6; bCem = 6u; bEpB = 8u; bEpCnt = 4u; bEp0 = ep0; bEp1 = ep1; bFl = fl; }
+            }
+        }
+#endif
+    }
+
+    uint4 wRev = AstcReverse128(PackW_Pow2_5(bPr, bWBits, bFl));
+    uint4 hdr = uint4(bBm | (bCem << 13u), 0u, 0u, 0u);
+    PackEpPow2_5(hdr, 17u, bEpB, bEpCnt, bEp0, bEp1);
+    if (bIsDp != 0u) WriteEpBits128_5(hdr, 126u - bWBits, 2u, bestCcs);
+    _AstcDestTex[tile] = hdr | wRev;
+
+    uint hardGate;
+    if (op255 != 0u)
+    {
+#if defined(ASTC5_SRGB)
+        hardGate = 0xFFFFFFFFu;
+#else
+        hardGate = 2200u;
+#endif
+    }
+    else
+    {
+        hardGate = (_AstcQuality >= 2u)
+            ? ((_AstcIsSRGB != 0u) ? 600u : 400u)
+            : ((_AstcIsSRGB != 0u) ? 2400u : 1600u);
+    }
+    if (bestErr > hardGate)
+    {
+        ENQUEUE_FIVE_FAST_ERR11(_AstcQueueD, tile, bestErr);
+    }
+
+    _AstcErrorTex[tile] = bestErr;
+    uint seedMinErr;
+    if (op255 == 0u)
+    {
+        seedMinErr = (_AstcIsSRGB == 0u)
+            ? ((_AstcQuality >= 2u) ? 16u : 32u)
+            : ((_AstcQuality >= 2u) ? ((firstA == 0u) ? 240u : 24u) : 600u);
+    }
+    else
+    {
+        seedMinErr = (isSmooth != 0u)
+            ? ((_AstcQuality >= 2u) ? ((_AstcIsSRGB != 0u) ? 16u : 8u) : ((_AstcIsSRGB != 0u) ? 220u : 64u))
+            : ((_AstcQuality >= 2u) ? ((_AstcIsSRGB != 0u) ? 1150u : 80u)
+                                    : ((_AstcIsSRGB != 0u) ? 3600u : 310u));
+    }
+    if (bestErr > seedMinErr)
+    {
+        uint hasAlpha = (op255 == 0u) ? 1u : 0u;
+        uint dpMeta = (op255 != 0u)
+            ? ((_AstcIsSRGB != 0u) ? ((perpSum > 120.0 && perpSum > 0.07 * totVarRgb) ? 1u : 0u) : ((perpSum > 24.0) ? 1u : 0u))
+            : 0u;
+        uint flags = hasAlpha | (horizDom << 1u) | (isSharp << 2u) | (dpMeta << 3u) | (isSmooth << 4u) | (aniso << 5u);
+        _AstcBlockMeta[tile] = PackBlockMeta5(float4(bestE0, (float)firstA), float4(bestE1, (float)firstA), float4(meanC, (float)firstA), bestCcs, firstA, firstA, flags);
+        ENQUEUE_FIVE_TILE(_AstcQueueA, tile);
+    }
+}
+
+#if defined(ASTC5_SRGB)
+[numthreads(8, 8, 1)] void Fast5Opaque_Srgb(uint3 id : SV_DispatchThreadID, uint groupIdx : SV_GroupIndex) { Fast5Opaque_Core(id, groupIdx); }
+#else
+[numthreads(8, 8, 1)] void Fast5Opaque_Lin(uint3 id : SV_DispatchThreadID, uint groupIdx : SV_GroupIndex)  { Fast5Opaque_Core(id, groupIdx); }
+#endif
+#endif
+
+// ---------- 1D SMOOTH MIXED-ALPHA FAST-ONLY KERNEL (QueueB -> Unified 5x3/3x5, maxSpan4 > 52 -> QueueC) ----------
+
+#if defined(F5_ALPHA_ONLY)
+void Fast5Alpha_Only_Core(uint tid)
+{
+    if (tid >= _AstcQueueRead.Load(12u)) return;
+    uint packed = _AstcQueueRead.Load(16u + tid * 4u);
+    uint2 tile = uint2(packed & 0xFFFFu, packed >> 16u);
+    uint2 origin = tile * 5u;
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+
+    uint4 minCu = uint4(255u, 255u, 255u, 255u), maxCu = 0u;
+    float4 sumC = 0.0, sumC2 = 0.0;
+    float3 cRGB = 0.0, cA = 0.0;
+    uint diffH = 0u, diffV = 0u;
+    uint4 prevUp1 = 0u, prevUp3 = 0u;
+
+    GridProj5 gpR, gpG, gpB, gpA;
+    gpR.rowLo = 0u; gpR.row4Lo = 0u; gpR.col4Pk = 0u;
+    gpG.rowLo = 0u; gpG.row4Lo = 0u; gpG.col4Pk = 0u;
+    gpB.rowLo = 0u; gpB.row4Lo = 0u; gpB.col4Pk = 0u;
+    gpA.rowLo = 0u; gpA.row4Lo = 0u; gpA.col4Pk = 0u;
+
+    uint firstPk4 = 0u, secondPk4 = 0xFFFFFFFFu;
+    uint twoColorOk = 1u, maskSecond25 = 0u;
+
+    [loop] for (uint y = 0u; y < 5u; ++y)
+    {
+        uint4 prevP = 0u;
+        uint loR = 0u, c4R = 0u, loG = 0u, c4G = 0u, loB = 0u, c4B = 0u, loA = 0u, c4A = 0u;
+        [unroll] for (uint x = 0u; x < 5u; ++x)
+        {
+            uint4 p = LoadPxRgba5(origin, last, x, y);
+            minCu = min(minCu, p); maxCu = max(maxCu, p);
+            if (x < 4u)
+            {
+                uint sh = x * 8u;
+                loR |= p.r << sh; loG |= p.g << sh; loB |= p.b << sh; loA |= p.a << sh;
+            }
+            else
+            {
+                c4R = p.r; c4G = p.g; c4B = p.b; c4A = p.a;
+            }
+            uint pIdx = y * 5u + x;
+            uint pk4 = PackU4Bytes5(p);
+            if (pIdx == 0u) firstPk4 = pk4;
+            else if (twoColorOk != 0u && pk4 != firstPk4)
+            {
+                if (secondPk4 == 0xFFFFFFFFu || pk4 == secondPk4) { secondPk4 = pk4; maskSecond25 |= (1u << pIdx); }
+                else twoColorOk = 0u;
+            }
+            float4 cf = (float4)p;
+            sumC += cf; sumC2 += cf * cf;
+            cRGB += float3(cf.x * cf.y, cf.x * cf.z, cf.y * cf.z);
+            cA   += cf.rgb * cf.a;
+            if (x > 0u) { int4 dx = (int4)p - (int4)prevP; diffH += (uint)(abs(dx.r) + abs(dx.g) + abs(dx.b) + abs(dx.a)); }
+            prevP = p;
+            if (x == 1u) { if (y > 0u) { int4 dy = (int4)p - (int4)prevUp1; diffV += (uint)(abs(dy.r) + abs(dy.g) + abs(dy.b) + abs(dy.a)); } prevUp1 = p; }
+            else if (x == 3u) { if (y > 0u) { int4 dy = (int4)p - (int4)prevUp3; diffV += (uint)(abs(dy.r) + abs(dy.g) + abs(dy.b) + abs(dy.a)); } prevUp3 = p; }
+        }
+        SetGridRow5(gpR, y, loR, c4R);
+        SetGridRow5(gpG, y, loG, c4G);
+        SetGridRow5(gpB, y, loB, c4B);
+        SetGridRow5(gpA, y, loA, c4A);
+    }
+    diffV = (diffV * 5u) >> 1u;
+
+    if (secondPk4 == 0xFFFFFFFFu)
+    {
+        _AstcDestTex[tile] = AstcEncodeVoidExtentLDR(minCu * 257u);
+        return;
+    }
+    if (twoColorOk != 0u)
+    {
+        uint4 c0 = UnpackU4Bytes5(firstPk4);
+        uint4 c1 = UnpackU4Bytes5(secondPk4);
+        uint fl2 = 0u;
+        if (c0.r + c0.g + c0.b > c1.r + c1.g + c1.b) { uint4 t = c0; c0 = c1; c1 = t; fl2 = 1u; }
+        uint4 ep0_2 = 0u; uint2 ep1_2 = 0u;
+        StoreEpByte5(ep0_2, ep1_2, 0u, c0.r); StoreEpByte5(ep0_2, ep1_2, 1u, c1.r);
+        StoreEpByte5(ep0_2, ep1_2, 2u, c0.g); StoreEpByte5(ep0_2, ep1_2, 3u, c1.g);
+        StoreEpByte5(ep0_2, ep1_2, 4u, c0.b); StoreEpByte5(ep0_2, ep1_2, 5u, c1.b);
+        StoreEpByte5(ep0_2, ep1_2, 6u, c0.a); StoreEpByte5(ep0_2, ep1_2, 7u, c1.a);
+        _AstcDestTex[tile] = Finalize1P_Pow2_5(0x0e1u, 12u, 8u, 8u, ep0_2, ep1_2, uint4(maskSecond25, 0u, 0u, 0u), 25u, fl2);
+        return;
+    }
+
+    uint4 sp4 = maxCu - minCu;
+    uint maxSpan4 = max(max(sp4.r, sp4.g), max(sp4.b, sp4.a));
+    if (maxSpan4 > 52u)
+    {
+        uint qSlot;
+        _AstcQueueC.InterlockedAdd(12u, 1u, qSlot);
+        _AstcQueueC.Store(16u + qSlot * 4u, tile.x | (tile.y << 16u));
+        uint qIgn;
+        _AstcQueueC.InterlockedMax(0u, (qSlot >> 6u) + 1u, qIgn);
+        return;
+    }
+
+    float4 meanC = sumC * (1.0 / 25.0);
+    float4 varC = max(sumC2 - sumC * meanC, 0.0);
+    float3 sRGB = cRGB - float3(sumC.x * meanC.y, sumC.x * meanC.z, sumC.y * meanC.z);
+    float3 sA   = cA   - sumC.rgb * meanC.a;
+
+    float4 ax, perpV, e0, e1;
+    PcaAxis4_5(varC, sRGB, sA, (float4)sp4, float4(1.0, 1.0, 1.0, 1.0), ax, perpV);
+    EndpointsFromAxis4_5(meanC, (float4)minCu, (float4)maxCu, ax, float4(1.0, 1.0, 1.0, 1.0), e0, e1);
+    float perpSum = perpV.r + perpV.g + perpV.b + perpV.a;
+
+    float4 dv = e1 - e0;
+    float4 proj = dv / max(dot(dv, dv), 1e-4);
+
+    uint horizDom = (diffH >= diffV) ? 1u : 0u;
+    uint useC10_53 = (perpSum < 120.0) ? 1u : 0u;
+    uint qG     = (useC10_53 != 0u) ? ASTC_QUANT_16 : ASTC_QUANT_8;
+    uint bprG   = (useC10_53 != 0u) ? 4u : 3u;
+    uint bmG    = (useC10_53 != 0u) ? ((horizDom != 0u) ? 0x2a2u : 0x3eeu) : ((horizDom != 0u) ? 0x0b3u : 0x1ffu);
+    uint wBitsG = (useC10_53 != 0u) ? 60u : 45u;
+    uint cemG   = (useC10_53 != 0u) ? 10u : 12u;
+    uint epCntG = (useC10_53 != 0u) ? 6u : 8u;
+
+    uint row0 = 0u, row1 = 0u, row2 = 0u;
+    uint p3x5_0 = 0u, p3x5_1 = 0u, p3x5_2 = 0u, p3x5_3 = 0u, p3x5_4 = 0u;
+    float swG9 = 0.0, swG9_2 = 0.0;
+    float4 sumQwG = 0.0;
+    [loop] for (uint i = 0u; i < 5u; ++i)
+    {
+        float3 qR, qG3, qB, qA;
+        if (horizDom != 0u)
+        {
+            qR = TransposeCol3_AtX_5(gpR, i); qG3 = TransposeCol3_AtX_5(gpG, i);
+            qB = TransposeCol3_AtX_5(gpB, i); qA  = TransposeCol3_AtX_5(gpA, i);
+        }
+        else
+        {
+            uint rloR, r4R, rloG, r4G, rloB, r4B, rloA, r4A;
+            GetGridRow5(gpR, i, rloR, r4R); GetGridRow5(gpG, i, rloG, r4G);
+            GetGridRow5(gpB, i, rloB, r4B); GetGridRow5(gpA, i, rloA, r4A);
+            qR = TransposeRow3_5(rloR, r4R); qG3 = TransposeRow3_5(rloG, r4G);
+            qB = TransposeRow3_5(rloB, r4B); qA  = TransposeRow3_5(rloA, r4A);
+        }
+        uint rkRow = 0u;
+        float3 wf3 = 0.0;
+        [unroll] for (uint k = 0u; k < 3u; ++k)
+        {
+            float4 qv = float4(
+                (k == 0u) ? qR.x  : ((k == 1u) ? qR.y  : qR.z),
+                (k == 0u) ? qG3.x : ((k == 1u) ? qG3.y : qG3.z),
+                (k == 0u) ? qB.x  : ((k == 1u) ? qB.y  : qB.z),
+                (k == 0u) ? qA.x  : ((k == 1u) ? qA.y  : qA.z));
+            float invA = (k == 1u) ? 0.5 : (1.0 / 1.5);
+            uint rk = QuantW5_Pow2(saturate(dot(qv * invA - e0, proj)), qG);
+            float wf = (float)UnquantW5_Pow2(rk, qG) * (1.0 / 64.0);
+            sumQwG += qv * wf;
+            if (k == 0u) wf3.x = wf; else if (k == 1u) wf3.y = wf; else wf3.z = wf;
+            if (horizDom != 0u)
+            {
+                uint sh = i * bprG;
+                if (k == 0u) row0 |= (rk << sh);
+                else if (k == 1u) row1 |= (rk << sh);
+                else row2 |= (rk << sh);
+            }
+            else
+            {
+                rkRow |= (rk << (k * bprG));
+            }
+        }
+        swG9   += 1.5 * (wf3.x + wf3.z) + 2.0 * wf3.y;
+        swG9_2 += dot(wf3, MulM1D_3To5_5(wf3));
+        if (i == 0u)      p3x5_0 = rkRow;
+        else if (i == 1u) p3x5_1 = rkRow;
+        else if (i == 2u) p3x5_2 = rkRow;
+        else if (i == 3u) p3x5_3 = rkRow;
+        else              p3x5_4 = rkRow;
+    }
+    uint4 prG = (horizDom != 0u)
+        ? ((useC10_53 != 0u) ? PackGrid15_4b_5x3_5(row0, row1, row2) : PackGrid15_3b_5x3_5(row0, row1, row2))
+        : ((useC10_53 != 0u) ? PackGrid15_4b_3x5_5(p3x5_0, p3x5_1, p3x5_2, p3x5_3, p3x5_4) : PackGrid15_3b_3x5_5(p3x5_0, p3x5_1, p3x5_2, p3x5_3, p3x5_4));
+
+    float4 sp = sumC - 25.0 * e0;
+    float4 swpG9 = sumQwG - e0 * swG9;
+    float4 ne0 = e0, ne1 = e1;
+    float dt = 25.0 * swG9_2 - swG9 * swG9;
+    if (dt > 1e-4)
+    {
+        float4 d = (25.0 * swpG9 - swG9 * sp) / dt;
+        float4 r0 = e0 + (sp - d * swG9) * (1.0 / 25.0);
+        ne0 = clamp(r0, 0.0, 255.0); ne1 = clamp(r0 + d, 0.0, 255.0);
+    }
+    uint4 ep0 = 0u, u0, u1; uint2 ep1 = 0u; uint fl = 0u;
+    if (cemG == 12u) QuantRgbaPow2_5(ne0, ne1, 8u, 0u, ep0, ep1, u0, u1, fl);
+    else             QuantCem10Pow2_5(ne0, ne1, 8u, 0u, ep0, ep1, u0, u1, fl);
+    uint4 wRev = AstcReverse128(PackW_Pow2_5(prG, wBitsG, fl));
+    uint4 hdr = uint4(bmG | (cemG << 13u), 0u, 0u, 0u);
+    PackEpPow2_5(hdr, 17u, 8u, epCntG, ep0, ep1);
+    _AstcDestTex[tile] = hdr | wRev;
+}
+
+#if defined(ASTC5_SRGB)
+[numthreads(64, 1, 1)] void Fast5Alpha_Only_Srgb(uint3 id : SV_DispatchThreadID) { Fast5Alpha_Only_Core(id.x); }
+#else
+[numthreads(64, 1, 1)] void Fast5Alpha_Only_Lin(uint3 id : SV_DispatchThreadID)  { Fast5Alpha_Only_Core(id.x); }
+#endif
+#endif
+
+// ---------- 1D SHARP MIXED-ALPHA FAST-ONLY KERNEL (QueueC -> W2 + W8 only, hard -> QueueD) ----------
+
+#if defined(F5_ALPHA_SHARP_ONLY)
+void Fast5Alpha_Sharp_Only_Core(uint tid)
+{
+    if (tid >= _AstcQueueRead.Load(12u)) return;
+    uint packed = _AstcQueueRead.Load(16u + tid * 4u);
+    uint2 tile = uint2(packed & 0xFFFFu, packed >> 16u);
+    uint2 origin = tile * 5u;
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+
+    uint4 minCu = uint4(255u, 255u, 255u, 255u), maxCu = 0u;
+    float4 sumC = 0.0, sumC2 = 0.0;
+    float3 cRGB = 0.0, cA = 0.0;
+
+    GridProj5 gpR, gpG, gpB, gpA;
+    gpR.rowLo = 0u; gpR.row4Lo = 0u; gpR.col4Pk = 0u;
+    gpG.rowLo = 0u; gpG.row4Lo = 0u; gpG.col4Pk = 0u;
+    gpB.rowLo = 0u; gpB.row4Lo = 0u; gpB.col4Pk = 0u;
+    gpA.rowLo = 0u; gpA.row4Lo = 0u; gpA.col4Pk = 0u;
+
+    uint firstPk4 = 0u, secondPk4 = 0xFFFFFFFFu;
+    uint twoColorOk = 1u, maskSecond25 = 0u;
+
+    [loop] for (uint y = 0u; y < 5u; ++y)
+    {
+        uint loR = 0u, c4R = 0u, loG = 0u, c4G = 0u, loB = 0u, c4B = 0u, loA = 0u, c4A = 0u;
+        [unroll] for (uint x = 0u; x < 5u; ++x)
+        {
+            uint4 p = LoadPxRgba5(origin, last, x, y);
+            minCu = min(minCu, p); maxCu = max(maxCu, p);
+            if (x < 4u)
+            {
+                uint sh = x * 8u;
+                loR |= p.r << sh; loG |= p.g << sh; loB |= p.b << sh; loA |= p.a << sh;
+            }
+            else
+            {
+                c4R = p.r; c4G = p.g; c4B = p.b; c4A = p.a;
+            }
+            uint pIdx = y * 5u + x;
+            uint pk4 = PackU4Bytes5(p);
+            if (pIdx == 0u) firstPk4 = pk4;
+            else if (twoColorOk != 0u && pk4 != firstPk4)
+            {
+                if (secondPk4 == 0xFFFFFFFFu || pk4 == secondPk4) { secondPk4 = pk4; maskSecond25 |= (1u << pIdx); }
+                else twoColorOk = 0u;
+            }
+            float4 cf = (float4)p;
+            sumC += cf; sumC2 += cf * cf;
+            cRGB += float3(cf.x * cf.y, cf.x * cf.z, cf.y * cf.z);
+            cA   += cf.rgb * cf.a;
+        }
+        SetGridRow5(gpR, y, loR, c4R);
+        SetGridRow5(gpG, y, loG, c4G);
+        SetGridRow5(gpB, y, loB, c4B);
+        SetGridRow5(gpA, y, loA, c4A);
+    }
+
+    if (secondPk4 == 0xFFFFFFFFu)
+    {
+        _AstcDestTex[tile] = AstcEncodeVoidExtentLDR(minCu * 257u);
+        return;
+    }
+    if (twoColorOk != 0u)
+    {
+        uint4 c0 = UnpackU4Bytes5(firstPk4);
+        uint4 c1 = UnpackU4Bytes5(secondPk4);
+        uint fl2 = 0u;
+        if (c0.r + c0.g + c0.b > c1.r + c1.g + c1.b) { uint4 t = c0; c0 = c1; c1 = t; fl2 = 1u; }
+        uint4 ep0_2 = 0u; uint2 ep1_2 = 0u;
+        StoreEpByte5(ep0_2, ep1_2, 0u, c0.r); StoreEpByte5(ep0_2, ep1_2, 1u, c1.r);
+        StoreEpByte5(ep0_2, ep1_2, 2u, c0.g); StoreEpByte5(ep0_2, ep1_2, 3u, c1.g);
+        StoreEpByte5(ep0_2, ep1_2, 4u, c0.b); StoreEpByte5(ep0_2, ep1_2, 5u, c1.b);
+        StoreEpByte5(ep0_2, ep1_2, 6u, c0.a); StoreEpByte5(ep0_2, ep1_2, 7u, c1.a);
+        _AstcDestTex[tile] = Finalize1P_Pow2_5(0x0e1u, 12u, 8u, 8u, ep0_2, ep1_2, uint4(maskSecond25, 0u, 0u, 0u), 25u, fl2);
+        return;
+    }
+
+    float4 meanC = sumC * (1.0 / 25.0);
+    float4 varC = max(sumC2 - sumC * meanC, 0.0);
+    float3 sRGB = cRGB - float3(sumC.x * meanC.y, sumC.x * meanC.z, sumC.y * meanC.z);
+    float3 sA   = cA   - sumC.rgb * meanC.a;
+
+    float4 ax, perpV, e0, e1;
+    PcaAxis4_5(varC, sRGB, sA, (float4)(maxCu - minCu), float4(1.0, 1.0, 1.0, 1.0), ax, perpV);
+    EndpointsFromAxis4_5(meanC, (float4)minCu, (float4)maxCu, ax, float4(1.0, 1.0, 1.0, 1.0), e0, e1);
+
+    float4 dv = e1 - e0;
+    float4 proj = dv / max(dot(dv, dv), 1e-4);
+    float4 sp = sumC - 25.0 * e0;
+    float4 sp2 = max(sumC2 - 2.0 * e0 * sumC + 25.0 * e0 * e0, 0.0);
+
+    uint wMask25 = 0u;
+    uint r8_0 = 0u, r8_1 = 0u, r8_2 = 0u, r8_3 = 0u, r8_4 = 0u;
+    float sw2 = 0.0, sw8 = 0.0, sw8_2 = 0.0;
+    float4 swp2 = 0.0, swp8 = 0.0;
+    [loop] for (uint y2 = 0u; y2 < 5u; ++y2)
+    {
+        uint rloR, r4R, rloG, r4G, rloB, r4B, rloA, r4A;
+        GetGridRow5(gpR, y2, rloR, r4R); GetGridRow5(gpG, y2, rloG, r4G);
+        GetGridRow5(gpB, y2, rloB, r4B); GetGridRow5(gpA, y2, rloA, r4A);
+        uint rowBits8 = 0u;
+        [unroll] for (uint x2 = 0u; x2 < 5u; ++x2)
+        {
+            float4 cf = GetCachedRgbaRowPx5(rloR, r4R, rloG, r4G, rloB, r4B, rloA, r4A, x2);
+            float4 dp = cf - e0;
+            float t01 = saturate(dot(dp, proj));
+            if (t01 >= 0.5) { wMask25 |= (1u << (y2 * 5u + x2)); sw2 += 1.0; swp2 += dp; }
+
+            float w64 = t01 * 64.0;
+            uint rk8 = (w64 < 32.0) ? min((uint)((w64 + 4.5) * (1.0 / 9.0)), 3u) : min((uint)((w64 + 3.5) * (1.0 / 9.0)), 7u);
+            rowBits8 |= (rk8 << (x2 * 3u));
+            float wf8 = (float)UnquantW5_Q8(rk8) * (1.0 / 64.0);
+            sw8 += wf8; sw8_2 += wf8 * wf8; swp8 += dp * wf8;
+        }
+        if (y2 == 0u) r8_0 = rowBits8;
+        else if (y2 == 1u) r8_1 = rowBits8;
+        else if (y2 == 2u) r8_2 = rowBits8;
+        else if (y2 == 3u) r8_3 = rowBits8;
+        else r8_4 = rowBits8;
+    }
+
+    uint bBm = 0x0e1u, bCem = 12u, bEpB = 8u, bEpCnt = 8u, bWBits = 25u, bFl = 0u;
+    uint4 bPr = uint4(wMask25, 0u, 0u, 0u), bEp0 = 0u;
+    uint2 bEp1 = 0u;
+    uint bestErr = 0xFFFFFFFFu;
+
+    // Candidate 0: 5x5 W2 C12 E256 (0x0e1)
+    {
+        LsStatsRgba5 st2; st2.sp2 = sp2; st2.sp = sp; st2.swp = swp2; st2.sw = sw2; st2.sw2 = sw2;
+        float4 ne0 = e0, ne1 = e1;
+        float dt = 25.0 * sw2 - sw2 * sw2;
+        if (dt > 1e-4) { float4 d = (25.0 * swp2 - sw2 * sp) / dt; float4 r0 = e0 + (sp - d * sw2) * (1.0 / 25.0); ne0 = clamp(r0, 0.0, 255.0); ne1 = clamp(r0 + d, 0.0, 255.0); }
+        uint4 u0, u1;
+        QuantRgbaPow2_5(ne0, ne1, 8u, 0u, bEp0, bEp1, u0, u1, bFl);
+        bestErr = EvalLsSseRgba5(st2, 25.0, e0, u0, u1, bFl);
+    }
+    // Candidate 1: 5x5 W8 C10 E64 (0x0f3)
+    {
+        LsStatsRgba5 st8; st8.sp2 = sp2; st8.sp = sp; st8.swp = swp8; st8.sw = sw8; st8.sw2 = sw8_2;
+        float4 ne0 = e0, ne1 = e1;
+        float dt = 25.0 * sw8_2 - sw8 * sw8;
+        if (dt > 1e-4) { float4 d = (25.0 * swp8 - sw8 * sp) / dt; float4 r0 = e0 + (sp - d * sw8) * (1.0 / 25.0); ne0 = clamp(r0, 0.0, 255.0); ne1 = clamp(r0 + d, 0.0, 255.0); }
+        uint4 ep0 = 0u, u0, u1; uint2 ep1 = 0u; uint fl = 0u;
+        QuantCem10Pow2_5(ne0, ne1, 6u, 0u, ep0, ep1, u0, u1, fl);
+        uint sse8 = EvalLsSseRgba5(st8, 25.0, e0, u0, u1, fl);
+        if (sse8 < bestErr)
+        {
+            bestErr = sse8; bBm = 0x0f3u; bCem = 10u; bEpB = 6u; bEpCnt = 6u;
+            bPr = PackRows5x5_3b_5(r8_0, r8_1, r8_2, r8_3, r8_4); bWBits = 75u; bEp0 = ep0; bEp1 = ep1; bFl = fl;
+        }
+    }
+
+    uint4 wRev = AstcReverse128(PackW_Pow2_5(bPr, bWBits, bFl));
+    uint4 hdr = uint4(bBm | (bCem << 13u), 0u, 0u, 0u);
+    PackEpPow2_5(hdr, 17u, bEpB, bEpCnt, bEp0, bEp1);
+    _AstcDestTex[tile] = hdr | wRev;
+
+    uint hardGate = (_AstcIsSRGB != 0u) ? 2400u : 1400u;
+    if (bestErr > hardGate)
+    {
+        ENQUEUE_FIVE_FAST_ERR11(_AstcQueueD, tile, bestErr);
+    }
+}
+
+#if defined(ASTC5_SRGB)
+[numthreads(64, 1, 1)] void Fast5Alpha_Sharp_Only_Srgb(uint3 id : SV_DispatchThreadID) { Fast5Alpha_Sharp_Only_Core(id.x); }
+#else
+[numthreads(64, 1, 1)] void Fast5Alpha_Sharp_Only_Lin(uint3 id : SV_DispatchThreadID)  { Fast5Alpha_Sharp_Only_Core(id.x); }
+#endif
+#endif
+
+// ---------- 1D MIXED-ALPHA SEED KERNEL (QueueB, Pure Shift Packers, 100% VK == GLES3) ----------
+
+#if defined(F5_ALPHA_SEED)
+void Fast5Alpha_Core(uint tid)
+{
+    if (tid >= _AstcQueueRead.Load(12u)) return;
+    uint packed = _AstcQueueRead.Load(16u + tid * 4u);
+    uint2 tile = uint2(packed & 0xFFFFu, packed >> 16u);
+    uint2 origin = tile * 5u;
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+
+    uint4 minCu = uint4(255u, 255u, 255u, 255u), maxCu = 0u;
+    float4 sumC = 0.0, sumC2 = 0.0;
+    float3 cRGB = 0.0, cA = 0.0;
+    uint diffH = 0u, diffV = 0u;
+    uint4 prevUp1 = 0u, prevUp3 = 0u;
+
+    GridProj5 gpR, gpG, gpB, gpA;
+    gpR.rowLo = 0u; gpR.row4Lo = 0u; gpR.col4Pk = 0u;
+    gpG.rowLo = 0u; gpG.row4Lo = 0u; gpG.col4Pk = 0u;
+    gpB.rowLo = 0u; gpB.row4Lo = 0u; gpB.col4Pk = 0u;
+    gpA.rowLo = 0u; gpA.row4Lo = 0u; gpA.col4Pk = 0u;
+
+    uint firstPk4 = 0u, secondPk4 = 0xFFFFFFFFu;
+    uint twoColorOk = 1u, maskSecond25 = 0u;
+
+    [loop] for (uint y = 0u; y < 5u; ++y)
+    {
+        uint4 prevP = 0u;
+        uint loR = 0u, c4R = 0u, loG = 0u, c4G = 0u, loB = 0u, c4B = 0u, loA = 0u, c4A = 0u;
+        [unroll] for (uint x = 0u; x < 5u; ++x)
+        {
+            uint4 p = LoadPxRgba5(origin, last, x, y);
+            minCu = min(minCu, p); maxCu = max(maxCu, p);
+            if (x < 4u)
+            {
+                uint sh = x * 8u;
+                loR |= p.r << sh; loG |= p.g << sh; loB |= p.b << sh; loA |= p.a << sh;
+            }
+            else
+            {
+                c4R = p.r; c4G = p.g; c4B = p.b; c4A = p.a;
+            }
+            uint pIdx = y * 5u + x;
+            uint pk4 = PackU4Bytes5(p);
+            if (pIdx == 0u) firstPk4 = pk4;
+            else if (twoColorOk != 0u && pk4 != firstPk4)
+            {
+                if (secondPk4 == 0xFFFFFFFFu || pk4 == secondPk4) { secondPk4 = pk4; maskSecond25 |= (1u << pIdx); }
+                else twoColorOk = 0u;
+            }
+            float4 cf = (float4)p;
+            sumC += cf; sumC2 += cf * cf;
+            cRGB += float3(cf.x * cf.y, cf.x * cf.z, cf.y * cf.z);
+            cA   += cf.rgb * cf.a;
+            if (x > 0u) { int4 dx = (int4)p - (int4)prevP; diffH += (uint)(abs(dx.r) + abs(dx.g) + abs(dx.b) + abs(dx.a)); }
+            prevP = p;
+            if (x == 1u) { if (y > 0u) { int4 dy = (int4)p - (int4)prevUp1; diffV += (uint)(abs(dy.r) + abs(dy.g) + abs(dy.b) + abs(dy.a)); } prevUp1 = p; }
+            else if (x == 3u) { if (y > 0u) { int4 dy = (int4)p - (int4)prevUp3; diffV += (uint)(abs(dy.r) + abs(dy.g) + abs(dy.b) + abs(dy.a)); } prevUp3 = p; }
+        }
+        SetGridRow5(gpR, y, loR, c4R);
+        SetGridRow5(gpG, y, loG, c4G);
+        SetGridRow5(gpB, y, loB, c4B);
+        SetGridRow5(gpA, y, loA, c4A);
+    }
+    diffV = (diffV * 5u) >> 1u;
+
+    if (secondPk4 == 0xFFFFFFFFu)
+    {
+        _AstcDestTex[tile] = AstcEncodeVoidExtentLDR(minCu * 257u);
+#if defined(F5_ALPHA_SEED)
+        _AstcErrorTex[tile] = 0u;
+#endif
+        return;
+    }
+    if (twoColorOk != 0u)
+    {
+        uint4 c0 = UnpackU4Bytes5(firstPk4);
+        uint4 c1 = UnpackU4Bytes5(secondPk4);
+        uint fl2 = 0u;
+        if (c0.r + c0.g + c0.b > c1.r + c1.g + c1.b) { uint4 t = c0; c0 = c1; c1 = t; fl2 = 1u; }
+        uint4 ep0_2 = 0u; uint2 ep1_2 = 0u;
+        StoreEpByte5(ep0_2, ep1_2, 0u, c0.r); StoreEpByte5(ep0_2, ep1_2, 1u, c1.r);
+        StoreEpByte5(ep0_2, ep1_2, 2u, c0.g); StoreEpByte5(ep0_2, ep1_2, 3u, c1.g);
+        StoreEpByte5(ep0_2, ep1_2, 4u, c0.b); StoreEpByte5(ep0_2, ep1_2, 5u, c1.b);
+        StoreEpByte5(ep0_2, ep1_2, 6u, c0.a); StoreEpByte5(ep0_2, ep1_2, 7u, c1.a);
+        _AstcDestTex[tile] = Finalize1P_Pow2_5(0x0e1u, 12u, 8u, 8u, ep0_2, ep1_2, uint4(maskSecond25, 0u, 0u, 0u), 25u, fl2);
+#if defined(F5_ALPHA_SEED)
+        _AstcErrorTex[tile] = 0u;
+#endif
+        return;
+    }
+
+    float4 meanC = sumC * (1.0 / 25.0);
+    float4 varC = max(sumC2 - sumC * meanC, 0.0);
+    float3 sRGB = cRGB - float3(sumC.x * meanC.y, sumC.x * meanC.z, sumC.y * meanC.z);
+    float3 sA   = cA   - sumC.rgb * meanC.a;
+
+    uint horizDom = (diffH >= diffV) ? 1u : 0u;
+    uint aniso = (diffV * 2u < diffH) ? 1u : ((diffH * 2u < diffV) ? 2u : 0u);
+    uint4 sp4 = maxCu - minCu;
+    uint maxSpanRgb = max(sp4.r, max(sp4.g, sp4.b));
+    uint maxSpan4 = max(maxSpanRgb, sp4.a);
+
+    float4 ax, perpV, e0, e1;
+    PcaAxis4_5(varC, sRGB, sA, (float4)sp4, float4(1.0, 1.0, 1.0, 1.0), ax, perpV);
+    EndpointsFromAxis4_5(meanC, (float4)minCu, (float4)maxCu, ax, float4(1.0, 1.0, 1.0, 1.0), e0, e1);
+    uint bestCcs = (perpV.a >= perpV.r && perpV.a >= perpV.g && perpV.a >= perpV.b) ? 3u
+                 : ((perpV.r >= perpV.g && perpV.r >= perpV.b) ? 0u : ((perpV.g >= perpV.b) ? 1u : 2u));
+    float perpSum = perpV.r + perpV.g + perpV.b + perpV.a;
+    float totVarRgb = varC.r + varC.g + varC.b;
+    float varA = max(totVarRgb - (perpV.r + perpV.g + perpV.b), 0.0);
+    uint isSharp = (maxSpanRgb >= 48u && varA > 0.14 * 25.0 * (float)(maxSpanRgb * maxSpanRgb)) ? 1u : 0u;
+
+    float4 dv = e1 - e0;
+    float4 proj = dv / max(dot(dv, dv), 1e-4);
+
+    uint bmG = 0x3bfu, wBitsG = 45u, cemG = 12u, epCntG = 8u;
+    uint4 prG = 0u;
+#if defined(F5_ALPHA_ONLY)
+    float swG9 = 0.0, swG9_2 = 0.0;
+    float4 swpG9 = 0.0;
+#else
+    uint3 ua0 = 0u, ua1 = 0u, ua2 = 0u;
+    uint uq_0 = 0u, uq_1 = 0u, uq_2 = 0u, uq_3 = 0u, uq_4 = 0u;
+#endif
+
+    if (aniso != 0u)
+    {
+        uint useC10_53 = (perpSum < 120.0) ? 1u : 0u;
+        uint qG   = (useC10_53 != 0u) ? ASTC_QUANT_16 : ASTC_QUANT_8;
+        uint bprG = (useC10_53 != 0u) ? 4u : 3u;
+        bmG    = (useC10_53 != 0u) ? ((horizDom != 0u) ? 0x2a2u : 0x3eeu) : ((horizDom != 0u) ? 0x0b3u : 0x1ffu);
+        wBitsG = (useC10_53 != 0u) ? 60u : 45u;
+        cemG   = (useC10_53 != 0u) ? 10u : 12u;
+        epCntG = (useC10_53 != 0u) ? 6u : 8u;
+
+        uint row0 = 0u, row1 = 0u, row2 = 0u;
+        uint p3x5_0 = 0u, p3x5_1 = 0u, p3x5_2 = 0u, p3x5_3 = 0u, p3x5_4 = 0u;
+#if defined(F5_ALPHA_ONLY)
+        float4 sumQwG = 0.0;
+        [loop] for (uint i = 0u; i < 5u; ++i)
+        {
+            float3 qR, qG3, qB, qA;
+            if (horizDom != 0u)
+            {
+                qR = TransposeCol3_AtX_5(gpR, i); qG3 = TransposeCol3_AtX_5(gpG, i);
+                qB = TransposeCol3_AtX_5(gpB, i); qA  = TransposeCol3_AtX_5(gpA, i);
+            }
+            else
+            {
+                uint rloR, r4R, rloG, r4G, rloB, r4B, rloA, r4A;
+                GetGridRow5(gpR, i, rloR, r4R); GetGridRow5(gpG, i, rloG, r4G);
+                GetGridRow5(gpB, i, rloB, r4B); GetGridRow5(gpA, i, rloA, r4A);
+                qR = TransposeRow3_5(rloR, r4R); qG3 = TransposeRow3_5(rloG, r4G);
+                qB = TransposeRow3_5(rloB, r4B); qA  = TransposeRow3_5(rloA, r4A);
+            }
+            uint rkRow = 0u;
+            float3 wf3 = 0.0;
+            [unroll] for (uint k = 0u; k < 3u; ++k)
+            {
+                float4 qv = float4(
+                    (k == 0u) ? qR.x  : ((k == 1u) ? qR.y  : qR.z),
+                    (k == 0u) ? qG3.x : ((k == 1u) ? qG3.y : qG3.z),
+                    (k == 0u) ? qB.x  : ((k == 1u) ? qB.y  : qB.z),
+                    (k == 0u) ? qA.x  : ((k == 1u) ? qA.y  : qA.z));
+                float invA = (k == 1u) ? 0.5 : (1.0 / 1.5);
+                uint rk = QuantW5_Pow2(saturate(dot(qv * invA - e0, proj)), qG);
+                float wf = (float)UnquantW5_Pow2(rk, qG) * (1.0 / 64.0);
+                sumQwG += qv * wf;
+                if (k == 0u) wf3.x = wf; else if (k == 1u) wf3.y = wf; else wf3.z = wf;
+                if (horizDom != 0u)
+                {
+                    uint sh = i * bprG;
+                    if (k == 0u) row0 |= (rk << sh);
+                    else if (k == 1u) row1 |= (rk << sh);
+                    else row2 |= (rk << sh);
+                }
+                else
+                {
+                    rkRow |= (rk << (k * bprG));
+                }
+            }
+            swG9   += 1.5 * (wf3.x + wf3.z) + 2.0 * wf3.y;
+            swG9_2 += dot(wf3, MulM1D_3To5_5(wf3));
+            if (i == 0u)      p3x5_0 = rkRow;
+            else if (i == 1u) p3x5_1 = rkRow;
+            else if (i == 2u) p3x5_2 = rkRow;
+            else if (i == 3u) p3x5_3 = rkRow;
+            else              p3x5_4 = rkRow;
+        }
+        swpG9 = sumQwG - e0 * swG9;
+#else
+        [loop] for (uint i = 0u; i < 5u; ++i)
+        {
+            uint3 kR, kG, kB, kA;
+            if (horizDom != 0u)
+            {
+                kR = FilterCol3_AtX_5(gpR, i); kG = FilterCol3_AtX_5(gpG, i);
+                kB = FilterCol3_AtX_5(gpB, i); kA = FilterCol3_AtX_5(gpA, i);
+            }
+            else
+            {
+                uint rloR, r4R, rloG, r4G, rloB, r4B, rloA, r4A;
+                GetGridRow5(gpR, i, rloR, r4R); GetGridRow5(gpG, i, rloG, r4G);
+                GetGridRow5(gpB, i, rloB, r4B); GetGridRow5(gpA, i, rloA, r4A);
+                kR = FilterRow3_5(rloR, r4R); kG = FilterRow3_5(rloG, r4G);
+                kB = FilterRow3_5(rloB, r4B); kA = FilterRow3_5(rloA, r4A);
+            }
+            uint pk3 = 0u, rkRow = 0u;
+            [unroll] for (uint k = 0u; k < 3u; ++k)
+            {
+                float4 cf = float4(
+                    (float)((k == 0u) ? kR.x : ((k == 1u) ? kR.y : kR.z)),
+                    (float)((k == 0u) ? kG.x : ((k == 1u) ? kG.y : kG.z)),
+                    (float)((k == 0u) ? kB.x : ((k == 1u) ? kB.y : kB.z)),
+                    (float)((k == 0u) ? kA.x : ((k == 1u) ? kA.y : kA.z)));
+                uint rk = QuantW5_Pow2(saturate(dot(cf - e0, proj)), qG);
+                uint uw = UnquantW5_Pow2(rk, qG);
+                pk3 |= uw << (k * 8u);
+                if (horizDom != 0u)
+                {
+                    uint sh = i * bprG;
+                    if (k == 0u) row0 |= (rk << sh);
+                    else if (k == 1u) row1 |= (rk << sh);
+                    else row2 |= (rk << sh);
+                }
+                else
+                {
+                    rkRow |= (rk << (k * bprG));
+                }
+            }
+            if (i == 0u)      { uq_0 = pk3; p3x5_0 = rkRow; }
+            else if (i == 1u) { uq_1 = pk3; p3x5_1 = rkRow; }
+            else if (i == 2u) { uq_2 = pk3; p3x5_2 = rkRow; }
+            else if (i == 3u) { uq_3 = pk3; p3x5_3 = rkRow; }
+            else              { uq_4 = pk3; p3x5_4 = rkRow; }
+        }
+#endif
+        if (horizDom != 0u)
+            prG = (useC10_53 != 0u) ? PackGrid15_4b_5x3_5(row0, row1, row2) : PackGrid15_3b_5x3_5(row0, row1, row2);
+        else
+            prG = (useC10_53 != 0u) ? PackGrid15_4b_3x5_5(p3x5_0, p3x5_1, p3x5_2, p3x5_3, p3x5_4) : PackGrid15_3b_3x5_5(p3x5_0, p3x5_1, p3x5_2, p3x5_3, p3x5_4);
+    }
+    else
+    {
+#if defined(F5_ALPHA_ONLY)
+        float3 qr0, qr1, qr2, qg0, qg1, qg2, qb0, qb1, qb2, qa0, qa1, qa2;
+        TransposeSum3x3_5(gpR, qr0, qr1, qr2);
+        TransposeSum3x3_5(gpG, qg0, qg1, qg2);
+        TransposeSum3x3_5(gpB, qb0, qb1, qb2);
+        TransposeSum3x3_5(gpA, qa0, qa1, qa2);
+        uint3 a0 = 0u, a1 = 0u, a2 = 0u;
+        float3 w0 = 0.0, w1 = 0.0, w2 = 0.0;
+        float4 sumQwG = 0.0;
+        [unroll] for (uint gy = 0u; gy < 3u; ++gy)
+        {
+            float3 rv = (gy == 0u) ? qr0 : ((gy == 1u) ? qr1 : qr2);
+            float3 gv = (gy == 0u) ? qg0 : ((gy == 1u) ? qg1 : qg2);
+            float3 bv = (gy == 0u) ? qb0 : ((gy == 1u) ? qb1 : qb2);
+            float3 av = (gy == 0u) ? qa0 : ((gy == 1u) ? qa1 : qa2);
+            float invAy = (gy == 1u) ? 0.5 : (1.0 / 1.5);
+            [unroll] for (uint gx = 0u; gx < 3u; ++gx)
+            {
+                float invA = invAy * ((gx == 1u) ? 0.5 : (1.0 / 1.5));
+                float4 qv = float4(
+                    (gx == 0u) ? rv.x : ((gx == 1u) ? rv.y : rv.z),
+                    (gx == 0u) ? gv.x : ((gx == 1u) ? gv.y : gv.z),
+                    (gx == 0u) ? bv.x : ((gx == 1u) ? bv.y : bv.z),
+                    (gx == 0u) ? av.x : ((gx == 1u) ? av.y : av.z));
+                uint rk = QuantW5_Pow2(saturate(dot(qv * invA - e0, proj)), ASTC_QUANT_32);
+                float wf = (float)UnquantW5_Pow2(rk, ASTC_QUANT_32) * (1.0 / 64.0);
+                sumQwG += qv * wf;
+                if (gy == 0u)      { if (gx == 0u) { a0.x = rk; w0.x = wf; } else if (gx == 1u) { a0.y = rk; w0.y = wf; } else { a0.z = rk; w0.z = wf; } }
+                else if (gy == 1u) { if (gx == 0u) { a1.x = rk; w1.x = wf; } else if (gx == 1u) { a1.y = rk; w1.y = wf; } else { a1.z = rk; w1.z = wf; } }
+                else               { if (gx == 0u) { a2.x = rk; w2.x = wf; } else if (gx == 1u) { a2.y = rk; w2.y = wf; } else { a2.z = rk; w2.z = wf; } }
+            }
+        }
+        prG = PackGrid3x3_5b_5(a0, a1, a2);
+        swG9 = dot(float3(2.25, 3.0, 2.25), w0 + w2) + dot(float3(3.0, 4.0, 3.0), w1);
+        swG9_2 = EvalSw2_3x3_5(w0, w1, w2);
+        swpG9 = sumQwG - e0 * swG9;
+#else
+        uint3 kr0, kr1, kr2, kg0, kg1, kg2, kb0, kb1, kb2, ka0, ka1, ka2;
+        FilterGrid3x3_5(gpR, kr0, kr1, kr2);
+        FilterGrid3x3_5(gpG, kg0, kg1, kg2);
+        FilterGrid3x3_5(gpB, kb0, kb1, kb2);
+        FilterGrid3x3_5(gpA, ka0, ka1, ka2);
+        uint3 a0 = 0u, a1 = 0u, a2 = 0u;
+        [unroll] for (uint gy = 0u; gy < 3u; ++gy)
+        {
+            uint3 rv = (gy == 0u) ? kr0 : ((gy == 1u) ? kr1 : kr2);
+            uint3 gv = (gy == 0u) ? kg0 : ((gy == 1u) ? kg1 : kg2);
+            uint3 bv = (gy == 0u) ? kb0 : ((gy == 1u) ? kb1 : kb2);
+            uint3 av = (gy == 0u) ? ka0 : ((gy == 1u) ? ka1 : ka2);
+            [unroll] for (uint gx = 0u; gx < 3u; ++gx)
+            {
+                float4 cf = float4(
+                    (float)((gx == 0u) ? rv.x : ((gx == 1u) ? rv.y : rv.z)),
+                    (float)((gx == 0u) ? gv.x : ((gx == 1u) ? gv.y : gv.z)),
+                    (float)((gx == 0u) ? bv.x : ((gx == 1u) ? bv.y : bv.z)),
+                    (float)((gx == 0u) ? av.x : ((gx == 1u) ? av.y : av.z)));
+                uint rk = QuantW5_Pow2(saturate(dot(cf - e0, proj)), ASTC_QUANT_32);
+                uint uw = UnquantW5_Pow2(rk, ASTC_QUANT_32);
+                if (gy == 0u)      { if (gx == 0u) { a0.x = rk; ua0.x = uw; } else if (gx == 1u) { a0.y = rk; ua0.y = uw; } else { a0.z = rk; ua0.z = uw; } }
+                else if (gy == 1u) { if (gx == 0u) { a1.x = rk; ua1.x = uw; } else if (gx == 1u) { a1.y = rk; ua1.y = uw; } else { a1.z = rk; ua1.z = uw; } }
+                else               { if (gx == 0u) { a2.x = rk; ua2.x = uw; } else if (gx == 1u) { a2.y = rk; ua2.y = uw; } else { a2.z = rk; ua2.z = uw; } }
+            }
+        }
+        prG = PackGrid3x3_5b_5(a0, a1, a2);
+#endif
+    }
+
+#if defined(F5_ALPHA_ONLY)
+    // Fast smooth translucent path (maxSpan4 <= 52): zero second 25-pixel loop!
+    if (maxSpan4 <= 52u)
+    {
+        float4 sp = sumC - 25.0 * e0;
+        float4 ne0 = e0, ne1 = e1;
+        float dt = 25.0 * swG9_2 - swG9 * swG9;
+        if (dt > 1e-4)
+        {
+            float4 d = (25.0 * swpG9 - swG9 * sp) / dt;
+            float4 r0 = e0 + (sp - d * swG9) * (1.0 / 25.0);
+            ne0 = clamp(r0, 0.0, 255.0); ne1 = clamp(r0 + d, 0.0, 255.0);
+        }
+        uint4 ep0 = 0u, u0, u1; uint2 ep1 = 0u; uint fl = 0u;
+        uint outCem = cemG, outEpCnt = epCntG;
+        if (aniso != 0u)
+        {
+            if (cemG == 12u) QuantRgbaPow2_5(ne0, ne1, 8u, 0u, ep0, ep1, u0, u1, fl);
+            else             QuantCem10Pow2_5(ne0, ne1, 8u, 0u, ep0, ep1, u0, u1, fl);
+        }
+        else
+        {
+            LsStatsRgba5 st9;
+            st9.sp2 = max(sumC2 - 2.0 * e0 * sumC + 25.0 * e0 * e0, 0.0);
+            st9.sp = sp; st9.swp = swpG9; st9.sw = swG9; st9.sw2 = swG9_2;
+            QuantRgbaPow2_5(ne0, ne1, 8u, 0u, ep0, ep1, u0, u1, fl);
+            uint sse12 = EvalLsSseRgba5(st9, 25.0, e0, u0, u1, fl);
+            uint4 ep0_10 = 0u, u0_10, u1_10; uint2 ep1_10 = 0u; uint fl10 = 0u;
+            QuantCem10Pow2_5(ne0, ne1, 8u, 0u, ep0_10, ep1_10, u0_10, u1_10, fl10);
+            uint sse10 = EvalLsSseRgba5(st9, 25.0, e0, u0_10, u1_10, fl10);
+            if (sse10 < sse12) { outCem = 10u; outEpCnt = 6u; ep0 = ep0_10; ep1 = ep1_10; fl = fl10; }
+        }
+        uint4 wRev = AstcReverse128(PackW_Pow2_5(prG, wBitsG, fl));
+        uint4 hdr = uint4(bmG | (outCem << 13u), 0u, 0u, 0u);
+        PackEpPow2_5(hdr, 17u, 8u, outEpCnt, ep0, ep1);
+        _AstcDestTex[tile] = hdr | wRev;
+        return;
+    }
+#endif
+
+    // General mixed-alpha path: fused single 5x5 loop for W2 + W8 (+ Shift-Only Grid in SEED)
+    uint wMask25 = 0u;
+    uint r8_0 = 0u, r8_1 = 0u, r8_2 = 0u, r8_3 = 0u, r8_4 = 0u;
+    float sw2 = 0.0, sw8 = 0.0, sw8_2 = 0.0;
+    float4 sp = 0.0, sp2 = 0.0, swp2 = 0.0, swp8 = 0.0;
+#if defined(F5_ALPHA_SEED)
+    float swG = 0.0, swG_2 = 0.0;
+    float4 swpG = 0.0;
+#endif
+    [loop] for (uint y2 = 0u; y2 < 5u; ++y2)
+    {
+        uint rloR, r4R, rloG, r4G, rloB, r4B, rloA, r4A;
+        GetGridRow5(gpR, y2, rloR, r4R); GetGridRow5(gpG, y2, rloG, r4G);
+        GetGridRow5(gpB, y2, rloB, r4B); GetGridRow5(gpA, y2, rloA, r4A);
+#if defined(F5_ALPHA_SEED)
+        uint pkRow3 = PickScalar5_5(uq_0, uq_1, uq_2, uq_3, uq_4, y2);
+        uint3 rowK3 = uint3(pkRow3 & 255u, (pkRow3 >> 8u) & 255u, pkRow3 >> 16u);
+#endif
+        uint rowBits8 = 0u;
+        [unroll] for (uint x2 = 0u; x2 < 5u; ++x2)
+        {
+            float4 cf = GetCachedRgbaRowPx5(rloR, r4R, rloG, r4G, rloB, r4B, rloA, r4A, x2);
+            float4 dp = cf - e0;
+            sp += dp; sp2 += dp * dp;
+
+            float t01 = saturate(dot(dp, proj));
+            if (t01 >= 0.5) { wMask25 |= (1u << (y2 * 5u + x2)); sw2 += 1.0; swp2 += dp; }
+
+            float w64 = t01 * 64.0;
+            uint rk8 = (w64 < 32.0) ? min((uint)((w64 + 4.5) * (1.0 / 9.0)), 3u) : min((uint)((w64 + 3.5) * (1.0 / 9.0)), 7u);
+            rowBits8 |= (rk8 << (x2 * 3u));
+            float wf8 = (float)UnquantW5_Q8(rk8) * (1.0 / 64.0);
+            sw8 += wf8; sw8_2 += wf8 * wf8; swp8 += dp * wf8;
+
+#if defined(F5_ALPHA_SEED)
+            uint wuG;
+            if (aniso != 0u)
+            {
+                if (horizDom != 0u)
+                {
+                    uint pkC = PickScalar5_5(uq_0, uq_1, uq_2, uq_3, uq_4, x2);
+                    wuG = Upsample1D_3To5_5(uint3(pkC & 255u, (pkC >> 8u) & 255u, pkC >> 16u), y2);
+                }
+                else
+                {
+                    wuG = Upsample1D_3To5_5(rowK3, x2);
+                }
+            }
+            else
+            {
+                wuG = PickUpsample3x3_5(ua0, ua1, ua2, x2, y2);
+            }
+            float wfG = (float)wuG * (1.0 / 64.0);
+            swG += wfG; swG_2 += wfG * wfG; swpG += dp * wfG;
+#endif
+        }
+        if (y2 == 0u) r8_0 = rowBits8;
+        else if (y2 == 1u) r8_1 = rowBits8;
+        else if (y2 == 2u) r8_2 = rowBits8;
+        else if (y2 == 3u) r8_3 = rowBits8;
+        else r8_4 = rowBits8;
+    }
+#if defined(F5_ALPHA_ONLY)
+    float swG = swG9, swG_2 = swG9_2;
+    float4 swpG = swpG9;
+#endif
+
+    uint bBm = 0x0e1u, bCem = 12u, bEpB = 8u, bEpCnt = 8u, bWBits = 25u, bFl = 0u;
+    uint4 bPr = uint4(wMask25, 0u, 0u, 0u), bEp0 = 0u;
+    uint2 bEp1 = 0u;
+    uint bestErr = 0xFFFFFFFFu;
+    float4 bestE0 = e0, bestE1 = e1;
+
+    // Candidate 0: 5x5 W2 C12 E256 (0x0e1)
+    {
+        LsStatsRgba5 st2; st2.sp2 = sp2; st2.sp = sp; st2.swp = swp2; st2.sw = sw2; st2.sw2 = sw2;
+        float4 ne0 = e0, ne1 = e1;
+        float dt = 25.0 * sw2 - sw2 * sw2;
+        if (dt > 1e-4) { float4 d = (25.0 * swp2 - sw2 * sp) / dt; float4 r0 = e0 + (sp - d * sw2) * (1.0 / 25.0); ne0 = clamp(r0, 0.0, 255.0); ne1 = clamp(r0 + d, 0.0, 255.0); }
+        uint4 u0, u1;
+        QuantRgbaPow2_5(ne0, ne1, 8u, 0u, bEp0, bEp1, u0, u1, bFl);
+        bestErr = EvalLsSseRgba5(st2, 25.0, e0, u0, u1, bFl);
+        bestE0 = ne0; bestE1 = ne1;
+    }
+    // Candidate 1: 5x5 W8 C10 E64 (0x0f3)
+    {
+        LsStatsRgba5 st8; st8.sp2 = sp2; st8.sp = sp; st8.swp = swp8; st8.sw = sw8; st8.sw2 = sw8_2;
+        float4 ne0 = e0, ne1 = e1;
+        float dt = 25.0 * sw8_2 - sw8 * sw8;
+        if (dt > 1e-4) { float4 d = (25.0 * swp8 - sw8 * sp) / dt; float4 r0 = e0 + (sp - d * sw8) * (1.0 / 25.0); ne0 = clamp(r0, 0.0, 255.0); ne1 = clamp(r0 + d, 0.0, 255.0); }
+        uint4 ep0 = 0u, u0, u1; uint2 ep1 = 0u; uint fl = 0u;
+        QuantCem10Pow2_5(ne0, ne1, 6u, 0u, ep0, ep1, u0, u1, fl);
+        uint sse8 = EvalLsSseRgba5(st8, 25.0, e0, u0, u1, fl);
+        if (sse8 < bestErr)
+        {
+            bestErr = sse8; bBm = 0x0f3u; bCem = 10u; bEpB = 6u; bEpCnt = 6u;
+            bPr = PackRows5x5_3b_5(r8_0, r8_1, r8_2, r8_3, r8_4); bWBits = 75u; bEp0 = ep0; bEp1 = ep1; bFl = fl;
+            bestE0 = ne0; bestE1 = ne1;
+        }
+    }
+    // Candidate 2: Shift-only grid (0x3bf C12+C10 / 0x0b3 / 0x1ff / 0x2a2 / 0x3ee, all E256!)
+    {
+        LsStatsRgba5 stG; stG.sp2 = sp2; stG.sp = sp; stG.swp = swpG; stG.sw = swG; stG.sw2 = swG_2;
+        float4 ne0 = e0, ne1 = e1;
+        float dt = 25.0 * swG_2 - swG * swG;
+        if (dt > 1e-4) { float4 d = (25.0 * swpG - swG * sp) / dt; float4 r0 = e0 + (sp - d * swG) * (1.0 / 25.0); ne0 = clamp(r0, 0.0, 255.0); ne1 = clamp(r0 + d, 0.0, 255.0); }
+        uint4 ep0 = 0u, u0, u1; uint2 ep1 = 0u; uint fl = 0u;
+        if (cemG == 12u) QuantRgbaPow2_5(ne0, ne1, 8u, 0u, ep0, ep1, u0, u1, fl);
+        else             QuantCem10Pow2_5(ne0, ne1, 8u, 0u, ep0, ep1, u0, u1, fl);
+        uint sseG = EvalLsSseRgba5(stG, 25.0, e0, u0, u1, fl);
+        if (sseG < bestErr)
+        {
+            bestErr = sseG; bBm = bmG; bCem = cemG; bEpB = 8u; bEpCnt = epCntG;
+            bPr = prG; bWBits = wBitsG; bEp0 = ep0; bEp1 = ep1; bFl = fl;
+            bestE0 = ne0; bestE1 = ne1;
+        }
+        if (aniso == 0u)
+        {
+            ep0 = 0u; ep1 = 0u;
+            QuantCem10Pow2_5(ne0, ne1, 8u, 0u, ep0, ep1, u0, u1, fl);
+            uint sseG10 = EvalLsSseRgba5(stG, 25.0, e0, u0, u1, fl);
+            if (sseG10 < bestErr)
+            {
+                bestErr = sseG10; bBm = bmG; bCem = 10u; bEpB = 8u; bEpCnt = 6u;
+                bPr = prG; bWBits = wBitsG; bEp0 = ep0; bEp1 = ep1; bFl = fl;
+                bestE0 = ne0; bestE1 = ne1;
+            }
+        }
+    }
+
+    uint4 wRev = AstcReverse128(PackW_Pow2_5(bPr, bWBits, bFl));
+    uint4 hdr = uint4(bBm | (bCem << 13u), 0u, 0u, 0u);
+    PackEpPow2_5(hdr, 17u, bEpB, bEpCnt, bEp0, bEp1);
+    _AstcDestTex[tile] = hdr | wRev;
+
+#if defined(F5_ALPHA_ONLY)
+    uint hardGate = (_AstcIsSRGB != 0u) ? 2400u : 1400u;
+#else
+    uint hardGate = (_AstcQuality >= 2u)
+        ? ((_AstcIsSRGB != 0u) ? 600u : 400u)
+        : ((_AstcIsSRGB != 0u) ? 2400u : 1600u);
+#endif
+    if (bestErr > hardGate)
+    {
+        ENQUEUE_FIVE_FAST_ERR11(_AstcQueueD, tile, bestErr);
+    }
+
+#if defined(F5_ALPHA_SEED)
+    _AstcErrorTex[tile] = bestErr;
+    uint seedMinErr = (_AstcQuality >= 2u) ? 16u : 650u;
+    if (bestErr > seedMinErr)
+    {
+        uint dpMeta = (perpSum > 400.0) ? 1u : 0u;
+        uint isSmooth = (maxSpanRgb <= 36u) ? 1u : 0u;
+        uint flags = 1u | (horizDom << 1u) | (isSharp << 2u) | (dpMeta << 3u) | (isSmooth << 4u) | (aniso << 5u);
+        _AstcBlockMeta[tile] = PackBlockMeta5(bestE0, bestE1, meanC, bestCcs, minCu.a, maxCu.a, flags);
+        ENQUEUE_FIVE_TILE(_AstcQueueA, tile);
+    }
+#endif
+}
+
+#if defined(F5_ALPHA_ONLY)
+    #if defined(ASTC5_SRGB)
+    [numthreads(64, 1, 1)] void Fast5Alpha_Only_Srgb(uint3 id : SV_DispatchThreadID) { Fast5Alpha_Core(id.x); }
+    #else
+    [numthreads(64, 1, 1)] void Fast5Alpha_Only_Lin(uint3 id : SV_DispatchThreadID)  { Fast5Alpha_Core(id.x); }
+    #endif
+#else
+    #if defined(ASTC5_SRGB)
+    [numthreads(64, 1, 1)] void Fast5Alpha_Srgb(uint3 id : SV_DispatchThreadID) { Fast5Alpha_Core(id.x); }
+    #else
+    [numthreads(64, 1, 1)] void Fast5Alpha_Lin(uint3 id : SV_DispatchThreadID)  { Fast5Alpha_Core(id.x); }
+    #endif
+#endif
+#endif
+
+// ---------- FAST-ONLY & SEED HARD-ALPHA KERNEL (QueueD, Shift-Only 5x3/3x5 DP + 32-Seed 2P W2 C8/C10/C12-E24) ----------
+
+#if defined(F5_ALPHA_HARD_ONLY) || defined(F5_ALPHA_HARD_SEED)
+void Fast5Alpha_Hard_Core(uint tid)
+{
+    if (tid >= _AstcQueueRead.Load(12u)) return;
+    uint packed = _AstcQueueRead.Load(16u + tid * 4u);
+    uint2 origin = uint2(packed & 0x3FFu, (packed >> 10u) & 0x3FFu) * 5u;
+    uint tag3C = (packed >> 20u) & 1u;
+    uint err11 = packed >> 21u;
+    uint bestGate = (err11 >= 2046u) ? 0xFFFFFFFFu : (err11 << 4u);
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+
+    uint4 minCu = uint4(255u, 255u, 255u, 255u), maxCu = 0u;
+    float4 sumC = 0.0, sumC2 = 0.0;
+    float3 cRGB = 0.0, cA = 0.0;
+    uint diffH = 0u, diffV = 0u;
+    uint4 prevUp1 = 0u, prevUp3 = 0u;
+#if defined(ASTC5_SRGB)
+    uint firstPk = 0u, secondPk = 0xFFFFFFFFu, thirdPk = 0xFFFFFFFFu;
+    uint maskSecond25 = 0u, maskThird25 = 0u;
+#endif
+
+    GridProj5 gpR, gpG, gpB, gpA;
+    gpR.rowLo = 0u; gpR.row4Lo = 0u; gpR.col4Pk = 0u;
+    gpG.rowLo = 0u; gpG.row4Lo = 0u; gpG.col4Pk = 0u;
+    gpB.rowLo = 0u; gpB.row4Lo = 0u; gpB.col4Pk = 0u;
+    gpA.rowLo = 0u; gpA.row4Lo = 0u; gpA.col4Pk = 0u;
+
+    [loop] for (uint y = 0u; y < 5u; ++y)
+    {
+        uint4 prevP = 0u;
+        uint loR = 0u, c4R = 0u, loG = 0u, c4G = 0u, loB = 0u, c4B = 0u, loA = 0u, c4A = 0u;
+        [unroll] for (uint x = 0u; x < 5u; ++x)
+        {
+            uint4 p = LoadPxRgba5(origin, last, x, y);
+            minCu = min(minCu, p); maxCu = max(maxCu, p);
+            if (x < 4u)
+            {
+                uint sh = x * 8u;
+                loR |= p.r << sh; loG |= p.g << sh; loB |= p.b << sh; loA |= p.a << sh;
+            }
+            else
+            {
+                c4R = p.r; c4G = p.g; c4B = p.b; c4A = p.a;
+            }
+#if defined(ASTC5_SRGB)
+            if (tag3C != 0u)
+            {
+                uint pIdx = y * 5u + x;
+                uint pk = (p.r & 255u) | ((p.g & 255u) << 8u) | ((p.b & 255u) << 16u);
+                if (pIdx == 0u) firstPk = pk;
+                else if (pk != firstPk)
+                {
+                    if (secondPk == 0xFFFFFFFFu || pk == secondPk) { secondPk = pk; maskSecond25 |= (1u << pIdx); }
+                    else if (thirdPk == 0xFFFFFFFFu || pk == thirdPk) { thirdPk = pk; maskThird25 |= (1u << pIdx); }
+                }
+            }
+#endif
+            float4 cf = (float4)p;
+            sumC += cf; sumC2 += cf * cf;
+            cRGB += float3(cf.x * cf.y, cf.x * cf.z, cf.y * cf.z);
+            cA   += cf.rgb * cf.a;
+            if (x > 0u)
+            {
+                int4 dx = (int4)p - (int4)prevP;
+                diffH += (uint)(abs(dx.r) + abs(dx.g) + abs(dx.b) + abs(dx.a));
+            }
+            prevP = p;
+            if (x == 1u)
+            {
+                if (y > 0u) { int4 dy = (int4)p - (int4)prevUp1; diffV += (uint)(abs(dy.r) + abs(dy.g) + abs(dy.b) + abs(dy.a)); }
+                prevUp1 = p;
+            }
+            else if (x == 3u)
+            {
+                if (y > 0u) { int4 dy = (int4)p - (int4)prevUp3; diffV += (uint)(abs(dy.r) + abs(dy.g) + abs(dy.b) + abs(dy.a)); }
+                prevUp3 = p;
+            }
+        }
+        SetGridRow5(gpR, y, loR, c4R);
+        SetGridRow5(gpG, y, loG, c4G);
+        SetGridRow5(gpB, y, loB, c4B);
+        SetGridRow5(gpA, y, loA, c4A);
+    }
+    diffV = (diffV * 5u) >> 1u;
+
+#if defined(ASTC5_SRGB)
+    if (tag3C != 0u && thirdPk != 0xFFFFFFFFu)
+    {
+        uint4 blk3; uint err3;
+        if (TryEncodeThreeColorMask5(firstPk, secondPk, thirdPk, maskSecond25, maskThird25, blk3, err3) != 0u)
+        {
+            uint packed3 = _AstcQueueRead.Load(16u + tid * 4u);
+            uint2 tile3 = uint2(packed3 & 0x3FFu, (packed3 >> 10u) & 0x3FFu);
+            _AstcDestTex[tile3] = blk3;
+#if defined(F5_ALPHA_HARD_SEED)
+            _AstcErrorTex[tile3] = err3;
+#endif
+            return;
+        }
+    }
+#endif
+
+    uint isConstA = (minCu.a == maxCu.a) ? 1u : 0u;
+    uint op255    = (minCu.a == 255u && maxCu.a == 255u) ? 1u : 0u;
+    uint horizDom = (diffH >= diffV) ? 1u : 0u;
+    float4 meanC = sumC * (1.0 / 25.0);
+    float4 varC = max(sumC2 - sumC * meanC, 0.0);
+    float3 sRGB = cRGB - float3(sumC.x * meanC.y, sumC.x * meanC.z, sumC.y * meanC.z);
+    float3 sA   = cA   - sumC.rgb * meanC.a;
+
+    uint wrote = 0u, bKind = 0u, bBm = 0x4a2u, bSeed = 0u, bCcs = 3u, bFl = 0u, bestRealErr = 0xFFFFFFFFu;
+    uint4 bPr = 0u, bEp0 = 0u;
+    uint2 bEp1 = 0u;
+
+    // Candidate 0 (op255): 1P 5x5 W2 C8 E256 (0x0e1) for sharp 1D step boundaries
+    if (op255 != 0u)
+    {
+        float3 e0_1p = (float3)minCu.rgb, e1_1p = (float3)maxCu.rgb;
+        float3 dv1p = e1_1p - e0_1p;
+        float3 prj1p = dv1p / max(dot(dv1p, dv1p), 1e-4);
+        uint wMask1P = 0u;
+        float sw2 = 0.0;
+        float3 swp2 = 0.0;
+        [loop] for (uint y1 = 0u; y1 < 5u; ++y1)
+        {
+            uint rloR, r4R, rloG, r4G, rloB, r4B;
+            GetGridRow5(gpR, y1, rloR, r4R); GetGridRow5(gpG, y1, rloG, r4G); GetGridRow5(gpB, y1, rloB, r4B);
+            [unroll] for (uint x1 = 0u; x1 < 5u; ++x1)
+            {
+                float3 dp1p = GetCachedRgbRowPx5(rloR, r4R, rloG, r4G, rloB, r4B, x1) - e0_1p;
+                if (dot(dp1p, prj1p) >= 0.5) { wMask1P |= (1u << (y1 * 5u + x1)); sw2 += 1.0; swp2 += dp1p; }
+            }
+        }
+        float3 sp1p = sumC.rgb - 25.0 * e0_1p;
+        float sp2_1p = max((sumC2.r + sumC2.g + sumC2.b) - 2.0 * dot(e0_1p, sumC.rgb) + 25.0 * dot(e0_1p, e0_1p), 0.0);
+        LsStatsRgb5 st2; st2.sp2 = sp2_1p; st2.sp = sp1p; st2.swp = swp2; st2.sw = sw2; st2.sw2 = sw2;
+        float3 ne0_2 = e0_1p, ne1_2 = e1_1p;
+        float dt2 = 25.0 * sw2 - sw2 * sw2;
+        if (dt2 > 1e-4) { float3 d2 = (25.0 * swp2 - sw2 * sp1p) / dt2; float3 r0_2 = e0_1p + (sp1p - d2 * sw2) * (1.0 / 25.0); ne0_2 = clamp(r0_2, 0.0, 255.0); ne1_2 = clamp(r0_2 + d2, 0.0, 255.0); }
+        uint4 ep0_2 = 0u; uint2 ep1_2 = 0u; uint3 u0_2, u1_2; uint fl2 = 0u;
+        QuantRgbPow2_5(ne0_2, ne1_2, 8u, 0u, ep0_2, ep1_2, u0_2, u1_2, fl2);
+        uint sse1p = EvalLsSseRgb5(st2, 25.0, e0_1p, u0_2, u1_2, fl2);
+        if (sse1p < bestGate)
+        {
+            bestGate = sse1p; bestRealErr = sse1p; wrote = 1u; bKind = 3u;
+            bPr = uint4(wMask1P, 0u, 0u, 0u); bEp0 = ep0_2; bEp1 = ep1_2; bFl = fl2;
+#if defined(F5_ALPHA_HARD_ONLY)
+            if (sse1p <= 240u)
+            {
+                uint packed1 = _AstcQueueRead.Load(16u + tid * 4u);
+                uint2 tile1 = uint2(packed1 & 0x3FFu, (packed1 >> 10u) & 0x3FFu);
+                _AstcDestTex[tile1] = Finalize1P_Pow2_5(0x0e1u, 8u, 8u, 6u, ep0_2, ep1_2, bPr, 25u, fl2);
+                return;
+            }
+#endif
+        }
+    }
+
+    // Candidate 1: Shift-Only Oriented 5x3/3x5 DP W4 (0x4a2 / 0x5ee, CEM 8 E256 if op255 else CEM 12 E64)
+    {
+        uint ccs = 3u;
+        if (isConstA != 0u)
+        {
+            float3 ax3, perp3;
+            PcaAxis3_5(varC.rgb, sRGB.x, sRGB.y, sRGB.z, (float3)(maxCu.rgb - minCu.rgb), float3(1.0, 1.0, 1.0), ax3, perp3);
+            ccs = (perp3.r >= perp3.g && perp3.r >= perp3.b) ? 0u : ((perp3.g >= perp3.b) ? 1u : 2u);
+        }
+        float4 mask1 = float4((ccs == 0u) ? 1.0 : 0.0, (ccs == 1u) ? 1.0 : 0.0, (ccs == 2u) ? 1.0 : 0.0, (ccs == 3u) ? 1.0 : 0.0);
+        float4 mask0 = float4((ccs != 0u) ? 1.0 : 0.0, (ccs != 1u) ? 1.0 : 0.0, (ccs != 2u) ? 1.0 : 0.0, (isConstA == 0u && ccs != 3u) ? 1.0 : 0.0);
+        float4 ax0, perp0;
+        PcaAxis4_5(varC, sRGB, sA, (float4)(maxCu - minCu), mask0, ax0, perp0);
+        float4 de0_0, de1_0;
+        EndpointsFromAxis4_5(meanC, (float4)minCu, (float4)maxCu, ax0, mask0, de0_0, de1_0);
+        float cMin1 = dot((float4)minCu, mask1), cMax1 = dot((float4)maxCu, mask1);
+        float invSpan1 = (cMax1 > cMin1) ? (1.0 / (cMax1 - cMin1)) : 0.0;
+        float4 de0 = de0_0 + cMin1 * mask1;
+        float4 de1 = de1_0 + cMax1 * mask1;
+        if (isConstA != 0u) { de0.a = (float)minCu.a; de1.a = (float)minCu.a; }
+        float4 dv0 = (de1 - de0) * mask0;
+        float4 proj0 = dv0 / max(dot(dv0, dv0), 1e-4);
+
+        uint row0 = 0u, row1 = 0u, row2 = 0u;
+        uint p3x5_0 = 0u, p3x5_1 = 0u, p3x5_2 = 0u, p3x5_3 = 0u, p3x5_4 = 0u;
+#if defined(F5_ALPHA_HARD_ONLY)
+        float sw0 = 0.0, sw20 = 0.0, sw1 = 0.0, sw21 = 0.0, sumQw1C = 0.0;
+        float4 sumQw0 = 0.0;
+        [loop] for (uint i = 0u; i < 5u; ++i)
+        {
+            float3 qR, qG3, qB, qA;
+            if (horizDom != 0u)
+            {
+                qR = TransposeCol3_AtX_5(gpR, i); qG3 = TransposeCol3_AtX_5(gpG, i);
+                qB = TransposeCol3_AtX_5(gpB, i); qA  = TransposeCol3_AtX_5(gpA, i);
+            }
+            else
+            {
+                uint rloR, r4R, rloG, r4G, rloB, r4B, rloA, r4A;
+                GetGridRow5(gpR, i, rloR, r4R); GetGridRow5(gpG, i, rloG, r4G);
+                GetGridRow5(gpB, i, rloB, r4B); GetGridRow5(gpA, i, rloA, r4A);
+                qR = TransposeRow3_5(rloR, r4R); qG3 = TransposeRow3_5(rloG, r4G);
+                qB = TransposeRow3_5(rloB, r4B); qA  = TransposeRow3_5(rloA, r4A);
+            }
+            uint rkRow = 0u;
+            float3 wf0_3 = 0.0, wf1_3 = 0.0;
+            [unroll] for (uint k = 0u; k < 3u; ++k)
+            {
+                float4 qv = float4(
+                    (k == 0u) ? qR.x  : ((k == 1u) ? qR.y  : qR.z),
+                    (k == 0u) ? qG3.x : ((k == 1u) ? qG3.y : qG3.z),
+                    (k == 0u) ? qB.x  : ((k == 1u) ? qB.y  : qB.z),
+                    (k == 0u) ? qA.x  : ((k == 1u) ? qA.y  : qA.z));
+                float invA = (k == 1u) ? 0.5 : (1.0 / 1.5);
+                float4 cf = qv * invA;
+                uint r0 = QuantW5_Pow2(saturate(dot((cf - de0) * mask0, proj0)), ASTC_QUANT_4);
+                uint r1 = QuantW5_Pow2(saturate((dot(cf, mask1) - cMin1) * invSpan1), ASTC_QUANT_4);
+                uint pair4 = r0 | (r1 << 2u);
+                if (horizDom != 0u)
+                {
+                    uint sh = i * 4u;
+                    if (k == 0u) row0 |= (pair4 << sh);
+                    else if (k == 1u) row1 |= (pair4 << sh);
+                    else row2 |= (pair4 << sh);
+                }
+                else
+                {
+                    rkRow |= (pair4 << (k * 4u));
+                }
+                float wf0 = (float)UnquantW5_Q4(r0) * (1.0 / 64.0);
+                float wf1 = (float)UnquantW5_Q4(r1) * (1.0 / 64.0);
+                sumQw0 += qv * wf0;
+                sumQw1C += dot(qv, mask1) * wf1;
+                if (k == 0u) { wf0_3.x = wf0; wf1_3.x = wf1; }
+                else if (k == 1u) { wf0_3.y = wf0; wf1_3.y = wf1; }
+                else { wf0_3.z = wf0; wf1_3.z = wf1; }
+            }
+            sw0  += 1.5 * (wf0_3.x + wf0_3.z) + 2.0 * wf0_3.y;
+            sw20 += dot(wf0_3, MulM1D_3To5_5(wf0_3));
+            sw1  += 1.5 * (wf1_3.x + wf1_3.z) + 2.0 * wf1_3.y;
+            sw21 += dot(wf1_3, MulM1D_3To5_5(wf1_3));
+            if (i == 0u)      p3x5_0 = rkRow;
+            else if (i == 1u) p3x5_1 = rkRow;
+            else if (i == 2u) p3x5_2 = rkRow;
+            else if (i == 3u) p3x5_3 = rkRow;
+            else              p3x5_4 = rkRow;
+        }
+        uint4 prDp = (horizDom != 0u)
+            ? PackGrid15_4b_5x3_5(row0, row1, row2)
+            : PackGrid15_4b_3x5_5(p3x5_0, p3x5_1, p3x5_2, p3x5_3, p3x5_4);
+        float4 sp = sumC - 25.0 * de0;
+        float4 sp2 = max(sumC2 - 2.0 * de0 * sumC + 25.0 * de0 * de0, 0.0);
+        float4 swp0 = sumQw0 - de0 * sw0;
+        float swp1C = sumQw1C - cMin1 * sw1;
+#else
+        uint uq0_0 = 0u, uq0_1 = 0u, uq0_2 = 0u, uq0_3 = 0u, uq0_4 = 0u;
+        uint uq1_0 = 0u, uq1_1 = 0u, uq1_2 = 0u, uq1_3 = 0u, uq1_4 = 0u;
+        [loop] for (uint i = 0u; i < 5u; ++i)
+        {
+            uint3 kR, kG, kB, kA;
+            if (horizDom != 0u)
+            {
+                kR = FilterCol3_AtX_5(gpR, i); kG = FilterCol3_AtX_5(gpG, i);
+                kB = FilterCol3_AtX_5(gpB, i); kA = FilterCol3_AtX_5(gpA, i);
+            }
+            else
+            {
+                uint rloR, r4R, rloG, r4G, rloB, r4B, rloA, r4A;
+                GetGridRow5(gpR, i, rloR, r4R); GetGridRow5(gpG, i, rloG, r4G);
+                GetGridRow5(gpB, i, rloB, r4B); GetGridRow5(gpA, i, rloA, r4A);
+                kR = FilterRow3_5(rloR, r4R); kG = FilterRow3_5(rloG, r4G);
+                kB = FilterRow3_5(rloB, r4B); kA = FilterRow3_5(rloA, r4A);
+            }
+            uint pk0 = 0u, pk1 = 0u, rkRow = 0u;
+            [unroll] for (uint k = 0u; k < 3u; ++k)
+            {
+                float4 cf = float4(
+                    (float)((k == 0u) ? kR.x : ((k == 1u) ? kR.y : kR.z)),
+                    (float)((k == 0u) ? kG.x : ((k == 1u) ? kG.y : kG.z)),
+                    (float)((k == 0u) ? kB.x : ((k == 1u) ? kB.y : kB.z)),
+                    (float)((k == 0u) ? kA.x : ((k == 1u) ? kA.y : kA.z)));
+                uint r0 = QuantW5_Pow2(saturate(dot((cf - de0) * mask0, proj0)), ASTC_QUANT_4);
+                uint r1 = QuantW5_Pow2(saturate((dot(cf, mask1) - cMin1) * invSpan1), ASTC_QUANT_4);
+                uint pair4 = r0 | (r1 << 2u);
+                if (horizDom != 0u)
+                {
+                    uint sh = i * 4u;
+                    if (k == 0u) row0 |= (pair4 << sh);
+                    else if (k == 1u) row1 |= (pair4 << sh);
+                    else row2 |= (pair4 << sh);
+                }
+                else
+                {
+                    rkRow |= (pair4 << (k * 4u));
+                }
+                pk0 |= UnquantW5_Q4(r0) << (k * 8u);
+                pk1 |= UnquantW5_Q4(r1) << (k * 8u);
+            }
+            if (i == 0u)      { uq0_0 = pk0; uq1_0 = pk1; p3x5_0 = rkRow; }
+            else if (i == 1u) { uq0_1 = pk0; uq1_1 = pk1; p3x5_1 = rkRow; }
+            else if (i == 2u) { uq0_2 = pk0; uq1_2 = pk1; p3x5_2 = rkRow; }
+            else if (i == 3u) { uq0_3 = pk0; uq1_3 = pk1; p3x5_3 = rkRow; }
+            else              { uq0_4 = pk0; uq1_4 = pk1; p3x5_4 = rkRow; }
+        }
+        uint4 prDp = (horizDom != 0u)
+            ? PackGrid15_4b_5x3_5(row0, row1, row2)
+            : PackGrid15_4b_3x5_5(p3x5_0, p3x5_1, p3x5_2, p3x5_3, p3x5_4);
+
+        float sw0 = 0.0, sw20 = 0.0, sw1 = 0.0, sw21 = 0.0, swp1C = 0.0;
+        float4 sp = 0.0, swp0 = 0.0, sp2 = 0.0;
+        [loop] for (uint y2 = 0u; y2 < 5u; ++y2)
+        {
+            uint rloR, r4R, rloG, r4G, rloB, r4B, rloA, r4A;
+            GetGridRow5(gpR, y2, rloR, r4R); GetGridRow5(gpG, y2, rloG, r4G);
+            GetGridRow5(gpB, y2, rloB, r4B); GetGridRow5(gpA, y2, rloA, r4A);
+            uint rPk0 = PickScalar5_5(uq0_0, uq0_1, uq0_2, uq0_3, uq0_4, y2);
+            uint rPk1 = PickScalar5_5(uq1_0, uq1_1, uq1_2, uq1_3, uq1_4, y2);
+            uint3 rk0v = uint3(rPk0 & 255u, (rPk0 >> 8u) & 255u, rPk0 >> 16u);
+            uint3 rk1v = uint3(rPk1 & 255u, (rPk1 >> 8u) & 255u, rPk1 >> 16u);
+            [unroll] for (uint x2 = 0u; x2 < 5u; ++x2)
+            {
+                uint w0u, w1u;
+                if (horizDom != 0u)
+                {
+                    uint cPk0 = PickScalar5_5(uq0_0, uq0_1, uq0_2, uq0_3, uq0_4, x2);
+                    uint cPk1 = PickScalar5_5(uq1_0, uq1_1, uq1_2, uq1_3, uq1_4, x2);
+                    w0u = Upsample1D_3To5_5(uint3(cPk0 & 255u, (cPk0 >> 8u) & 255u, cPk0 >> 16u), y2);
+                    w1u = Upsample1D_3To5_5(uint3(cPk1 & 255u, (cPk1 >> 8u) & 255u, cPk1 >> 16u), y2);
+                }
+                else
+                {
+                    w0u = Upsample1D_3To5_5(rk0v, x2);
+                    w1u = Upsample1D_3To5_5(rk1v, x2);
+                }
+                float w0 = (float)w0u * (1.0 / 64.0);
+                float w1 = (float)w1u * (1.0 / 64.0);
+                float4 dp = GetCachedRgbaRowPx5(rloR, r4R, rloG, r4G, rloB, r4B, rloA, r4A, x2) - de0;
+                sw0 += w0; sw20 += w0 * w0; swp0 += dp * w0;
+                sw1 += w1; sw21 += w1 * w1; swp1C += dot(dp, mask1) * w1;
+                sp += dp; sp2 += dp * dp;
+            }
+        }
+#endif
+        float4 ne0 = de0, ne1 = de1;
+        float dt0 = 25.0 * sw20 - sw0 * sw0;
+        if (dt0 > 1e-4)
+        {
+            float4 d0 = (25.0 * swp0 - sw0 * sp) / dt0;
+            float4 raw0 = de0 + (sp - d0 * sw0) * (1.0 / 25.0);
+            ne0 = clamp(raw0, 0.0, 255.0);
+            ne1 = clamp(raw0 + d0, 0.0, 255.0);
+        }
+        float dt1 = 25.0 * sw21 - sw1 * sw1;
+        if (dt1 > 1e-4)
+        {
+            float spC = dot(sp, mask1);
+            float d1 = (25.0 * swp1C - sw1 * spC) / dt1;
+            float raw1 = cMin1 + (spC - d1 * sw1) * (1.0 / 25.0);
+            ne0 = ne0 * (1.0 - mask1) + clamp(raw1, 0.0, 255.0) * mask1;
+            ne1 = ne1 * (1.0 - mask1) + clamp(raw1 + d1, 0.0, 255.0) * mask1;
+        }
+        if (isConstA != 0u) { ne0.a = (float)minCu.a; ne1.a = (float)minCu.a; }
+        uint4 ep0 = 0u, u0 = uint4(0u, 0u, 0u, 255u), u1 = uint4(0u, 0u, 0u, 255u);
+        uint2 ep1 = 0u; uint fl = 0u;
+        uint aPen = 0u;
+        if (op255 != 0u)
+        {
+            uint3 u0_3, u1_3;
+            QuantRgbPow2_5(ne0.rgb, ne1.rgb, 8u, 0u, ep0, ep1, u0_3, u1_3, fl);
+            u0 = uint4(u0_3, 255u); u1 = uint4(u1_3, 255u);
+        }
+        else
+        {
+            QuantRgbaPow2_5(ne0, ne1, 6u, 0u, ep0, ep1, u0, u1, fl);
+            if (isConstA != 0u) { int da = (int)minCu.a - (int)u0.a; aPen = 25u * (uint)(da * da); }
+        }
+        float alphaW = (isConstA == 0u) ? 1.0 : 0.0;
+        uint sseDp = EvalLsSseDpRgba5_W(sp2, sp, swp0, sw0, sw20, swp1C, sw1, sw21, 25.0, de0, mask0, ccs, u0, u1, fl, alphaW) + aPen;
+        if (sseDp < bestGate)
+        {
+            bestGate = sseDp; bestRealErr = sseDp; wrote = 1u; bKind = 0u;
+            bBm = (horizDom != 0u) ? 0x4a2u : 0x5eeu; bCcs = ccs;
+            bPr = prDp; bEp0 = ep0; bEp1 = ep1; bFl = fl;
+        }
+    }
+
+    // Candidate 2: 32-seed 2P 5x5 W2 (0x0e1: C8 E64 if op255, else C10 E64 + C12 E24)
+    {
+        float meanLum = meanC.r + meanC.g + meanC.b + meanC.a;
+        uint sR = 0u, sG = 0u, sB = 0u, sA = 0u, sL = 0u;
+        [loop] for (uint ys = 0u; ys < 5u; ++ys)
+        {
+            uint rloR, r4R, rloG, r4G, rloB, r4B, rloA, r4A;
+            GetGridRow5(gpR, ys, rloR, r4R); GetGridRow5(gpG, ys, rloG, r4G);
+            GetGridRow5(gpB, ys, rloB, r4B); GetGridRow5(gpA, ys, rloA, r4A);
+            [unroll] for (uint xs = 0u; xs < 5u; ++xs)
+            {
+                float4 cf = GetCachedRgbaRowPx5(rloR, r4R, rloG, r4G, rloB, r4B, rloA, r4A, xs);
+                uint bit = 1u << (ys * 5u + xs);
+                if (cf.r >= meanC.r) sR |= bit;
+                if (cf.g >= meanC.g) sG |= bit;
+                if (cf.b >= meanC.b) sB |= bit;
+                if (cf.a >= meanC.a) sA |= bit;
+                if (cf.r + cf.g + cf.b + cf.a >= meanLum) sL |= bit;
+            }
+        }
+        uint idx0, idx1, minDist;
+#if defined(F5_ALPHA_HARD_ONLY)
+        ScreenSeeds64_Bits5(sR, sG, sB, sA, sL, maxCu - minCu, (isConstA == 0u) ? 1u : 0u, 24u, idx0, idx1, minDist);
+#else
+        ScreenSeeds64_Bits5(sR, sG, sB, sA, sL, maxCu - minCu, (isConstA == 0u) ? 1u : 0u, 32u, idx0, idx1, minDist);
+#endif
+        if (minDist <= 6u)
+        {
+            uint2 sm = GetPart2SeedMask64_5(idx0);
+            uint sd = sm.x, m25 = sm.y;
+            float4 mn0 = float4(255.0, 255.0, 255.0, 255.0), mx0 = 0.0;
+            float4 mn1 = float4(255.0, 255.0, 255.0, 255.0), mx1 = 0.0;
+            float n0 = 0.0, n1 = 0.0;
+            [loop] for (uint yp = 0u; yp < 5u; ++yp)
+            {
+                uint rloR, r4R, rloG, r4G, rloB, r4B, rloA, r4A;
+                GetGridRow5(gpR, yp, rloR, r4R); GetGridRow5(gpG, yp, rloG, r4G);
+                GetGridRow5(gpB, yp, rloB, r4B); GetGridRow5(gpA, yp, rloA, r4A);
+                [unroll] for (uint xp = 0u; xp < 5u; ++xp)
+                {
+                    float4 cf = GetCachedRgbaRowPx5(rloR, r4R, rloG, r4G, rloB, r4B, rloA, r4A, xp);
+                    if (((m25 >> (yp * 5u + xp)) & 1u) == 0u) { mn0 = min(mn0, cf); mx0 = max(mx0, cf); n0 += 1.0; }
+                    else                                      { mn1 = min(mn1, cf); mx1 = max(mx1, cf); n1 += 1.0; }
+                }
+            }
+            if (n0 > 0.5 && n1 > 0.5)
+            {
+                float4 d0v = mx0 - mn0, d1v = mx1 - mn1;
+                float4 prj0 = d0v / max(dot(d0v, d0v), 1e-4);
+                float4 prj1 = d1v / max(dot(d1v, d1v), 1e-4);
+                uint wMask = 0u;
+                float swA = 0.0, swB = 0.0;
+                float4 spA = 0.0, swpA = 0.0, sp2A = 0.0, spB = 0.0, swpB = 0.0, sp2B = 0.0;
+                [loop] for (uint yq = 0u; yq < 5u; ++yq)
+                {
+                    uint rloR, r4R, rloG, r4G, rloB, r4B, rloA, r4A;
+                    GetGridRow5(gpR, yq, rloR, r4R); GetGridRow5(gpG, yq, rloG, r4G);
+                    GetGridRow5(gpB, yq, rloB, r4B); GetGridRow5(gpA, yq, rloA, r4A);
+                    [unroll] for (uint xq = 0u; xq < 5u; ++xq)
+                    {
+                        float4 cf = GetCachedRgbaRowPx5(rloR, r4R, rloG, r4G, rloB, r4B, rloA, r4A, xq);
+                        uint pi = yq * 5u + xq;
+                        if (((m25 >> pi) & 1u) == 0u)
+                        {
+                            uint rk = (dot(cf - mn0, prj0) >= 0.5) ? 1u : 0u;
+                            if (rk != 0u) wMask |= (1u << pi);
+                            float wf = (float)rk; float4 dp = cf - mn0;
+                            swA += wf; spA += dp; swpA += dp * wf; sp2A += dp * dp;
+                        }
+                        else
+                        {
+                            uint rk = (dot(cf - mn1, prj1) >= 0.5) ? 1u : 0u;
+                            if (rk != 0u) wMask |= (1u << pi);
+                            float wf = (float)rk; float4 dp = cf - mn1;
+                            swB += wf; spB += dp; swpB += dp * wf; sp2B += dp * dp;
+                        }
+                    }
+                }
+                float4 n0e0 = mn0, n0e1 = mx0, n1e0 = mn1, n1e1 = mx1;
+                float dtA = n0 * swA - swA * swA;
+                if (dtA > 1e-4) { float4 d = (n0 * swpA - swA * spA) / dtA; float4 r0 = mn0 + (spA - d * swA) / n0; n0e0 = clamp(r0, 0.0, 255.0); n0e1 = clamp(r0 + d, 0.0, 255.0); }
+                float dtB = n1 * swB - swB * swB;
+                if (dtB > 1e-4) { float4 d = (n1 * swpB - swB * spB) / dtB; float4 r0 = mn1 + (spB - d * swB) / n1; n1e0 = clamp(r0, 0.0, 255.0); n1e1 = clamp(r0 + d, 0.0, 255.0); }
+                LsStatsRgba5 stA; stA.sp2 = sp2A; stA.sp = spA; stA.swp = swpA; stA.sw = swA; stA.sw2 = swA;
+                LsStatsRgba5 stB; stB.sp2 = sp2B; stB.sp = spB; stB.swp = swpB; stB.sw = swB; stB.sw2 = swB;
+
+                if (op255 != 0u)
+                {
+                    uint4 ep0 = 0u; uint2 ep1 = 0u; uint flA = 0u, flB = 0u;
+                    uint3 uA0, uA1, uB0, uB1;
+                    QuantRgbPow2_5(n0e0.rgb, n0e1.rgb, 6u, 0u, ep0, ep1, uA0, uA1, flA);
+                    QuantRgbPow2_5(n1e0.rgb, n1e1.rgb, 6u, 6u, ep0, ep1, uB0, uB1, flB);
+                    uint sse = EvalLsSseRgba5_W(stA, n0, mn0, uint4(uA0, 255u), uint4(uA1, 255u), flA, 0.0)
+                             + EvalLsSseRgba5_W(stB, n1, mn1, uint4(uB0, 255u), uint4(uB1, 255u), flB, 0.0);
+                    if (sse < bestGate)
+                    {
+                        uint fm = ((flA != 0u) ? (m25 ^ 0x1FFFFFFu) : 0u) | ((flB != 0u) ? m25 : 0u);
+                        bestGate = sse; bestRealErr = sse; wrote = 1u; bKind = 1u;
+                        bPr = uint4((wMask ^ fm) & 0x1FFFFFFu, 0u, 0u, 0u);
+                        bEp0 = ep0; bEp1 = ep1; bSeed = sd;
+                    }
+                }
+                else
+                {
+                    // 2P W2 CEM 10 E64
+                    {
+                        uint4 ep0 = 0u, uA0, uA1, uB0, uB1; uint2 ep1 = 0u; uint flA = 0u, flB = 0u;
+                        QuantCem10Pow2_5(n0e0, n0e1, 6u, 0u, ep0, ep1, uA0, uA1, flA);
+                        QuantCem10Pow2_5(n1e0, n1e1, 6u, 6u, ep0, ep1, uB0, uB1, flB);
+                        uint sse = EvalLsSseRgba5(stA, n0, mn0, uA0, uA1, flA) + EvalLsSseRgba5(stB, n1, mn1, uB0, uB1, flB);
+                        if (sse < bestGate)
+                        {
+                            uint fm = ((flA != 0u) ? (m25 ^ 0x1FFFFFFu) : 0u) | ((flB != 0u) ? m25 : 0u);
+                            bestGate = sse; bestRealErr = sse; wrote = 1u; bKind = 1u;
+                            bPr = uint4((wMask ^ fm) & 0x1FFFFFFu, 0u, 0u, 0u);
+                            bEp0 = ep0; bEp1 = ep1; bSeed = sd;
+                        }
+                    }
+                    // 2P W2 CEM 12 E24 (trit + 3b = 74b)
+                    {
+                        uint4 ep0 = 0u, uA0, uA1, uB0, uB1; uint2 ep1 = 0u; uint flA = 0u, flB = 0u;
+                        QuantRgbaLut_5(n0e0, n0e1, ASTC_QUANT_24, 0u, ep0, ep1, uA0, uA1, flA);
+                        QuantRgbaLut_5(n1e0, n1e1, ASTC_QUANT_24, 8u, ep0, ep1, uB0, uB1, flB);
+                        uint sse = EvalLsSseRgba5(stA, n0, mn0, uA0, uA1, flA) + EvalLsSseRgba5(stB, n1, mn1, uB0, uB1, flB);
+                        if (sse < bestGate)
+                        {
+                            uint fm = ((flA != 0u) ? (m25 ^ 0x1FFFFFFu) : 0u) | ((flB != 0u) ? m25 : 0u);
+                            bestGate = sse; bestRealErr = sse; wrote = 1u; bKind = 2u;
+                            bPr = uint4((wMask ^ fm) & 0x1FFFFFFu, 0u, 0u, 0u);
+                            bEp0 = ep0; bEp1 = ep1; bSeed = sd;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (wrote != 0u)
+    {
+        uint packedOut = _AstcQueueRead.Load(16u + tid * 4u);
+        uint2 outTile = uint2(packedOut & 0x3FFu, (packedOut >> 10u) & 0x3FFu);
+        uint4 bestBlk;
+        if (bKind == 0u)
+        {
+            bestBlk = (op255 != 0u)
+                ? Finalize1P_DP_Pow2_5(bBm, 8u,  bCcs, 8u, 6u, bEp0, bEp1, PackW_Pow2_5(bPr, 60u, bFl), 60u)
+                : Finalize1P_DP_Pow2_5(bBm, 12u, bCcs, 6u, 8u, bEp0, bEp1, PackW_Pow2_5(bPr, 60u, bFl), 60u);
+        }
+        else if (bKind == 1u)
+        {
+            bestBlk = Finalize2P_Pow2_5(0x0e1u, bSeed, (op255 != 0u) ? 8u : 10u, 6u, 12u, bEp0, bEp1, bPr);
+        }
+        else if (bKind == 2u)
+        {
+            bestBlk = Finalize2P_TritEp_5(0x0e1u, bSeed, 12u, 3u, 16u, bEp0, bEp1, bPr);
+        }
+        else
+        {
+            bestBlk = Finalize1P_Pow2_5(0x0e1u, 8u, 8u, 6u, bEp0, bEp1, bPr, 25u, bFl);
+        }
+        _AstcDestTex[outTile] = bestBlk;
+#if defined(F5_ALPHA_HARD_SEED)
+        if (bestRealErr < _AstcErrorTex[outTile]) _AstcErrorTex[outTile] = bestRealErr;
+#endif
+    }
+}
+
+#if defined(F5_ALPHA_HARD_ONLY)
+    #if defined(ASTC5_SRGB)
+    [numthreads(64, 1, 1)] void Fast5Alpha_Hard_Only_Srgb(uint3 id : SV_DispatchThreadID) { Fast5Alpha_Hard_Core(id.x); }
+    #else
+    [numthreads(64, 1, 1)] void Fast5Alpha_Hard_Only_Lin(uint3 id : SV_DispatchThreadID)  { Fast5Alpha_Hard_Core(id.x); }
+    #endif
+#else
+    #if defined(ASTC5_SRGB)
+    [numthreads(64, 1, 1)] void Fast5Alpha_Hard_Srgb(uint3 id : SV_DispatchThreadID) { Fast5Alpha_Hard_Core(id.x); }
+    #else
+    [numthreads(64, 1, 1)] void Fast5Alpha_Hard_Lin(uint3 id : SV_DispatchThreadID)  { Fast5Alpha_Hard_Core(id.x); }
+    #endif
+#endif
+#endif
+
+// ---------- FAST-ONLY & SEED NORMAL KERNEL (Single 2D Dispatch, Zero Tile5Px) ----------
+
+#if defined(F5_NORM)
+[numthreads(8, 8, 1)]
+#if defined(F5_NORM_ONLY)
+void Fast5Norm_Only(uint3 id : SV_DispatchThreadID)
+#else
+void Fast5Norm(uint3 id : SV_DispatchThreadID)
+#endif
+{
+    uint2 tile = id.xy;
+    if (tile.x >= _AstcBlockCountX || tile.y >= _AstcBlockCountY) return;
+    uint2 origin = tile * 5u;
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+
+    uint2 minLA = uint2(255u, 255u), maxLA = 0u;
+    float2 sumLA = 0.0, sumLA2 = 0.0;
+    float sumXY = 0.0;
+    uint diffH = 0u, diffV = 0u;
+    uint2 prevUp1 = 0u, prevUp3 = 0u;
+    GridProj5 gpL, gpA;
+    gpL.rowLo = 0u; gpL.row4Lo = 0u; gpL.col4Pk = 0u;
+    gpA.rowLo = 0u; gpA.row4Lo = 0u; gpA.col4Pk = 0u;
+
+    [loop] for (uint y = 0u; y < 5u; ++y)
+    {
+        uint2 prevP = 0u;
+        uint loL = 0u, c4L = 0u, loA = 0u, c4A = 0u;
+        [unroll] for (uint x = 0u; x < 5u; ++x)
+        {
+            uint2 p = LoadPxNorm5(origin, last, x, y);
+            minLA = min(minLA, p); maxLA = max(maxLA, p);
+            if (x < 4u) { loL |= p.x << (x * 8u); loA |= p.y << (x * 8u); } else { c4L = p.x; c4A = p.y; }
+            float2 pf = (float2)p;
+            sumLA += pf; sumLA2 += pf * pf; sumXY += pf.x * pf.y;
+            if (x > 0u)
+            {
+                int2 dx = (int2)p - (int2)prevP;
+                diffH += (uint)(abs(dx.x) + abs(dx.y));
+            }
+            prevP = p;
+            if (x == 1u)
+            {
+                if (y > 0u) { int2 dy = (int2)p - (int2)prevUp1; diffV += (uint)(abs(dy.x) + abs(dy.y)); }
+                prevUp1 = p;
+            }
+            else if (x == 3u)
+            {
+                if (y > 0u) { int2 dy = (int2)p - (int2)prevUp3; diffV += (uint)(abs(dy.x) + abs(dy.y)); }
+                prevUp3 = p;
+            }
+        }
+        if (y == 0u)      { gpL.rowLo.x = loL; gpL.col4Pk.x |= c4L;        gpA.rowLo.x = loA; gpA.col4Pk.x |= c4A; }
+        else if (y == 1u) { gpL.rowLo.y = loL; gpL.col4Pk.x |= c4L << 8u;  gpA.rowLo.y = loA; gpA.col4Pk.x |= c4A << 8u; }
+        else if (y == 2u) { gpL.rowLo.z = loL; gpL.col4Pk.x |= c4L << 16u; gpA.rowLo.z = loA; gpA.col4Pk.x |= c4A << 16u; }
+        else if (y == 3u) { gpL.rowLo.w = loL; gpL.col4Pk.x |= c4L << 24u; gpA.rowLo.w = loA; gpA.col4Pk.x |= c4A << 24u; }
+        else              { gpL.row4Lo  = loL; gpL.col4Pk.y  = c4L;        gpA.row4Lo  = loA; gpA.col4Pk.y  = c4A; }
+    }
+    diffV = (diffV * 5u) >> 1u;
+
+    if (all(minLA == maxLA))
+    {
+        _AstcDestTex[tile] = AstcEncodeVoidExtentLDR(uint4(minLA.x, minLA.x, minLA.x, minLA.y) * 257u);
+#if !defined(F5_NORM_ONLY)
+        _AstcErrorTex[tile] = 0u;
+#endif
+        return;
+    }
+
+    float2 meanLA = sumLA * (1.0 / 25.0);
+    float2 varLA = max(sumLA2 - sumLA * meanLA, 0.0);
+    float covXY = sumXY - sumLA.x * meanLA.y;
+    float tr = varLA.x + varLA.y;
+    float disc = sqrt(max((varLA.x - varLA.y) * (varLA.x - varLA.y) + 4.0 * covXY * covXY, 0.0));
+    float perpVar = max(0.5 * (tr - disc), 0.0);
+
+    float2 e0 = (float2)minLA, e1 = (float2)maxLA;
+    if (covXY < 0.0) { float t = e0.y; e0.y = e1.y; e1.y = t; }
+    uint horizDom = (diffH >= diffV) ? 1u : 0u;
+    uint dpLikely = (perpVar > 16.0) ? 1u : 0u;
+
+    uint bestErr = 0xFFFFFFFFu;
+    uint4 bestBlk = 0u;
+
+    if (dpLikely == 0u)
+    {
+        float2 dv = e1 - e0;
+        float2 proj = dv / max(dot(dv, dv), 1e-4);
+        uint4 pr = 0u;
+        float sw = 0.0, sw2 = 0.0;
+        float2 sp = 0.0, swp = 0.0, sp2 = 0.0;
+        [loop] for (uint py = 0u; py < 5u; ++py)
+        {
+            uint loL = (py < 4u) ? PickU4_5(gpL.rowLo, py) : gpL.row4Lo;
+            uint c4L = (py < 4u) ? ((gpL.col4Pk.x >> (py * 8u)) & 255u) : (gpL.col4Pk.y & 255u);
+            uint loA = (py < 4u) ? PickU4_5(gpA.rowLo, py) : gpA.row4Lo;
+            uint c4A = (py < 4u) ? ((gpA.col4Pk.x >> (py * 8u)) & 255u) : (gpA.col4Pk.y & 255u);
+            uint rowBits = 0u;
+            [unroll] for (uint px = 0u; px < 5u; ++px)
+            {
+                float2 pf = float2(
+                    (float)((px < 4u) ? ((loL >> (px * 8u)) & 255u) : c4L),
+                    (float)((px < 4u) ? ((loA >> (px * 8u)) & 255u) : c4A));
+                uint rk = QuantW5(saturate(dot(pf - e0, proj)), ASTC_QUANT_8);
+                rowBits |= (rk << (px * 3u));
+                float wf = (float)UnquantW5(rk, ASTC_QUANT_8) * (1.0 / 64.0);
+                float2 dp = pf - e0;
+                sw += wf; sw2 += wf * wf; sp += dp; swp += dp * wf; sp2 += dp * dp;
+            }
+            WriteBits4_5(pr, py * 15u, 15u, rowBits);
+        }
+        LsStatsNorm5 st;
+        st.sp2 = sp2; st.sp = sp; st.swp = swp; st.sw = sw; st.sw2 = sw2;
+        float2 ne0 = e0, ne1 = e1;
+        float dt = 25.0 * sw2 - sw * sw;
+        if (dt > 1e-4)
+        {
+            float2 d = (25.0 * swp - sw * sp) / dt;
+            float2 raw0 = e0 + (sp - d * sw) * (1.0 / 25.0);
+            ne0 = clamp(raw0, 0.0, 255.0);
+            ne1 = clamp(raw0 + d, 0.0, 255.0);
+        }
+        uint4 ep0 = 0u; uint2 ep1 = 0u, u0, u1;
+        QuantNormPow2_5(ne0, ne1, 8u, 0u, ep0, ep1, u0, u1);
+        bestErr = EvalLsSseNorm5(st, 25.0, e0, u0, u1);
+        bestBlk = Finalize1P_Pow2_5(0x0f3u, 4u, 8u, 4u, ep0, ep1, pr, 75u, 0u);
+    }
+    else
+    {
+        float2 de0 = (float2)minLA;
+        float2 de1 = (float2)maxLA;
+        float invL = (maxLA.x > minLA.x) ? (1.0 / (float)(maxLA.x - minLA.x)) : 0.0;
+        float invA = (maxLA.y > minLA.y) ? (1.0 / (float)(maxLA.y - minLA.y)) : 0.0;
+        uint3 a0 = 0u, a1 = 0u, a2 = 0u, b0 = 0u, b1 = 0u, b2 = 0u;
+#if !defined(F5_NORM_ONLY)
+        float3 w0_0 = 0.0, w0_1 = 0.0, w0_2 = 0.0;
+        float3 w1_0 = 0.0, w1_1 = 0.0, w1_2 = 0.0;
+#endif
+        [loop] for (uint gx = 0u; gx < 3u; ++gx)
+        {
+            float4 wx0; float wx1;
+            PinvWeights5(3u, gx, wx0, wx1);
+            float4 colL0 = 0.0, colA0 = 0.0;
+            float  colL4 = 0.0, colA4 = 0.0;
+            [unroll] for (uint ry = 0u; ry < 5u; ++ry)
+            {
+                uint loL = (ry < 4u) ? PickU4_5(gpL.rowLo, ry) : gpL.row4Lo;
+                uint c4L = (ry < 4u) ? ((gpL.col4Pk.x >> (ry * 8u)) & 255u) : (gpL.col4Pk.y & 255u);
+                uint loA = (ry < 4u) ? PickU4_5(gpA.rowLo, ry) : gpA.row4Lo;
+                uint c4A = (ry < 4u) ? ((gpA.col4Pk.x >> (ry * 8u)) & 255u) : (gpA.col4Pk.y & 255u);
+                float rvL = dot(UnpackBytes4_5(loL), wx0) + (float)c4L * (1.0 / 255.0) * wx1;
+                float rvA = dot(UnpackBytes4_5(loA), wx0) + (float)c4A * (1.0 / 255.0) * wx1;
+                if (ry < 4u) { SetF4_5(colL0, ry, rvL); SetF4_5(colA0, ry, rvA); } else { colL4 = rvL; colA4 = rvA; }
+            }
+            [unroll] for (uint gy = 0u; gy < 3u; ++gy)
+            {
+                float4 wy0; float wy1;
+                PinvWeights5(3u, gy, wy0, wy1);
+                float vL = dot(colL0, wy0) + colL4 * wy1;
+                float vA = dot(colA0, wy0) + colA4 * wy1;
+                uint rL = QuantW5_Pow2(saturate((vL * 255.0 - de0.x) * invL), ASTC_QUANT_16);
+                uint rA = QuantW5_Pow2(saturate((vA * 255.0 - de0.y) * invA), ASTC_QUANT_16);
+                if (gy == 0u)      { if (gx == 0u) { a0.x = rL; b0.x = rA; } else if (gx == 1u) { a0.y = rL; b0.y = rA; } else { a0.z = rL; b0.z = rA; } }
+                else if (gy == 1u) { if (gx == 0u) { a1.x = rL; b1.x = rA; } else if (gx == 1u) { a1.y = rL; b1.y = rA; } else { a1.z = rL; b1.z = rA; } }
+                else               { if (gx == 0u) { a2.x = rL; b2.x = rA; } else if (gx == 1u) { a2.y = rL; b2.y = rA; } else { a2.z = rL; b2.z = rA; } }
+#if !defined(F5_NORM_ONLY)
+                float wf0 = (float)UnquantW5_Pow2(rL, ASTC_QUANT_16) * (1.0 / 64.0);
+                float wf1 = (float)UnquantW5_Pow2(rA, ASTC_QUANT_16) * (1.0 / 64.0);
+                if (gy == 0u)      { if (gx == 0u) { w0_0.x = wf0; w1_0.x = wf1; } else if (gx == 1u) { w0_0.y = wf0; w1_0.y = wf1; } else { w0_0.z = wf0; w1_0.z = wf1; } }
+                else if (gy == 1u) { if (gx == 0u) { w0_1.x = wf0; w1_1.x = wf1; } else if (gx == 1u) { w0_1.y = wf0; w1_1.y = wf1; } else { w0_1.z = wf0; w1_1.z = wf1; } }
+                else               { if (gx == 0u) { w0_2.x = wf0; w1_2.x = wf1; } else if (gx == 1u) { w0_2.y = wf0; w1_2.y = wf1; } else { w0_2.z = wf0; w1_2.z = wf1; } }
+#endif
+            }
+        }
+        uint4 pr33 = PackDp3x3_Pow2_5(a0, a1, a2, b0, b1, b2, 0u);
+#if defined(F5_NORM_ONLY)
+        uint4 ep0 = 0u; uint2 ep1 = 0u, u0, u1;
+        QuantNormPow2_5(de0, de1, 8u, 0u, ep0, ep1, u0, u1);
+        bestBlk = Finalize1P_DP_Pow2_5(0x7aeu, 4u, 3u, 8u, 4u, ep0, ep1, pr33, 72u);
+#else
+        float3 ql0, ql1, ql2, qa0, qa1, qa2;
+        TransposeSum3x3_5(gpL, ql0, ql1, ql2);
+        TransposeSum3x3_5(gpA, qa0, qa1, qa2);
+        float sw0  = dot(float3(2.25, 3.0, 2.25), w0_0 + w0_2) + dot(float3(3.0, 4.0, 3.0), w0_1);
+        float sw20 = EvalSw2_3x3_5(w0_0, w0_1, w0_2);
+        float swp0 = dot(ql0, w0_0) + dot(ql1, w0_1) + dot(ql2, w0_2) - de0.x * sw0;
+        float sw1  = dot(float3(2.25, 3.0, 2.25), w1_0 + w1_2) + dot(float3(3.0, 4.0, 3.0), w1_1);
+        float sw21 = EvalSw2_3x3_5(w1_0, w1_1, w1_2);
+        float swp1 = dot(qa0, w1_0) + dot(qa1, w1_1) + dot(qa2, w1_2) - de0.y * sw1;
+        float2 sp  = sumLA - 25.0 * de0;
+        float2 sp2 = max(sumLA2 - 2.0 * de0 * sumLA + 25.0 * de0 * de0, 0.0);
+
+        uint4 epBest0 = 0u; uint2 epBest1 = 0u, uRaw0, uRaw1;
+        QuantNormPow2_5(de0, de1, 8u, 0u, epBest0, epBest1, uRaw0, uRaw1);
+        bestErr = EvalLsSseDpNorm5(sp2, sp, swp0, sw0, sw20, swp1, sw1, sw21, 25.0, de0, uRaw0, uRaw1);
+
+        float2 ne0 = de0, ne1 = de1;
+        float dt0 = 25.0 * sw20 - sw0 * sw0;
+        if (dt0 > 1e-4) { float d0 = (25.0 * swp0 - sw0 * sp.x) / dt0; float raw0 = de0.x + (sp.x - d0 * sw0) * (1.0 / 25.0); ne0.x = clamp(raw0, 0.0, 255.0); ne1.x = clamp(raw0 + d0, 0.0, 255.0); }
+        float dt1 = 25.0 * sw21 - sw1 * sw1;
+        if (dt1 > 1e-4) { float d1 = (25.0 * swp1 - sw1 * sp.y) / dt1; float raw1 = de0.y + (sp.y - d1 * sw1) * (1.0 / 25.0); ne0.y = clamp(raw1, 0.0, 255.0); ne1.y = clamp(raw1 + d1, 0.0, 255.0); }
+        uint4 epRef0 = 0u; uint2 epRef1 = 0u, uRef0, uRef1;
+        QuantNormPow2_5(ne0, ne1, 8u, 0u, epRef0, epRef1, uRef0, uRef1);
+        uint sseRef = EvalLsSseDpNorm5(sp2, sp, swp0, sw0, sw20, swp1, sw1, sw21, 25.0, de0, uRef0, uRef1);
+        if (sseRef < bestErr) { bestErr = sseRef; epBest0 = epRef0; epBest1 = epRef1; }
+        bestBlk = Finalize1P_DP_Pow2_5(0x7aeu, 4u, 3u, 8u, 4u, epBest0, epBest1, pr33, 72u);
+#endif
+    }
+
+    _AstcDestTex[tile] = bestBlk;
+#if !defined(F5_NORM_ONLY)
+    _AstcErrorTex[tile] = bestErr;
+    uint flags = (horizDom << 1u) | (dpLikely << 3u);
+    _AstcBlockMeta[tile] = PackBlockMeta5(float4(e0, 0.0, 0.0), float4(e1, 0.0, 0.0), float4(meanLA, 0.0, 0.0), 3u, 0u, 0u, flags);
+    if (bestErr > ((_AstcQuality >= 2u) ? 32u : 180u))
+    {
+        ENQUEUE_FIVE_TILE(_AstcQueueA, tile);
+    }
+#endif
+}
+#endif
