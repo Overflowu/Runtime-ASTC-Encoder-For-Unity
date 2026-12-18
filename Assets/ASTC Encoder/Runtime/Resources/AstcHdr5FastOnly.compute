@@ -1,0 +1,491 @@
+#pragma only_renderers vulkan gles3
+#pragma use_dxc
+#pragma kernel Fast5Hdr_Only_Rgb        F5HO_ONLY=1
+#pragma kernel Fast5Hdr_Only_Rgba       F5HO_ONLY=1 F5H_RGBA=1
+#pragma kernel Fast5Hdr_Only_Rgb_Tail   F5HO_ONLY=1 F5HO_TAIL=1
+#pragma kernel Fast5Hdr_Only_Rgba_Tail  F5HO_ONLY=1 F5H_RGBA=1 F5HO_TAIL=1
+
+#include "../Gpu/Shaders/AstcGpuFiveHdrTile.hlsl"
+
+#if defined(F5HO_TAIL)
+RWStructuredBuffer<uint4> _FiveMipTailBlocks;
+#endif
+
+groupshared uint g_AnyTex;
+
+uint3 FloatToU0Raw_5(float3 c)
+{
+    return (uint3)clamp((int3)asuint(c), 0x38000000, 0x477FE000) >> 12u;
+}
+
+float3 AddLnsHump3_5(float3 u0)
+{
+    float3 v = clamp(u0, 0.0, 65535.0);
+    float3 f = frac(v * (1.0 / 2048.0));
+    float3 hump = min(min(f * (2048.0 / 3.0) + 1.0, 129.0), 410.6 - f * 409.6);
+    return min(v + hump, 65535.0);
+}
+
+uint Quant5_Q32_Fast(float w)
+{
+    return (w < 32.0) ? min((uint)((w + 1.0) * 0.5), 15u) : min((uint)(w * 0.5), 31u);
+}
+
+void AccRaw5_U12(
+    uint3 uRaw,
+    inout uint3 sumURaw, inout uint minLumRaw, inout uint maxLumRaw,
+    inout uint3 uMinLumRaw, inout uint3 uMaxLumRaw,
+    out uint lq12)
+{
+    uint lumRaw = uRaw.r + uRaw.g + uRaw.b;
+    sumURaw += uRaw;
+    if (lumRaw < minLumRaw) { minLumRaw = lumRaw; uMinLumRaw = uRaw; }
+    if (lumRaw > maxLumRaw) { maxLumRaw = lumRaw; uMaxLumRaw = uRaw; }
+    lq12 = (lumRaw >> 6u) - 10752u;
+}
+
+uint2 PackRow5_U12(uint l0, uint l1, uint l2, uint l3, uint l4)
+{
+    return uint2(
+        l0 | (l1 << 12u) | ((l2 & 255u) << 24u),
+        (l2 >> 8u) | (l3 << 4u) | (l4 << 16u));
+}
+
+uint QuantRow5_Q8_U12(
+    uint2 r, uint minLq, uint invSpanQ16,
+    inout uint sRk, inout uint sRk2, inout uint sTLq)
+{
+    uint l0 = r.x & 0xFFFu;
+    uint l1 = (r.x >> 12u) & 0xFFFu;
+    uint l2 = (r.x >> 24u) | ((r.y & 15u) << 8u);
+    uint l3 = (r.y >> 4u) & 0xFFFu;
+    uint l4 = r.y >> 16u;
+
+    uint rk0 = min(((l0 - minLq) * invSpanQ16 + 32768u) >> 16u, 7u);
+    uint rk1 = min(((l1 - minLq) * invSpanQ16 + 32768u) >> 16u, 7u);
+    uint rk2 = min(((l2 - minLq) * invSpanQ16 + 32768u) >> 16u, 7u);
+    uint rk3 = min(((l3 - minLq) * invSpanQ16 + 32768u) >> 16u, 7u);
+    uint rk4 = min(((l4 - minLq) * invSpanQ16 + 32768u) >> 16u, 7u);
+
+    sRk  += rk0 + rk1 + rk2 + rk3 + rk4;
+    sRk2 += rk0 * rk0 + rk1 * rk1 + rk2 * rk2 + rk3 * rk3 + rk4 * rk4;
+    sTLq += l0 * rk0 + l1 * rk1 + l2 * rk2 + l3 * rk3 + l4 * rk4;
+
+    return rk0 | (rk1 << 3u) | (rk2 << 6u) | (rk3 << 9u) | (rk4 << 12u);
+}
+
+uint SwarBlend5Oct31(uint a, uint b)
+{
+    uint be = (((a & 0x71C7u) * 3u + (b & 0x71C7u) + 0x2082u) >> 2u) & 0x71C7u;
+    uint bo = (((a & 0x0E38u) * 3u + (b & 0x0E38u) + 0x0410u) >> 2u) & 0x0E38u;
+    return be | bo;
+}
+
+uint SwarCol45_Oct(uint wi)
+{
+    uint rk1 = (wi >> 3u) & 7u;
+    uint rk2 = (wi >> 6u) & 7u;
+    uint rk3 = (wi >> 9u) & 7u;
+    uint gx1 = (3u * rk1 + rk2 + 2u) >> 2u;
+    uint gx2 = (rk2 + 3u * rk3 + 2u) >> 2u;
+    return (wi & 7u) | (gx1 << 3u) | (gx2 << 6u) | ((wi >> 3u) & 0xE00u);
+}
+
+#if defined(F5H_RGBA)
+uint SwarQ4Row8(uint c12)
+{
+    return ((c12 >> 1u) & 3u)
+         | (((c12 >> 4u) & 3u) << 2u)
+         | (((c12 >> 7u) & 3u) << 4u)
+         | (((c12 >> 10u) & 3u) << 6u);
+}
+#endif
+
+void EncodeHdrCem7_Fast_CodeOnly(
+    float3 inE0, float3 inE1,
+    out uint4 rawC,
+    out uint flip)
+{
+    float3 e0 = clamp(inE0, 0.0, 65535.0);
+    float3 e1 = clamp(inE1, 0.0, 65535.0);
+    flip = (e0.r + e0.g + e0.b > e1.r + e1.g + e1.b) ? 1u : 0u;
+    float3 low  = (flip != 0u) ? e1 : e0;
+    float3 high = (flip != 0u) ? e0 : e1;
+
+    float span = max(0.0, (high.r - low.r + high.g - low.g + high.b - low.b) * (1.0 / 3.0));
+    float3 optHigh = clamp(0.5 * (high + low + span), 0.0, 65535.0);
+    float majVal = max(optHigh.r, max(optHigh.g, optHigh.b));
+    float maxDiff = max(majVal - optHigh.r, max(majVal - optHigh.g, majVal - optHigh.b));
+
+    uint mode = (maxDiff <= 992.0   && span <= 4064.0)  ? 0u
+              : ((maxDiff <= 2016.0 && span <= 992.0)   ? 1u
+              : ((maxDiff <= 1984.0 && span <= 16320.0) ? 2u
+              : ((maxDiff <= 8064.0 && span <= 16256.0) ? 3u
+              : ((maxDiff <= 32512.0 && span <= 16128.0) ? 4u : 5u))));
+
+    uint sh = max(mode, 1u);
+    float invStep = rcp((float)(16u << sh));
+    int limR = (int)((1u << (12u - sh)) - 1u);
+    int limG = (mode == 0u || mode == 2u) ? 31 : ((mode == 1u || mode == 3u) ? 63 : 127);
+    int limS = (mode == 1u) ? 31 : ((mode == 4u) ? 63 : ((mode == 2u) ? 255 : 127));
+
+    int3 rgb = (int3)clamp(floor(optHigh * invStep + 0.5), 0.0, (float)limR);
+    uint major = (mode == 5u || (rgb.r >= rgb.g && rgb.r >= rgb.b)) ? 0u
+               : ((rgb.g >= rgb.b) ? 1u : 2u);
+    int3 reo = (major == 0u) ? rgb : ((major == 1u) ? rgb.grb : rgb.bgr);
+    int r = reo.r;
+    int g = (mode == 5u) ? reo.g : min(r - reo.g, limG);
+    int b = (mode == 5u) ? reo.b : min(r - reo.b, limG);
+    int scale = min(max((int)floor(span * invStep + 0.5), 0), limS);
+
+    uint format = (mode < 4u) ? (mode | (major << 2u)) : ((mode == 4u) ? (12u | major) : 15u);
+    uint bit0 = (mode == 0u || mode == 2u) ? ((uint)r >> 9u) : ((mode == 1u || mode == 3u) ? ((uint)r >> 8u) : ((uint)g >> 6u));
+    uint bit1 = (mode == 0u || mode == 2u) ? ((uint)r >> 8u) : ((uint)g >> 5u);
+    uint bit2 = (mode <= 3u) ? ((uint)r >> 7u) : ((uint)b >> 6u);
+    uint bit3 = (mode == 0u) ? ((uint)r >> 10u) : ((mode == 2u) ? ((uint)r >> 6u) : ((uint)b >> 5u));
+    uint bit4 = (mode == 2u) ? ((uint)scale >> 7u) : ((uint)r >> 6u);
+    uint bit5 = (mode == 1u) ? ((uint)r >> 10u) : ((mode == 4u) ? ((uint)r >> 7u) : ((uint)scale >> 6u));
+    uint bit6 = (mode == 1u) ? ((uint)r >> 9u) : ((uint)scale >> 5u);
+    rawC = uint4(
+        ((uint)r & 63u) | ((format & 3u) << 6u),
+        ((uint)g & 31u) | ((bit0 & 1u) << 6u) | ((bit1 & 1u) << 5u) | ((format & 4u) << 5u),
+        ((uint)b & 31u) | ((bit2 & 1u) << 6u) | ((bit3 & 1u) << 5u) | ((format & 8u) << 4u),
+        ((uint)scale & 31u) | ((bit4 & 1u) << 7u) | ((bit5 & 1u) << 6u) | ((bit6 & 1u) << 5u));
+}
+
+void Fast5Hdr_Only_Impl(uint2 tile, uint gi)
+{
+    if (gi == 0u) g_AnyTex = 0u;
+    GroupMemoryBarrierWithGroupSync();
+
+    uint inBounds = (tile.x < _AstcBlockCountX && tile.y < _AstcBlockCountY) ? 1u : 0u;
+    uint2 origin = tile * 5u;
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+    int mipI = (int)_AstcMipLevel;
+
+    // Zero-carry 2-corner workgroup probe: p00/p44 die before the barrier (0 color regs across sync)
+    if (inBounds != 0u)
+    {
+        float4 p00 = _AstcSourceTex.Load(int3(min(origin.x, last.x), min(origin.y, last.y), mipI));
+        float4 p44 = _AstcSourceTex.Load(int3(min(origin.x + 4u, last.x), min(origin.y + 4u, last.y), mipI));
+        int3 du = abs((int3)FloatToU0Raw_5(p44.rgb) - (int3)FloatToU0Raw_5(p00.rgb));
+        uint sp2 = (uint)max(du.r, max(du.g, du.b));
+#if defined(F5H_RGBA)
+        if (min(p00.a, p44.a) < 0.999 || sp2 > 398u) g_AnyTex = 1u;
+#else
+        if (sp2 > 398u) g_AnyTex = 1u;
+#endif
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+    if (inBounds == 0u) return;
+
+    uint4 outBlk = 0u;
+    uint doneCem7 = 0u;
+    float3 ref0 = 0.0, ref1 = 0.0;
+    uint bmC11 = 0x293u;
+    uint wsMaskY = 0x3FFFFu;
+    uint2 pr2 = 0u;
+#if defined(F5H_RGBA)
+    float minA = 1.0, maxA = 1.0;
+    uint useCem14 = 0u;
+    uint prA32 = 0u;
+#endif
+
+    if (g_AnyTex == 0u)
+    {
+        uint px0 = min(origin.x, last.x);
+        uint px4 = min(origin.x + 4u, last.x);
+        uint py0 = min(origin.y, last.y);
+        uint py4 = min(origin.y + 4u, last.y);
+
+        uint3 u00Raw = FloatToU0Raw_5(_AstcSourceTex.Load(int3(px0, py0, mipI)).rgb);
+        uint3 u40Raw = FloatToU0Raw_5(_AstcSourceTex.Load(int3(px4, py0, mipI)).rgb);
+        uint3 u04Raw = FloatToU0Raw_5(_AstcSourceTex.Load(int3(px0, py4, mipI)).rgb);
+        uint3 u44Raw = FloatToU0Raw_5(_AstcSourceTex.Load(int3(px4, py4, mipI)).rgb);
+
+        uint3 uMin4Raw = min(min(u00Raw, u40Raw), min(u04Raw, u44Raw));
+        uint3 uMax4Raw = max(max(u00Raw, u40Raw), max(u04Raw, u44Raw));
+
+        float3 f00 = (float3)u00Raw;
+        float3 d40 = (float3)u40Raw - f00; float dl40 = d40.r + d40.g + d40.b;
+        float3 d04 = (float3)u04Raw - f00; float dl04 = d04.r + d04.g + d04.b;
+        float3 d44 = (float3)u44Raw - f00; float dl44 = d44.r + d44.g + d44.b;
+        float3 corr = (d40 * dl40 + d04 * dl04 + d44 * dl44) - (d40 + d04 + d44) * ((dl40 + dl04 + dl44) * 0.25);
+
+        float3 r0Raw = float3(
+            corr.r < 0.0 ? (float)uMax4Raw.r : (float)uMin4Raw.r,
+            corr.g < 0.0 ? (float)uMax4Raw.g : (float)uMin4Raw.g,
+            corr.b < 0.0 ? (float)uMax4Raw.b : (float)uMin4Raw.b);
+        float3 r1Raw = float3(
+            corr.r < 0.0 ? (float)uMin4Raw.r : (float)uMax4Raw.r,
+            corr.g < 0.0 ? (float)uMin4Raw.g : (float)uMax4Raw.g,
+            corr.b < 0.0 ? (float)uMin4Raw.b : (float)uMax4Raw.b);
+
+        float3 dv = r1Raw - r0Raw;
+        float dd = dot(dv, dv);
+        float3 dw = (dd > 1.0) ? (dv * (64.0 / dd)) : float3(0.0, 0.0, 0.0);
+
+        float w00 = clamp(dot(f00 - r0Raw, dw), 0.0, 64.0);
+        float w40 = clamp(dot((float3)u40Raw - r0Raw, dw), 0.0, 64.0);
+        float w04 = clamp(dot((float3)u04Raw - r0Raw, dw), 0.0, 64.0);
+        float w44 = clamp(dot((float3)u44Raw - r0Raw, dw), 0.0, 64.0);
+
+        uint rk0 = Quant5_Q32_Fast(w00);
+        uint rk1 = Quant5_Q32_Fast(0.75 * w00 + 0.25 * w40);
+        uint rk2 = Quant5_Q32_Fast(0.50 * (w00 + w40));
+        uint rk3 = Quant5_Q32_Fast(0.25 * w00 + 0.75 * w40);
+        uint rk4 = Quant5_Q32_Fast(w40);
+        uint rk5 = Quant5_Q32_Fast(w04);
+        uint rk6 = Quant5_Q32_Fast(0.75 * w04 + 0.25 * w44);
+        uint rk7 = Quant5_Q32_Fast(0.50 * (w04 + w44));
+        uint rk8 = Quant5_Q32_Fast(0.25 * w04 + 0.75 * w44);
+        uint rk9 = Quant5_Q32_Fast(w44);
+
+        pr2.x = rk0 | (rk1 << 5u) | (rk2 << 10u) | (rk3 << 15u) | (rk4 << 20u) | (rk5 << 25u) | ((rk6 & 3u) << 30u);
+        pr2.y = (rk6 >> 2u) | (rk7 << 3u) | (rk8 << 8u) | (rk9 << 13u);
+
+        ref0 = AddLnsHump3_5(r0Raw - 229376.0);
+        ref1 = AddLnsHump3_5(r1Raw - 229376.0);
+    }
+    else
+    {
+        uint3 sumURaw = 0u, uMinLumRaw = 229376u, uMaxLumRaw = 229376u;
+        uint minLumRaw = 0xFFFFFFFFu, maxLumRaw = 0u;
+        uint2 r0 = 0u, r1 = 0u, r2 = 0u, r3 = 0u, r4 = 0u;
+
+        // Loop 1: Row-looped 5x5 fetch + pack (fits L1 I-Cache, high TLP wave occupancy, zero indexable temps)
+        [loop] for (uint y = 0u; y < 5u; ++y)
+        {
+            uint py = min(origin.y + y, last.y);
+            uint q0 = 0u, q1 = 0u, q2 = 0u, q3 = 0u, q4 = 0u;
+            [unroll] for (uint x = 0u; x < 5u; ++x)
+            {
+                uint px = min(origin.x + x, last.x);
+                float4 raw = _AstcSourceTex.Load(int3(px, py, mipI));
+#if defined(F5H_RGBA)
+                minA = min(minA, raw.a);
+                maxA = max(maxA, raw.a);
+#endif
+                uint qx;
+                AccRaw5_U12(FloatToU0Raw_5(raw.rgb), sumURaw, minLumRaw, maxLumRaw, uMinLumRaw, uMaxLumRaw, qx);
+                if (x == 0u)      q0 = qx;
+                else if (x == 1u) q1 = qx;
+                else if (x == 2u) q2 = qx;
+                else if (x == 3u) q3 = qx;
+                else              q4 = qx;
+            }
+            uint2 ry = PackRow5_U12(q0, q1, q2, q3, q4);
+            if (y == 0u)      r0 = ry;
+            else if (y == 1u) r1 = ry;
+            else if (y == 2u) r2 = ry;
+            else if (y == 3u) r3 = ry;
+            else              r4 = ry;
+        }
+
+        uint3 sumU     = sumURaw - 5734400u;
+        float3 cMinLum = (float3)(uMinLumRaw - 229376u);
+        float3 cMaxLum = (float3)(uMaxLumRaw - 229376u);
+        float3 lumDir  = cMaxLum - cMinLum;
+        float3 lumPerp = lumDir - dot(lumDir, 1.0 / 3.0);
+
+#if defined(F5H_RGBA)
+        uint useCem7 = (minA >= 0.999 && dot(lumPerp, lumPerp) <= 0.09 * dot(lumDir, lumDir)) ? 1u : 0u;
+#else
+        uint useCem7 = (dot(lumPerp, lumPerp) <= 0.09 * dot(lumDir, lumDir)) ? 1u : 0u;
+#endif
+
+        uint minLq = (minLumRaw >> 6u) - 10752u;
+        uint maxLq = (maxLumRaw >> 6u) - 10752u;
+        uint invSpanQ16 = (maxLq > minLq) ? ((7u << 16u) / (maxLq - minLq)) : 0u;
+
+        // Loop 2: Row-looped Q8 weight quantization + rk7 stats (zero indexable temps)
+        uint sRk = 0u, sRk2 = 0u, sTLq = 0u;
+        uint w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u, w4 = 0u;
+        [loop] for (uint yq = 0u; yq < 5u; ++yq)
+        {
+            uint2 ry = (yq == 0u) ? r0 : ((yq == 1u) ? r1 : ((yq == 2u) ? r2 : ((yq == 3u) ? r3 : r4)));
+            uint wy = QuantRow5_Q8_U12(ry, minLq, invSpanQ16, sRk, sRk2, sTLq);
+            if (yq == 0u)      w0 = wy;
+            else if (yq == 1u) w1 = wy;
+            else if (yq == 2u) w2 = wy;
+            else if (yq == 3u) w3 = wy;
+            else               w4 = wy;
+        }
+
+        float sT      = (float)sRk * (1.0 / 7.0);
+        float sTT     = (float)sRk2 * (1.0 / 49.0);
+        float3 meanC  = (float3)sumU * (1.0 / 25.0);
+        float meanLum = meanC.r + meanC.g + meanC.b;
+        float sTLum   = (float)sTLq * (64.0 / 7.0);
+
+        if (useCem7 != 0u)
+        {
+            uint4 ws7 = uint4(
+                w0 | (w1 << 15u) | ((w2 & 3u) << 30u),
+                (w2 >> 2u) | (w3 << 13u) | ((w4 & 15u) << 28u),
+                w4 >> 4u,
+                0u);
+
+            float s01   = sT - sTT;
+            float s00   = 25.0 - sT - s01;
+            float sU    = s00 + s01;
+            float meanU = sU * (1.0 / 25.0);
+            float covUC = sT * meanLum - sTLum;
+            float varU  = 3.0 * max(s00 - sU * meanU, 0.0);
+
+            float3 c0_7, c1_7;
+            if (varU > 1e-4 && covUC < 0.0)
+            {
+                float sc = -covUC / varU;
+                float3 c1 = meanC + meanU * sc;
+                c1_7 = clamp(c1, 0.0, 65535.0);
+                c0_7 = clamp(c1 - sc, 0.0, 65535.0);
+            }
+            else
+            {
+                c0_7 = min(cMinLum, cMaxLum);
+                c1_7 = max(cMinLum, cMaxLum);
+            }
+
+            uint4 codes; uint flip7;
+            EncodeHdrCem7_Fast_CodeOnly(AddLnsHump3_5(c0_7), AddLnsHump3_5(c1_7), codes, flip7);
+            uint4 ws7f = uint4(
+                (flip7 != 0u) ? ~ws7.x : ws7.x,
+                (flip7 != 0u) ? ~ws7.y : ws7.y,
+                (flip7 != 0u) ? ((~ws7.z) & 0x7FFu) : ws7.z,
+                0u);
+            outBlk = Finalize1P_HdrCem7(0x0f3u, codes, ws7f);
+            doneCem7 = 1u;
+        }
+        else
+        {
+            float meanT   = sT * (1.0 / 25.0);
+            float varT    = max(sTT - sT * meanT, 0.0);
+            float covTLum = sTLum - sT * meanLum;
+            float dirLum  = lumDir.r + lumDir.g + lumDir.b;
+
+            float3 r0U, r1U;
+            if (varT > 1e-4 && dirLum > 1.0 && covTLum > 0.0)
+            {
+                float alpha = clamp(covTLum / (varT * dirLum), 0.5, 1.5);
+                r0U = clamp(meanC - (meanT * alpha) * lumDir, 0.0, 65535.0);
+                r1U = clamp(meanC + ((1.0 - meanT) * alpha) * lumDir, 0.0, 65535.0);
+            }
+            else
+            {
+                r0U = cMinLum;
+                r1U = cMaxLum;
+            }
+            ref0 = AddLnsHump3_5(r0U);
+            ref1 = AddLnsHump3_5(r1U);
+
+            uint w1_b = SwarBlend5Oct31(w1, w2);
+            uint w3_b = SwarBlend5Oct31(w3, w2);
+
+#if defined(F5H_RGBA)
+            if (minA < 0.999)
+            {
+                useCem14 = 1u;
+                uint c0a = SwarCol45_Oct(w0);
+                uint c1a = SwarCol45_Oct(w1_b);
+                uint c2a = SwarCol45_Oct(w3_b);
+                uint c3a = SwarCol45_Oct(w4);
+                prA32 = SwarQ4Row8(c0a)
+                      | (SwarQ4Row8(c1a) << 8u)
+                      | (SwarQ4Row8(c2a) << 16u)
+                      | (SwarQ4Row8(c3a) << 24u);
+            }
+            else
+#endif
+            {
+                int l00i = (int)(r0.x & 0xFFFu);
+                int l40i = (int)(r0.y >> 16u);
+                int l04i = (int)(r4.x & 0xFFFu);
+                int l44i = (int)(r4.y >> 16u);
+                int gx4 = abs(l40i - l00i) + abs(l44i - l04i);
+                int gy4 = abs(l04i - l00i) + abs(l44i - l40i);
+                wsMaskY = 0x0FFFFFFFu;
+                if (gx4 >= gy4)
+                {
+                    bmC11 = 0x0d3u;
+                    pr2.x = w0 | (w1_b << 15u) | ((w3_b & 3u) << 30u);
+                    pr2.y = (w3_b >> 2u) | (w4 << 13u);
+                }
+                else
+                {
+                    bmC11 = 0x073u;
+                    uint c0 = SwarCol45_Oct(w0);
+                    uint c1 = SwarCol45_Oct(w1);
+                    uint c2 = SwarCol45_Oct(w2);
+                    uint c3 = SwarCol45_Oct(w3);
+                    uint c4 = SwarCol45_Oct(w4);
+                    pr2.x = c0 | (c1 << 12u) | ((c2 & 255u) << 24u);
+                    pr2.y = (c2 >> 8u) | (c3 << 4u) | (c4 << 16u);
+                }
+            }
+        }
+    }
+
+    if (doneCem7 == 0u)
+    {
+        uint4 v03; uint2 v45; uint flip;
+        EncodeHdrCem11_CodeOnly_Fast(ref0, ref1, v03, v45, flip);
+#if defined(F5H_RGBA)
+        if (useCem14 != 0u)
+        {
+            uint qa0 = (uint)clamp(floor(((flip != 0u) ? maxA : minA) * 255.0 + 0.5), 0.0, 255.0);
+            uint qa1 = (uint)clamp(floor(((flip != 0u) ? minA : maxA) * 255.0 + 0.5), 0.0, 255.0);
+            uint wsA0 = (flip != 0u) ? ~prA32 : prA32;
+            uint4 hdr14 = uint4(
+                0x042u | (14u << 13u) | (v03.x << 17u) | ((v03.y & 0x7Fu) << 25u),
+                (v03.y >> 7u) | (v03.z << 1u) | (v03.w << 9u) | (v45.x << 17u) | ((v45.y & 0x7Fu) << 25u),
+                (v45.y >> 7u) | (qa0 << 1u) | (qa1 << 9u),
+                0u);
+            outBlk = MergeWeightsRev_H(hdr14, uint4(wsA0, 0u, 0u, 0u));
+        }
+        else
+#endif
+        {
+            uint4 ws11 = uint4(
+                (flip != 0u) ? ~pr2.x : pr2.x,
+                ((flip != 0u) ? ~pr2.y : pr2.y) & wsMaskY,
+                0u,
+                0u);
+            outBlk = Finalize1P_HdrCem11(bmC11, v03, v45, ws11);
+        }
+    }
+
+#if defined(F5HO_TAIL)
+    if (tile.x < 204u && tile.y < 204u)
+    {
+        _AstcDestTex[tile] = outBlk;
+    }
+    else
+    {
+        uint slot = (tile.x == 204u && tile.y < 204u) ? tile.y
+                  : ((tile.y == 204u && tile.x < 204u) ? (204u + tile.x) : 408u);
+        _FiveMipTailBlocks[slot] = outBlk;
+    }
+#else
+    _AstcDestTex[tile] = outBlk;
+#endif
+}
+
+#if defined(F5HO_TAIL)
+#if defined(F5H_RGBA)
+[numthreads(8, 8, 1)]
+void Fast5Hdr_Only_Rgba_Tail(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) { Fast5Hdr_Only_Impl(id.xy, gi); }
+#else
+[numthreads(8, 8, 1)]
+void Fast5Hdr_Only_Rgb_Tail(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)  { Fast5Hdr_Only_Impl(id.xy, gi); }
+#endif
+#else
+#if defined(F5H_RGBA)
+[numthreads(8, 8, 1)]
+void Fast5Hdr_Only_Rgba(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)      { Fast5Hdr_Only_Impl(id.xy, gi); }
+#else
+[numthreads(8, 8, 1)]
+void Fast5Hdr_Only_Rgb(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)       { Fast5Hdr_Only_Impl(id.xy, gi); }
+#endif
+#endif

@@ -1,0 +1,172 @@
+#pragma only_renderers vulkan gles3
+#pragma use_dxc
+#pragma kernel FiveHdrMipEncode1To4           F5HM_BIG=1
+#pragma kernel FiveHdrMipEncode1To4_Tail      F5HM_BIG=1 F5HM_TAIL=1
+#pragma kernel FiveHdrMipEncode1To4_TailFast  F5HM_BIG=1 F5HM_TAIL=1 F5HM_NO_MIP0_TAIL=1
+#pragma kernel FiveHdrMipEncode5To10          F5HM_SMALL=1
+
+#include "../Gpu/Shaders/AstcGpuFiveHdrTile.hlsl"
+
+#if defined(F5HM_TAIL)
+#if !defined(F5HM_NO_MIP0_TAIL)
+Texture2D<uint4> _FiveMipSrcBlocks;
+#endif
+RWTexture2D<uint4> _FiveMipBlockAtlas;
+RWStructuredBuffer<uint4> _FiveMipTailBlocks;
+#else
+#if defined(F5HM_BIG)
+RWTexture2D<uint4> _FiveMipBlk1;
+RWTexture2D<uint4> _FiveMipBlk2;
+RWTexture2D<uint4> _FiveMipBlk3;
+RWTexture2D<uint4> _FiveMipBlk4;
+#endif
+#if defined(F5HM_SMALL)
+RWTexture2D<uint4> _FiveMipBlk5;
+RWTexture2D<uint4> _FiveMipBlk6;
+RWTexture2D<uint4> _FiveMipBlk7;
+RWTexture2D<uint4> _FiveMipBlk8;
+RWTexture2D<uint4> _FiveMipBlk9;
+RWTexture2D<uint4> _FiveMipBlk10;
+#endif
+#endif
+
+uint4 EncodeQuickHdrVoid5(float3 c)
+{
+    float3 avg = max(c, 0.0);
+    return AstcEncodeVoidExtentHDR(uint4(
+        FloatToHalfU16_5(avg.r),
+        FloatToHalfU16_5(avg.g),
+        FloatToHalfU16_5(avg.b),
+        0x3C00u));
+}
+
+void WriteHdrMipBlock5(uint mip, uint2 tile, uint4 blk)
+{
+#if defined(F5HM_TAIL)
+    uint fullCols = (mip == 1u) ? 102u : ((mip == 2u) ? 51u : ((mip == 3u) ? 25u : ((mip == 4u) ? 12u
+                  : ((mip == 5u) ? 6u : ((mip == 6u) ? 3u : ((mip == 7u) ? 1u : 0u))))));
+    if (tile.x < fullCols && tile.y < fullCols)
+    {
+        uint2 atlasOrg = (mip == 1u) ? uint2(0u, 0u) : ((mip == 2u) ? uint2(0u, 102u) : ((mip == 3u) ? uint2(51u, 102u)
+                       : ((mip == 4u) ? uint2(76u, 102u) : ((mip == 5u) ? uint2(88u, 102u) : ((mip == 6u) ? uint2(94u, 102u) : uint2(97u, 102u))))));
+        _FiveMipBlockAtlas[atlasOrg + tile] = blk;
+    }
+    else
+    {
+        uint mipOff = (mip == 1u) ? 409u : ((mip == 2u) ? 614u : ((mip == 3u) ? 717u : ((mip == 4u) ? 768u
+                    : ((mip == 5u) ? 793u : ((mip == 6u) ? 806u : ((mip == 7u) ? 813u : (808u + mip)))))));
+        uint edgeIdx = (tile.x == fullCols && tile.y < fullCols) ? tile.y
+                     : ((tile.y == fullCols && tile.x < fullCols) ? (fullCols + tile.x) : (2u * fullCols));
+        _FiveMipTailBlocks[mipOff + edgeIdx] = blk;
+    }
+#elif defined(F5HM_BIG)
+    if (mip == 1u)      _FiveMipBlk1[tile] = blk;
+    else if (mip == 2u) _FiveMipBlk2[tile] = blk;
+    else if (mip == 3u) _FiveMipBlk3[tile] = blk;
+    else                _FiveMipBlk4[tile] = blk;
+#else
+    if (mip == 5u)      _FiveMipBlk5[tile] = blk;
+    else if (mip == 6u) _FiveMipBlk6[tile] = blk;
+    else if (mip == 7u) _FiveMipBlk7[tile] = blk;
+    else if (mip == 8u) _FiveMipBlk8[tile] = blk;
+    else if (mip == 9u) _FiveMipBlk9[tile] = blk;
+    else                _FiveMipBlk10[tile] = blk;
+#endif
+}
+
+uint4 EncodeHdrMipTile5(uint mip, uint2 tile)
+{
+    uint mipSide = max(1u, 1024u >> mip);
+    float scale = (float)(1u << mip);
+    uint lastS = mipSide - 1u;
+    float2 center = min((float2)(tile * 5u) + 2.0, float2((float)lastS, (float)lastS));
+    uint2 srcPx = min((uint2)(center * scale + 0.5 * scale), uint2(1023u, 1023u));
+    float3 c = _AstcSourceTex.Load(int3(srcPx, 0)).rgb;
+    return EncodeQuickHdrVoid5(c);
+}
+
+#if defined(F5HM_BIG)
+void FiveHdrMipEncode1To4_Impl(uint3 id)
+{
+    uint mip = 0u;
+    uint2 tile = 0u;
+
+    if (id.y < 103u)
+    {
+        if (id.x >= 103u) return;
+        mip = 1u;
+        tile = id.xy;
+    }
+    else if (id.y < 155u && id.x < 52u)
+    {
+        mip = 2u;
+        tile = uint2(id.x, id.y - 103u);
+    }
+    else if (id.y < 129u && id.x >= 52u && id.x < 78u)
+    {
+        mip = 3u;
+        tile = uint2(id.x - 52u, id.y - 103u);
+    }
+    else if (id.y < 116u && id.x >= 78u && id.x < 91u)
+    {
+        mip = 4u;
+        tile = uint2(id.x - 78u, id.y - 103u);
+    }
+#if defined(F5HM_TAIL)
+    else if (id.y >= 129u && id.x >= 52u && id.x < 104u)
+    {
+#if defined(F5HM_NO_MIP0_TAIL)
+        uint lane = (id.y - 129u) * 52u + (id.x - 52u);
+#else
+        uint slot = (id.y - 129u) * 52u + (id.x - 52u);
+        if (slot < 409u)
+        {
+            int2 coord = (slot < 204u) ? int2(204, (int)slot)
+                       : ((slot < 408u) ? int2((int)(slot - 204u), 204) : int2(204, 204));
+            _FiveMipTailBlocks[slot] = _FiveMipSrcBlocks.Load(int3(coord, 0));
+            return;
+        }
+        uint lane = slot - 409u;
+#endif
+        if (lane >= 72u) return;
+        mip = (lane < 49u) ? 5u : ((lane < 65u) ? 6u : ((lane < 69u) ? 7u : (8u + (lane - 69u))));
+        uint cols = (mip == 5u) ? 7u : ((mip == 6u) ? 4u : ((mip == 7u) ? 2u : 1u));
+        uint prevBlks = (mip == 5u) ? 0u : ((mip == 6u) ? 49u : ((mip == 7u) ? 65u : (69u + (mip - 8u))));
+        uint localIdx = lane - prevBlks;
+        tile = uint2(localIdx % cols, localIdx / cols);
+    }
+#endif
+    else
+    {
+        return;
+    }
+
+    WriteHdrMipBlock5(mip, tile, EncodeHdrMipTile5(mip, tile));
+}
+
+#if defined(F5HM_NO_MIP0_TAIL)
+[numthreads(8, 8, 1)]
+void FiveHdrMipEncode1To4_TailFast(uint3 id : SV_DispatchThreadID) { FiveHdrMipEncode1To4_Impl(id); }
+#elif defined(F5HM_TAIL)
+[numthreads(8, 8, 1)]
+void FiveHdrMipEncode1To4_Tail(uint3 id : SV_DispatchThreadID)     { FiveHdrMipEncode1To4_Impl(id); }
+#else
+[numthreads(8, 8, 1)]
+void FiveHdrMipEncode1To4(uint3 id : SV_DispatchThreadID)          { FiveHdrMipEncode1To4_Impl(id); }
+#endif
+#endif
+
+#if defined(F5HM_SMALL)
+[numthreads(64, 1, 1)]
+void FiveHdrMipEncode5To10(uint3 id : SV_DispatchThreadID)
+{
+    uint lane = id.x;
+    if (lane >= 72u) return;
+    uint mip = (lane < 49u) ? 5u : ((lane < 65u) ? 6u : ((lane < 69u) ? 7u : (8u + (lane - 69u))));
+    uint cols = (mip == 5u) ? 7u : ((mip == 6u) ? 4u : ((mip == 7u) ? 2u : 1u));
+    uint prevBlks = (mip == 5u) ? 0u : ((mip == 6u) ? 49u : ((mip == 7u) ? 65u : (69u + (mip - 8u))));
+    uint localIdx = lane - prevBlks;
+    uint2 tile = uint2(localIdx % cols, localIdx / cols);
+    WriteHdrMipBlock5(mip, tile, EncodeHdrMipTile5(mip, tile));
+}
+#endif

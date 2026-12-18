@@ -1135,6 +1135,7 @@ namespace Aperture.Astcenc.Runtime
         {
             ReleaseBlockSelection();
             ReleaseFiveLdr();
+            ReleaseFiveHdr();
             ReleaseSixLdr();
             ReleaseSixHdr();
             ReleaseEightLdr();
@@ -1459,6 +1460,8 @@ namespace Aperture.Astcenc.Runtime
                         qualityTier, mode, useAlphaWeight);
                     if (!weathered && !(sixLdr = TryDispatchFiveLdr(encodeSrc, encodeSrcMip, blockRT, mipW, mipH,
                         blockCountX, blockCountY, blockSize, qualityTier, mode, encodeIsSRGB, useAlphaWeight) ||
+                        TryDispatchFiveHdr(encodeSrc, encodeSrcMip, blockRT, mipW, mipH,
+                        blockCountX, blockCountY, blockSize, qualityTier, mode, useAlphaWeight) ||
                         TryDispatchSixLdr(encodeSrc, encodeSrcMip, blockRT, mipW, mipH,
                         blockCountX, blockCountY, blockSize, qualityTier, mode, encodeIsSRGB, useAlphaWeight)) &&
                         CanSelectBlocks(source.graphicsFormat, textureType, useAlphaWeight, blockSize, qualityTier, mipW, mipH))
@@ -1851,6 +1854,7 @@ namespace Aperture.Astcenc.Runtime
             cmd.GetTemporaryRT(s_PropTempBlocksRT, CreateBlockRTDescriptor(blockCountX, blockCountY), FilterMode.Point);
 
             bool needsSliceExtract = source.dimension != TextureDimension.Tex2D;
+            bool legacyBound = needsSliceExtract;
             if (needsSliceExtract)
             {
                 var sliceDesc = new RenderTextureDescriptor(mipW, mipH, source.graphicsFormat, 0)
@@ -1866,8 +1870,12 @@ namespace Aperture.Astcenc.Runtime
                 cmd.SetComputeTextureParam(shader, kernel, s_PropSourceTex, tempSliceRT);
                 SetCommonUniforms(cmd, shader, mipW, mipH, 0, blockCountX, blockCountY, mode, isSRGB, useAlphaWeight, qualityTier);
             }
-            else
+
+            void BindLegacyShaderIfNeeded()
             {
+                if (legacyBound)
+                    return;
+                legacyBound = true;
                 cmd.SetComputeTextureParam(shader, kernel, s_PropSourceTex, source);
                 SetCommonUniforms(cmd, shader, mipW, mipH, sourceMip, blockCountX, blockCountY, mode, isSRGB, useAlphaWeight, qualityTier);
             }
@@ -1881,6 +1889,8 @@ namespace Aperture.Astcenc.Runtime
                     qualityTier, timestamp, hdrArguments);
             else if (TryRecordFiveLdr(cmd, refineSource, needsSliceExtract ? 0 : sourceMip, tempRT, mipW, mipH,
                 blockCountX, blockCountY, blockSize, qualityTier, mode, isSRGB, useAlphaWeight, timestamp) ||
+                TryRecordFiveHdr(cmd, refineSource, needsSliceExtract ? 0 : sourceMip, tempRT, mipW, mipH,
+                blockCountX, blockCountY, blockSize, qualityTier, mode, useAlphaWeight, timestamp) ||
                 TryRecordSixLdr(cmd, refineSource, needsSliceExtract ? 0 : sourceMip, tempRT, mipW, mipH,
                 blockCountX, blockCountY, blockSize, qualityTier, mode, isSRGB, useAlphaWeight, timestamp) ||
                 TryRecordSixHdr(cmd, refineSource, needsSliceExtract ? 0 : sourceMip, tempRT, mipW, mipH,
@@ -1894,6 +1904,7 @@ namespace Aperture.Astcenc.Runtime
             }
             else if (destination is Texture2D && CanSelectBlocks(source.graphicsFormat, textureType, useAlphaWeight, blockSize, qualityTier, mipW, mipH))
             {
+                BindLegacyShaderIfNeeded();
                 bool useScratchDecode = glesTail != null && glesTail.IncludesMip(destMip);
                 Texture selectTarget = useScratchDecode ? GetSelectionScratch(blockSize, blockCountX, blockCountY) : destination;
                 int selectMip = useScratchDecode ? 0 : destMip;
@@ -1902,28 +1913,32 @@ namespace Aperture.Astcenc.Runtime
                 RecordBlockSelection(cmd, refineSource, needsSliceExtract ? 0 : sourceMip, tempRT, selectTarget, selectMip, selectX, selectY,
                     mipW, mipH, blockCountX, blockCountY, blockSize, qualityTier, mode, refinementKernel, timestamp);
             }
-            else if (!TryRecordOrmFour(cmd, refineSource, source.graphicsFormat, tempRT, mipW, mipH,
-                needsSliceExtract ? 0 : sourceMip, blockCountX, blockCountY, textureType, useAlphaWeight,
-                blockSize, qualityTier, mode, timestamp) &&
-                !(alphaFour = TryRecordAlphaFour(cmd, refineSource, source.graphicsFormat, tempRT, mipW, mipH,
-                needsSliceExtract ? 0 : sourceMip, blockCountX, blockCountY, textureType, useAlphaWeight,
-                blockSize, qualityTier, mode, fullMip && sourceMip == 0, timestamp, hdrArguments, generatedFourTrials, naturalGenerated,
-                    callerOwnsCommand && source is Texture2D && destination is Texture2D)) &&
-                !(fullMip && TryRecordGradientFour(cmd, shader, kernel, refineSource, source.graphicsFormat, tempRT, mipW, mipH,
-                sourceMip, blockCountX, blockCountY, mode, qualityTier, timestamp, hdrArguments)) &&
-                !(callerOwnsCommand && hdrArguments == null && fullMip && !needsSliceExtract &&
-                    destination is Texture2D && textureType == TextureType.Default && !useAlphaWeight &&
-                    TryRecordCommandLocalHdr(cmd, refineSource, source.graphicsFormat, tempRT,
-                        mipW, mipH, sourceMip, blockCountX, blockCountY, blockSize, qualityTier, mode, timestamp)) &&
-                !TryRecordHdrFourTiers(cmd, refineSource, source.graphicsFormat, tempRT, mipW, mipH,
-                needsSliceExtract ? 0 : sourceMip, blockCountX, blockCountY, blockSize, qualityTier, mode, timestamp, hdrArguments,
-                fuseMip1: fuseHdrMip1))
+            else
             {
-                cmd.SetComputeTextureParam(shader, kernel, s_PropDestTex, tempRT);
+                BindLegacyShaderIfNeeded();
+                if (!TryRecordOrmFour(cmd, refineSource, source.graphicsFormat, tempRT, mipW, mipH,
+                    needsSliceExtract ? 0 : sourceMip, blockCountX, blockCountY, textureType, useAlphaWeight,
+                    blockSize, qualityTier, mode, timestamp) &&
+                    !(alphaFour = TryRecordAlphaFour(cmd, refineSource, source.graphicsFormat, tempRT, mipW, mipH,
+                    needsSliceExtract ? 0 : sourceMip, blockCountX, blockCountY, textureType, useAlphaWeight,
+                    blockSize, qualityTier, mode, fullMip && sourceMip == 0, timestamp, hdrArguments, generatedFourTrials, naturalGenerated,
+                        callerOwnsCommand && source is Texture2D && destination is Texture2D)) &&
+                    !(fullMip && TryRecordGradientFour(cmd, shader, kernel, refineSource, source.graphicsFormat, tempRT, mipW, mipH,
+                    sourceMip, blockCountX, blockCountY, mode, qualityTier, timestamp, hdrArguments)) &&
+                    !(callerOwnsCommand && hdrArguments == null && fullMip && !needsSliceExtract &&
+                        destination is Texture2D && textureType == TextureType.Default && !useAlphaWeight &&
+                        TryRecordCommandLocalHdr(cmd, refineSource, source.graphicsFormat, tempRT,
+                            mipW, mipH, sourceMip, blockCountX, blockCountY, blockSize, qualityTier, mode, timestamp)) &&
+                    !TryRecordHdrFourTiers(cmd, refineSource, source.graphicsFormat, tempRT, mipW, mipH,
+                    needsSliceExtract ? 0 : sourceMip, blockCountX, blockCountY, blockSize, qualityTier, mode, timestamp, hdrArguments,
+                    fuseMip1: fuseHdrMip1))
+                {
+                    cmd.SetComputeTextureParam(shader, kernel, s_PropDestTex, tempRT);
 
-                var groups = GetEncoderDispatchSize(blockCountX, blockCountY, blockSize, isHdr, qualityTier);
-                timestamp?.RecordStart(cmd);
-                cmd.DispatchCompute(shader, kernel, groups.x, groups.y, groups.z);
+                    var groups = GetEncoderDispatchSize(blockCountX, blockCountY, blockSize, isHdr, qualityTier);
+                    timestamp?.RecordStart(cmd);
+                    cmd.DispatchCompute(shader, kernel, groups.x, groups.y, groups.z);
+                }
             }
             bool refineEndpoint = !alphaFour && hdrArguments?.Weathered != true &&
                 SupportsAlphaEndpointFour(source.graphicsFormat, textureType, useAlphaWeight, blockSize,
@@ -2105,7 +2120,8 @@ namespace Aperture.Astcenc.Runtime
                 TryRecordNormalFusedLoads(cmd, source, dst, terminalStart, glesTail, shader, kernel, mode, qualityTier))
                 return;
 
-            if (TryRecordSixHdrFullMipGles(cmd, source, dst, blockSize, qualityTier, mode, useAlphaWeight, mipCount, glesTail))
+            if (TryRecordFiveHdrFullMipGles(cmd, source, dst, blockSize, qualityTier, mode, useAlphaWeight, mipCount, glesTail) ||
+                TryRecordSixHdrFullMipGles(cmd, source, dst, blockSize, qualityTier, mode, useAlphaWeight, mipCount, glesTail))
                 return;
 
             // Mip 0: encode directly from source
@@ -2193,6 +2209,7 @@ namespace Aperture.Astcenc.Runtime
             }
             if (TryRecordFiveLdrMipAtlas(cmd, source, dst, textureType, blockSize, mode,
                 isSRGB && textureType != TextureType.Normal, useAlphaWeight, mipCount, glesTail) ||
+                TryRecordFiveHdrMipAtlas(cmd, source, dst, blockSize, mode, useAlphaWeight, mipCount, glesTail) ||
                 TryRecordSixLdrMipAtlas(cmd, source, dst, textureType, blockSize, mode,
                 isSRGB && textureType != TextureType.Normal, useAlphaWeight, mipCount, glesTail) ||
                 TryRecordSixHdrMipAtlas(cmd, source, dst, blockSize, mode, useAlphaWeight, mipCount, glesTail) ||
@@ -2256,6 +2273,8 @@ namespace Aperture.Astcenc.Runtime
                 cmd.GetTemporaryRT(s_PropTempBlocksRT, CreateBlockRTDescriptor(blockCountX, blockCountY), FilterMode.Point);
                 bool mipSixLdr = TryRecordFiveLdr(cmd, currMipRT, 0, tempBlocksRT, mipW, mipH,
                     blockCountX, blockCountY, blockSize, qualityTier, mode, encodeIsSRGB, useAlphaWeight) ||
+                    TryRecordFiveHdr(cmd, currMipRT, 0, tempBlocksRT, mipW, mipH,
+                    blockCountX, blockCountY, blockSize, qualityTier, mode, useAlphaWeight) ||
                     TryRecordSixLdr(cmd, currMipRT, 0, tempBlocksRT, mipW, mipH,
                     blockCountX, blockCountY, blockSize, qualityTier, mode, encodeIsSRGB, useAlphaWeight) ||
                     TryRecordSixHdr(cmd, currMipRT, 0, tempBlocksRT, mipW, mipH,
@@ -2611,9 +2630,13 @@ namespace Aperture.Astcenc.Runtime
                             throw new InvalidOperationException("Could not create the ASTC in-place block target.");
 
                         bool alphaFour = false;
-                        if (CanSelectBlocks(inputTexture.graphicsFormat, textureType, useAlphaWeight, blockSize, qualityTier, mipW, mipH))
+                        bool dedicatedFive = TryDispatchFiveLdr(inputTexture, mip, rt, mipW, mipH,
+                            blockW, blockH, blockSize, qualityTier, mode, isSRGB, useAlphaWeight) ||
+                            TryDispatchFiveHdr(inputTexture, mip, rt, mipW, mipH,
+                            blockW, blockH, blockSize, qualityTier, mode, useAlphaWeight);
+                        if (!dedicatedFive && CanSelectBlocks(inputTexture.graphicsFormat, textureType, useAlphaWeight, blockSize, qualityTier, mipW, mipH))
                             SelectBlocksImmediate(inputTexture, mip, rt, mipW, mipH, blockSize, qualityTier, mode, refinementKernel);
-                        else if (!(alphaFour = TryDispatchAlphaFour(inputTexture, rt, mipW, mipH, mip,
+                        else if (!dedicatedFive && !(alphaFour = TryDispatchAlphaFour(inputTexture, rt, mipW, mipH, mip,
                             blockW, blockH, textureType, useAlphaWeight, blockSize, qualityTier, mode)) &&
                             !TryDispatchGradientFour(shader, inputTexture, rt, mipW, mipH, mip,
                             blockW, blockH, mode, qualityTier) &&
