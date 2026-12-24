@@ -1,0 +1,307 @@
+#pragma only_renderers vulkan gles3
+#pragma use_dxc
+#pragma kernel TenMipEncode1To4_Rgba_Srgb       T10M_BIG=1 ASTC10_SRGB=1
+#pragma kernel TenMipEncode1To4_Rgba_Lin        T10M_BIG=1
+#pragma kernel TenMipEncode1To4_Rgba_Srgb_Tail  T10M_BIG=1 ASTC10_SRGB=1 T10M_TAIL=1
+#pragma kernel TenMipEncode1To4_Rgba_Lin_Tail   T10M_BIG=1 T10M_TAIL=1
+#pragma kernel TenMipEncode1To4_Norm            T10M_BIG=1 T10M_NORM=1
+#pragma kernel TenMipEncode1To4_Norm_Tail       T10M_BIG=1 T10M_NORM=1 T10M_TAIL=1
+#pragma kernel TenMipEncode5To10_Rgba           T10M_SMALL=1
+#pragma kernel TenMipEncode5To10_Norm           T10M_SMALL=1 T10M_NORM=1
+
+#include "../Gpu/Shaders/AstcGpuTenTile.hlsl"
+
+#if defined(T10M_TAIL)
+RWTexture2D<uint4> _TenMipBlockAtlas;
+RWStructuredBuffer<uint4> _TenMipTailBlocks;
+#else
+#if defined(T10M_BIG)
+RWTexture2D<uint4> _TenMipBlk1;
+RWTexture2D<uint4> _TenMipBlk2;
+RWTexture2D<uint4> _TenMipBlk3;
+RWTexture2D<uint4> _TenMipBlk4;
+#else
+RWTexture2D<uint4> _TenMipBlk5;
+RWTexture2D<uint4> _TenMipBlk6;
+RWTexture2D<uint4> _TenMipBlk7;
+RWTexture2D<uint4> _TenMipBlk8;
+RWTexture2D<uint4> _TenMipBlk9;
+RWTexture2D<uint4> _TenMipBlk10;
+#endif
+#endif
+
+float4 SampleMipCell10(uint mip, uint px, uint py, uint isSrgb)
+{
+    uint stride = 1u << mip;
+    uint halfS = max(1u, stride >> 1u);
+    uint x0 = min(px * stride + (halfS >> 1u), 1023u);
+    uint y0 = min(py * stride + (halfS >> 1u), 1023u);
+    uint x1 = min(x0 + halfS, 1023u);
+    uint y1 = min(y0 + halfS, 1023u);
+    float4 c = 0.25 * (
+        saturate(_AstcSourceTex.Load(int3(int2(x0, y0), 0))) +
+        saturate(_AstcSourceTex.Load(int3(int2(x1, y0), 0))) +
+        saturate(_AstcSourceTex.Load(int3(int2(x0, y1), 0))) +
+        saturate(_AstcSourceTex.Load(int3(int2(x1, y1), 0))));
+    if (isSrgb != 0u)
+    {
+        float3 sq = sqrt(max(c.rgb, 0.0));
+        float3 q  = sqrt(sq);
+        float3 nl = (-0.12917134 * q + 0.93648667) * sq + 0.26622543 * q - 0.07379132;
+        c.rgb = saturate((c.rgb <= 0.0031308) ? (c.rgb * 12.92) : nl);
+    }
+    return floor(c * 255.0 + 0.5);
+}
+
+uint PickCell16_10(uint4 c0, uint4 c1, uint4 c2, uint4 c3, uint idx)
+{
+    uint4 v = (idx < 4u) ? c0 : ((idx < 8u) ? c1 : ((idx < 12u) ? c2 : c3));
+    return PickU4_10(v, idx & 3u);
+}
+
+uint SubcellOffset10(uint g)
+{
+    return (g == 0u) ? 1u : ((g == 1u) ? 3u : ((g == 2u) ? 6u : 8u));
+}
+
+uint4 EncodeMipBlock10(uint mip, uint2 tile, uint isSrgb, uint isNorm)
+{
+    uint mipSize = max(1u, 1024u >> mip);
+    uint2 origin = tile * 10u;
+    uint lastCoord = mipSize - 1u;
+
+    // Single-pass 4x4 subcell sample packed into uint4 c0..c3 (ZERO 2nd Load pass, ZERO dcl_indexableTemp!)
+    uint4 c0 = 0u, c1 = 0u, c2 = 0u, c3 = 0u;
+    if (isNorm != 0u)
+    {
+        uint2 minLA = uint2(255u, 255u), maxLA = 0u;
+        float2 sumLA = 0.0;
+        [loop] for (uint gy = 0u; gy < 4u; ++gy)
+        {
+            uint py = min(origin.y + SubcellOffset10(gy), lastCoord);
+            uint4 rowPk = 0u;
+            [unroll] for (uint gx = 0u; gx < 4u; ++gx)
+            {
+                float4 s = SampleMipCell10(mip, min(origin.x + SubcellOffset10(gx), lastCoord), py, 0u);
+                uint2 ula = uint2((uint)s.g, (uint)s.r);
+                minLA = min(minLA, ula); maxLA = max(maxLA, ula);
+                sumLA += float2(s.g, s.r);
+                uint pk = (ula.x & 255u) | ((ula.y & 255u) << 8u);
+                if (gx == 0u) rowPk.x = pk; else if (gx == 1u) rowPk.y = pk; else if (gx == 2u) rowPk.z = pk; else rowPk.w = pk;
+            }
+            if (gy == 0u) c0 = rowPk; else if (gy == 1u) c1 = rowPk; else if (gy == 2u) c2 = rowPk; else c3 = rowPk;
+        }
+        if (max(maxLA.x - minLA.x, maxLA.y - minLA.y) <= 1u)
+        {
+            uint2 avg = (uint2)floor(sumLA * (1.0 / 16.0) + 0.5);
+            return AstcEncodeVoidExtentLDR(uint4(avg.x, avg.x, avg.x, avg.y) * 257u);
+        }
+        float2 e0 = (float2)minLA, e1 = (float2)maxLA;
+        float2 dv = e1 - e0; float2 proj = dv / max(dot(dv, dv), 1e-4);
+        uint4 pr = 0u;
+        [loop] for (uint i = 0u; i < 16u; ++i)
+        {
+            uint pk = PickCell16_10(c0, c1, c2, c3, i);
+            float2 la = float2((float)(pk & 255u), (float)((pk >> 8u) & 255u));
+            WriteBits4_10(pr, i * 4u, 4u, QuantW10(saturate(dot(la - e0, proj)), ASTC_QUANT_16));
+        }
+        uint4 ep0 = 0u; uint2 ep1 = 0u, u0, u1;
+        QuantNormPow2_10(e0, e1, 8u, 0u, ep0, ep1, u0, u1);
+        return Finalize1P_Pow2_10(0x242u, 4u, 8u, 4u, ep0, ep1, pr, 64u, 0u);
+    }
+
+    uint4 minC = uint4(255u, 255u, 255u, 255u), maxC = 0u;
+    float4 sumC = 0.0;
+    [loop] for (uint gy = 0u; gy < 4u; ++gy)
+    {
+        uint py = min(origin.y + SubcellOffset10(gy), lastCoord);
+        uint4 rowPk = 0u;
+        [unroll] for (uint gx = 0u; gx < 4u; ++gx)
+        {
+            float4 s = SampleMipCell10(mip, min(origin.x + SubcellOffset10(gx), lastCoord), py, isSrgb);
+            uint4 us = (uint4)s;
+            minC = min(minC, us); maxC = max(maxC, us);
+            sumC += s;
+            uint pk = PackU4Bytes10(us);
+            if (gx == 0u) rowPk.x = pk; else if (gx == 1u) rowPk.y = pk; else if (gx == 2u) rowPk.z = pk; else rowPk.w = pk;
+        }
+        if (gy == 0u) c0 = rowPk; else if (gy == 1u) c1 = rowPk; else if (gy == 2u) c2 = rowPk; else c3 = rowPk;
+    }
+    uint4 span = maxC - minC;
+    if (max(max(span.r, span.g), max(span.b, span.a)) <= 1u)
+    {
+        uint4 avg = (uint4)floor(sumC * (1.0 / 16.0) + 0.5);
+        return AstcEncodeVoidExtentLDR(avg * 257u);
+    }
+    uint hasAlpha = (_AstcMode != 0u && minC.a < 255u) ? 1u : 0u;
+    if (hasAlpha == 0u)
+    {
+        float3 e0 = (float3)minC.rgb, e1 = (float3)maxC.rgb;
+        float3 dv = e1 - e0; float3 proj = dv / max(dot(dv, dv), 1e-4);
+        uint4 pr = 0u;
+        [loop] for (uint i = 0u; i < 16u; ++i)
+        {
+            float3 rgb = (float3)UnpackU4Bytes10(PickCell16_10(c0, c1, c2, c3, i)).rgb;
+            WriteBits4_10(pr, i * 3u, 3u, QuantW10(saturate(dot(rgb - e0, proj)), ASTC_QUANT_8));
+        }
+        uint4 ep0 = 0u; uint2 ep1 = 0u; uint3 u0, u1; uint fl = 0u;
+        QuantRgbPow2_10(e0, e1, 8u, 0u, ep0, ep1, u0, u1, fl);
+        return Finalize1P_Pow2_10(0x053u, 8u, 8u, 6u, ep0, ep1, pr, 48u, fl);
+    }
+    else
+    {
+        float4 e0 = (float4)minC, e1 = (float4)maxC;
+        float4 dv = e1 - e0; float4 proj = dv / max(dot(dv, dv), 1e-4);
+        uint4 pr = 0u;
+        [loop] for (uint i = 0u; i < 16u; ++i)
+        {
+            float4 rgba = (float4)UnpackU4Bytes10(PickCell16_10(c0, c1, c2, c3, i));
+            WriteBits4_10(pr, i * 2u, 2u, QuantW10(saturate(dot(rgba - e0, proj)), ASTC_QUANT_4));
+        }
+        uint4 ep0 = 0u, u0, u1; uint2 ep1 = 0u; uint fl = 0u;
+        QuantRgbaPow2_10(e0, e1, 8u, 0u, ep0, ep1, u0, u1, fl);
+        return Finalize1P_Pow2_10(0x042u, 12u, 8u, 8u, ep0, ep1, pr, 32u, fl);
+    }
+}
+
+void WriteMipBlock10(uint mip, uint2 tile, uint4 blk)
+{
+#if defined(T10M_TAIL)
+    uint fullCols = (mip == 1u) ? 51u : ((mip == 2u) ? 25u : ((mip == 3u) ? 12u : ((mip == 4u) ? 6u
+                  : ((mip == 5u) ? 3u : ((mip == 6u) ? 1u : 0u)))));
+    if (tile.x < fullCols && tile.y < fullCols)
+    {
+        uint2 atlasOrg = (mip == 1u) ? uint2(0u, 0u) : ((mip == 2u) ? uint2(0u, 51u) : ((mip == 3u) ? uint2(25u, 51u)
+                       : ((mip == 4u) ? uint2(37u, 51u) : ((mip == 5u) ? uint2(43u, 51u) : uint2(46u, 51u)))));
+        _TenMipBlockAtlas[atlasOrg + tile] = blk;
+    }
+    else
+    {
+        uint mipOff = (mip == 1u) ? 205u : ((mip == 2u) ? 308u : ((mip == 3u) ? 359u : ((mip == 4u) ? 384u
+                    : ((mip == 5u) ? 397u : ((mip == 6u) ? 404u : (400u + mip))))));
+        uint edgeIdx = (tile.x == fullCols && tile.y < fullCols) ? tile.y
+                     : ((tile.y == fullCols && tile.x < fullCols) ? (fullCols + tile.x) : (2u * fullCols));
+        _TenMipTailBlocks[mipOff + edgeIdx] = blk;
+    }
+#elif defined(T10M_BIG)
+    if (mip == 1u)      _TenMipBlk1[tile] = blk;
+    else if (mip == 2u) _TenMipBlk2[tile] = blk;
+    else if (mip == 3u) _TenMipBlk3[tile] = blk;
+    else                _TenMipBlk4[tile] = blk;
+#else
+    if (mip == 5u)      _TenMipBlk5[tile] = blk;
+    else if (mip == 6u) _TenMipBlk6[tile] = blk;
+    else if (mip == 7u) _TenMipBlk7[tile] = blk;
+    else if (mip == 8u) _TenMipBlk8[tile] = blk;
+    else if (mip == 9u) _TenMipBlk9[tile] = blk;
+    else                _TenMipBlk10[tile] = blk;
+#endif
+}
+
+#if defined(T10M_BIG)
+void TenMipEncode1To4_Impl(uint2 id)
+{
+    uint mip = 0u;
+    uint2 tile = 0u;
+    if (id.y < 52u && id.x < 52u)
+    {
+        mip = 1u; tile = id;
+    }
+    else if (id.y >= 52u && id.y < 78u && id.x < 26u)
+    {
+        mip = 2u; tile = uint2(id.x, id.y - 52u);
+    }
+    else if (id.y >= 52u && id.y < 65u && id.x >= 26u && id.x < 39u)
+    {
+        mip = 3u; tile = uint2(id.x - 26u, id.y - 52u);
+    }
+    else if (id.y >= 52u && id.y < 59u && id.x >= 39u && id.x < 46u)
+    {
+        mip = 4u; tile = uint2(id.x - 39u, id.y - 52u);
+    }
+#if defined(T10M_TAIL)
+    else if (id.y >= 52u && id.y < 56u && id.x >= 46u && id.x < 50u)
+    {
+        mip = 5u; tile = uint2(id.x - 46u, id.y - 52u);
+    }
+    else if (id.y >= 56u && id.y < 58u && id.x >= 46u && id.x < 48u)
+    {
+        mip = 6u; tile = uint2(id.x - 46u, id.y - 56u);
+    }
+    else if (id.y == 58u && id.x >= 46u && id.x <= 49u)
+    {
+        mip = 7u + (id.x - 46u); tile = uint2(0u, 0u);
+    }
+#endif
+    else
+    {
+        return;
+    }
+
+#if defined(T10M_NORM)
+    uint4 blk = EncodeMipBlock10(mip, tile, 0u, 1u);
+#elif defined(ASTC10_SRGB)
+    uint4 blk = EncodeMipBlock10(mip, tile, 1u, 0u);
+#else
+    uint4 blk = EncodeMipBlock10(mip, tile, 0u, 0u);
+#endif
+    WriteMipBlock10(mip, tile, blk);
+}
+
+#if defined(T10M_NORM)
+    #if defined(T10M_TAIL)
+    [numthreads(8, 8, 1)] void TenMipEncode1To4_Norm_Tail(uint3 id : SV_DispatchThreadID)      { TenMipEncode1To4_Impl(id.xy); }
+    #else
+    [numthreads(8, 8, 1)] void TenMipEncode1To4_Norm(uint3 id : SV_DispatchThreadID)           { TenMipEncode1To4_Impl(id.xy); }
+    #endif
+#elif defined(ASTC10_SRGB)
+    #if defined(T10M_TAIL)
+    [numthreads(8, 8, 1)] void TenMipEncode1To4_Rgba_Srgb_Tail(uint3 id : SV_DispatchThreadID) { TenMipEncode1To4_Impl(id.xy); }
+    #else
+    [numthreads(8, 8, 1)] void TenMipEncode1To4_Rgba_Srgb(uint3 id : SV_DispatchThreadID)      { TenMipEncode1To4_Impl(id.xy); }
+    #endif
+#else
+    #if defined(T10M_TAIL)
+    [numthreads(8, 8, 1)] void TenMipEncode1To4_Rgba_Lin_Tail(uint3 id : SV_DispatchThreadID)  { TenMipEncode1To4_Impl(id.xy); }
+    #else
+    [numthreads(8, 8, 1)] void TenMipEncode1To4_Rgba_Lin(uint3 id : SV_DispatchThreadID)       { TenMipEncode1To4_Impl(id.xy); }
+    #endif
+#endif
+#endif
+
+#if defined(T10M_SMALL)
+void TenMipEncode5To10_Impl(uint2 id)
+{
+    uint mip = 0u;
+    uint2 tile = 0u;
+    if (id.x < 4u && id.y < 4u)
+    {
+        mip = 5u; tile = id;
+    }
+    else if (id.x >= 4u && id.x < 6u && id.y < 2u)
+    {
+        mip = 6u; tile = uint2(id.x - 4u, id.y);
+    }
+    else if (id.y == 2u && id.x >= 4u && id.x <= 7u)
+    {
+        mip = 7u + (id.x - 4u); tile = uint2(0u, 0u);
+    }
+    else
+    {
+        return;
+    }
+
+#if defined(T10M_NORM)
+    uint4 blk = EncodeMipBlock10(mip, tile, 0u, 1u);
+#else
+    uint4 blk = EncodeMipBlock10(mip, tile, _AstcPassParam, 0u);
+#endif
+    WriteMipBlock10(mip, tile, blk);
+}
+
+#if defined(T10M_NORM)
+[numthreads(8, 8, 1)] void TenMipEncode5To10_Norm(uint3 id : SV_DispatchThreadID) { TenMipEncode5To10_Impl(id.xy); }
+#else
+[numthreads(8, 8, 1)] void TenMipEncode5To10_Rgba(uint3 id : SV_DispatchThreadID) { TenMipEncode5To10_Impl(id.xy); }
+#endif
+#endif
