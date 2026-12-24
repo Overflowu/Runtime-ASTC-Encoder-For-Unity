@@ -1142,6 +1142,7 @@ namespace Aperture.Astcenc.Runtime
             ReleaseEightHdr();
             ReleaseTenLdr();
             ReleaseTenHdr();
+            ReleaseTwelveLdr();
             ReleaseHdrFourTiers();
             ReleaseCommandLocalHdr();
             ReleaseHdrMediumStrip();
@@ -1469,7 +1470,9 @@ namespace Aperture.Astcenc.Runtime
                         TryDispatchTenLdr(encodeSrc, encodeSrcMip, blockRT, mipW, mipH,
                         blockCountX, blockCountY, blockSize, qualityTier, mode, encodeIsSRGB, useAlphaWeight) ||
                         TryDispatchTenHdr(encodeSrc, encodeSrcMip, blockRT, mipW, mipH,
-                        blockCountX, blockCountY, blockSize, qualityTier, mode, useAlphaWeight)) &&
+                        blockCountX, blockCountY, blockSize, qualityTier, mode, useAlphaWeight) ||
+                        TryDispatchTwelveLdr(encodeSrc, encodeSrcMip, blockRT, mipW, mipH,
+                        blockCountX, blockCountY, blockSize, qualityTier, mode, encodeIsSRGB, useAlphaWeight)) &&
                         CanSelectBlocks(source.graphicsFormat, textureType, useAlphaWeight, blockSize, qualityTier, mipW, mipH))
                         SelectBlocksImmediate(encodeSrc, encodeSrcMip, blockRT, mipW, mipH, blockSize, qualityTier, mode, refinementKernel);
                     else if (!weathered && !sixLdr && !(alphaFour = TryDispatchAlphaFour(encodeSrc, blockRT, mipW, mipH, encodeSrcMip,
@@ -1908,7 +1911,9 @@ namespace Aperture.Astcenc.Runtime
                 TryRecordTenLdr(cmd, refineSource, needsSliceExtract ? 0 : sourceMip, tempRT, mipW, mipH,
                 blockCountX, blockCountY, blockSize, qualityTier, mode, isSRGB, useAlphaWeight, timestamp) ||
                 TryRecordTenHdr(cmd, refineSource, needsSliceExtract ? 0 : sourceMip, tempRT, mipW, mipH,
-                blockCountX, blockCountY, blockSize, qualityTier, mode, useAlphaWeight, timestamp))
+                blockCountX, blockCountY, blockSize, qualityTier, mode, useAlphaWeight, timestamp) ||
+                TryRecordTwelveLdr(cmd, refineSource, needsSliceExtract ? 0 : sourceMip, tempRT, mipW, mipH,
+                blockCountX, blockCountY, blockSize, qualityTier, mode, isSRGB, useAlphaWeight, timestamp))
             {
                 sixLdr = true;
             }
@@ -2229,7 +2234,9 @@ namespace Aperture.Astcenc.Runtime
                 TryRecordEightHdrMipAtlas(cmd, source, dst, blockSize, mode, useAlphaWeight, mipCount, glesTail) ||
                 TryRecordTenLdrMipAtlas(cmd, source, dst, textureType, blockSize, mode,
                 isSRGB && textureType != TextureType.Normal, useAlphaWeight, mipCount, glesTail) ||
-                TryRecordTenHdrMipAtlas(cmd, source, dst, blockSize, mode, useAlphaWeight, mipCount, glesTail))
+                TryRecordTenHdrMipAtlas(cmd, source, dst, blockSize, mode, useAlphaWeight, mipCount, glesTail) ||
+                TryRecordTwelveLdrMipAtlas(cmd, source, dst, textureType, blockSize, mode,
+                isSRGB && textureType != TextureType.Normal, useAlphaWeight, mipCount, glesTail))
             {
                 glesTail?.RecordUpload(cmd);
                 return;
@@ -2300,7 +2307,9 @@ namespace Aperture.Astcenc.Runtime
                     TryRecordTenLdr(cmd, currMipRT, 0, tempBlocksRT, mipW, mipH,
                     blockCountX, blockCountY, blockSize, qualityTier, mode, encodeIsSRGB, useAlphaWeight) ||
                     TryRecordTenHdr(cmd, currMipRT, 0, tempBlocksRT, mipW, mipH,
-                    blockCountX, blockCountY, blockSize, qualityTier, mode, useAlphaWeight);
+                    blockCountX, blockCountY, blockSize, qualityTier, mode, useAlphaWeight) ||
+                    TryRecordTwelveLdr(cmd, currMipRT, 0, tempBlocksRT, mipW, mipH,
+                    blockCountX, blockCountY, blockSize, qualityTier, mode, encodeIsSRGB, useAlphaWeight);
                 if (!mipSixLdr && CanSelectBlocks(source.graphicsFormat, textureType, useAlphaWeight, blockSize, qualityTier, mipW, mipH))
                 {
                     bool useScratchDecode = glesTail != null && glesTail.IncludesMip(mip);
@@ -2655,7 +2664,9 @@ namespace Aperture.Astcenc.Runtime
                             TryDispatchTenLdr(inputTexture, mip, rt, mipW, mipH,
                             blockW, blockH, blockSize, qualityTier, mode, isSRGB, useAlphaWeight) ||
                             TryDispatchTenHdr(inputTexture, mip, rt, mipW, mipH,
-                            blockW, blockH, blockSize, qualityTier, mode, useAlphaWeight);
+                            blockW, blockH, blockSize, qualityTier, mode, useAlphaWeight) ||
+                            TryDispatchTwelveLdr(inputTexture, mip, rt, mipW, mipH,
+                            blockW, blockH, blockSize, qualityTier, mode, isSRGB, useAlphaWeight);
                         if (!dedicatedFive && CanSelectBlocks(inputTexture.graphicsFormat, textureType, useAlphaWeight, blockSize, qualityTier, mipW, mipH))
                             SelectBlocksImmediate(inputTexture, mip, rt, mipW, mipH, blockSize, qualityTier, mode, refinementKernel);
                         else if (!dedicatedFive && !(alphaFour = TryDispatchAlphaFour(inputTexture, rt, mipW, mipH, mip,
