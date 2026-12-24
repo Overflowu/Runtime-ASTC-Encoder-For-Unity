@@ -2843,6 +2843,7 @@ void Fast12Opaque_Refit_Impl(uint tid)
     uint bestWTag = 0x40000000u | 49u | (2u << 7u);
 
 #if defined(F12_REFIT_MED)
+    uint cem6Viable = 1u;
     if (modeKind == 6u)
     {
         // Fast 6x6 Q4 (0x108, 72b pure Pow2: C6 Q256 + C8 Q80 for A=255, C10 Q80 + C12 Q24 for zeroA)
@@ -2899,10 +2900,11 @@ void Fast12Opaque_Refit_Impl(uint tid)
         uint sB = EvalLsSseRgb12(st, nPx, baseE0, uB0, uB1, flB) * errScale;
         if (sA <= sB) { bestErr = sA; bestDesc = Pack1PDesc12(bm0, 6u, 1u, 5u, 0u, flA); bestEp0 = eA0; bestEp1 = eA1; }
         else          { bestErr = sB; bestDesc = Pack1PDesc12(bm0, 8u, 2u, 2u, 0u, flB); bestEp0 = eB0; bestEp1 = eB1; }
+        cem6Viable = (sA * 4u <= sB * 5u) ? 1u : 0u;
     }
     _AstcDestTex[tile] = Finalize1P_Pow2W_Desc12(bestDesc, bestEp0, bestEp1, pr, bestWTag);
     _AstcErrorTex[tile] = bestErr;
-    if (isZeroA == 0u && ((isEx2 != 0u && bestErr > 1400u) || (modeKind == 0u && bestErr > ((aniso != 0u) ? 45000u : 235000u))))
+    if (isZeroA == 0u && ((isEx2 != 0u && bestErr > 1400u) || (modeKind == 0u && cem6Viable != 0u && bestErr > ((aniso != 0u) ? 45000u : 235000u))))
         ENQUEUE_TWELVE_TILE(_AstcQueueC, tile);
 #else
     if (modeKind == 3u)
