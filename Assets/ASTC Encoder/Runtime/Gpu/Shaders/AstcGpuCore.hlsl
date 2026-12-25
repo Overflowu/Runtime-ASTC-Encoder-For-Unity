@@ -141,18 +141,21 @@ float4 AstcClampWorkingColor(float4 c, uint effMode)
 #endif
 }
 
+#if defined(ASTC_HDR_VARIANT)
+// Branchless OpSelect macro to avoid a Qualcomm Adreno 750 GLSL ES 3.00 miscompile where
+// nested if/else CEM lookups in HDR AstcPackFinalBlock emit CEM 15 (HDR RGBA) for CEM 11 (HDR RGB).
+#define AstcGetCemForEffMode(effMode) \
+    ((uint)((effMode) == ASTC_EFF_HDR_RGB) * ASTC_CEM_HDR_RGB_DIRECT \
+     + (uint)((effMode) == ASTC_EFF_HDR_RGB_LDR_ALPHA) * ASTC_CEM_HDR_RGB_LDR_ALPHA \
+     + (uint)((effMode) == ASTC_EFF_HDR_RGBA) * ASTC_CEM_HDR_RGBA_DIRECT)
+#else
 uint AstcGetCemForEffMode(uint effMode)
 {
-#if defined(ASTC_HDR_VARIANT)
-    return (effMode == ASTC_EFF_HDR_RGB) ? ASTC_CEM_HDR_RGB_DIRECT
-         : (effMode == ASTC_EFF_HDR_RGB_LDR_ALPHA) ? ASTC_CEM_HDR_RGB_LDR_ALPHA
-         : ASTC_CEM_HDR_RGBA_DIRECT;
-#else
     return (effMode == ASTC_EFF_LDR_NORMAL) ? ASTC_CEM_LDR_LUM_ALPHA_DIRECT
          : (effMode == ASTC_EFF_LDR_RGB) ? ASTC_CEM_LDR_RGB_DIRECT
          : ASTC_CEM_LDR_RGBA_DIRECT;
-#endif
 }
+#endif
 
 uint AstcGetEpCountForEffMode(uint effMode)
 {

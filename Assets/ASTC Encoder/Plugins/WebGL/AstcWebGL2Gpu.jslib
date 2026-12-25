@@ -16,6 +16,8 @@ var AstcWebGL2GpuLibrary = {
     // Cached WebGL2 GPU objects
     programs: {},
     vao: null,
+    nearestSampler: null,
+    immutableTexCache: (typeof WeakMap !== 'undefined') ? new WeakMap() : null,
     fbo: null,
     readFbo: null,
     blockTex: null,
@@ -23,11 +25,12 @@ var AstcWebGL2GpuLibrary = {
     blockTexH: 0,
     pbo: null,
     pboCapacity: 0,
-    mipTex: null,
-    mipTexW: 0,
-    mipTexH: 0,
-    mipTexLevels: 0,
-    mipTexFormat: 0,
+    // Two single-level 2D scratch textures for ping-pong mip generation (avoids WebGL 2.0 Spec §4.1.2
+    // rendering feedback loops that forbid sampling & attaching different levels of the same texture).
+    mipScratch: [null, null],
+    mipScratchW: [0, 0],
+    mipScratchH: [0, 0],
+    mipScratchFormat: [0, 0],
     sliceTex: null,
     sliceTexW: 0,
     sliceTexH: 0,
@@ -112,6 +115,8 @@ var AstcWebGL2GpuLibrary = {
       this.parallelCompileExt = null;
       this.programs = {};
       this.vao = null;
+      this.nearestSampler = null;
+      this.immutableTexCache = (typeof WeakMap !== 'undefined') ? new WeakMap() : null;
       this.fbo = null;
       this.readFbo = null;
       this.blockTex = null;
@@ -119,11 +124,10 @@ var AstcWebGL2GpuLibrary = {
       this.blockTexH = 0;
       this.pbo = null;
       this.pboCapacity = 0;
-      this.mipTex = null;
-      this.mipTexW = 0;
-      this.mipTexH = 0;
-      this.mipTexLevels = 0;
-      this.mipTexFormat = 0;
+      this.mipScratch = [null, null];
+      this.mipScratchW = [0, 0];
+      this.mipScratchH = [0, 0];
+      this.mipScratchFormat = [0, 0];
       this.sliceTex = null;
       this.sliceTexW = 0;
       this.sliceTexH = 0;
@@ -146,6 +150,10 @@ var AstcWebGL2GpuLibrary = {
     },
 
     saveGlState: function(gl) {
+      // Only capture state that this pipeline actually mutates.
+      // UNPACK_* pixel store parameters are deliberately untouched: WebGL 2.0 compressedTex*
+      // ignores all UNPACK_* parameters (ES 3.0.6 §3.8.5), avoiding 5 synchronous GPU IPC stalls.
+      // ARRAY_BUFFER is never bound; READ_BUFFER is per-FBO and only changed on our private FBOs.
       var st = {
         blend: gl.isEnabled(gl.BLEND),
         depthTest: gl.isEnabled(gl.DEPTH_TEST),
@@ -160,10 +168,8 @@ var AstcWebGL2GpuLibrary = {
 
         program: gl.getParameter(gl.CURRENT_PROGRAM),
         vao: gl.getParameter(gl.VERTEX_ARRAY_BINDING),
-        arrayBuffer: gl.getParameter(gl.ARRAY_BUFFER_BINDING),
         drawFbo: gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING),
         readFbo: gl.getParameter(gl.READ_FRAMEBUFFER_BINDING),
-        readBuffer: gl.getParameter(gl.READ_BUFFER),
         viewport: gl.getParameter(gl.VIEWPORT),
         colorMask: gl.getParameter(gl.COLOR_WRITEMASK),
         activeTexture: gl.getParameter(gl.ACTIVE_TEXTURE),
@@ -176,16 +182,6 @@ var AstcWebGL2GpuLibrary = {
         packSkipPixels: gl.getParameter(gl.PACK_SKIP_PIXELS),
         packSkipRows: gl.getParameter(gl.PACK_SKIP_ROWS),
 
-        unpackAlignment: gl.getParameter(gl.UNPACK_ALIGNMENT),
-        unpackRowLength: gl.getParameter(gl.UNPACK_ROW_LENGTH),
-        unpackImageHeight: gl.getParameter(gl.UNPACK_IMAGE_HEIGHT),
-        unpackSkipPixels: gl.getParameter(gl.UNPACK_SKIP_PIXELS),
-        unpackSkipRows: gl.getParameter(gl.UNPACK_SKIP_ROWS),
-        unpackSkipImages: gl.getParameter(gl.UNPACK_SKIP_IMAGES),
-        unpackFlipY: gl.getParameter(gl.UNPACK_FLIP_Y_WEBGL),
-        unpackPremultiplyAlpha: gl.getParameter(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL),
-        unpackColorspaceConversion: gl.getParameter(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL),
-
         tex0_2d: null,
         tex0_cube: null,
         tex0_2dArray: null,
@@ -195,6 +191,7 @@ var AstcWebGL2GpuLibrary = {
         srcTarget: 0,
         srcBaseLevel: 0,
         srcMaxLevel: 1000,
+        srcFiltersSaved: false,
         srcMinFilter: 0,
         srcMagFilter: 0
       };
@@ -224,7 +221,13 @@ var AstcWebGL2GpuLibrary = {
         gl.colorMask(true, true, true, true);
       }
 
-      if (st.sampler0) {
+      // Bind a cached NEAREST WebGLSampler on unit 0 so texelFetch never needs to query or mutate
+      // source texture MIN_FILTER / MAG_FILTER (saves 2 synchronous getTexParameter IPC stalls).
+      if (this.nearestSampler) {
+        if (st.sampler0 !== this.nearestSampler) {
+          gl.bindSampler(0, this.nearestSampler);
+        }
+      } else if (st.sampler0) {
         gl.bindSampler(0, null);
       }
 
@@ -232,26 +235,21 @@ var AstcWebGL2GpuLibrary = {
       if (st.packRowLength !== 0) gl.pixelStorei(gl.PACK_ROW_LENGTH, 0);
       if (st.packSkipPixels !== 0) gl.pixelStorei(gl.PACK_SKIP_PIXELS, 0);
       if (st.packSkipRows !== 0) gl.pixelStorei(gl.PACK_SKIP_ROWS, 0);
-
-      if (st.unpackAlignment !== 4) gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
-      if (st.unpackRowLength !== 0) gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
-      if (st.unpackImageHeight !== 0) gl.pixelStorei(gl.UNPACK_IMAGE_HEIGHT, 0);
-      if (st.unpackSkipPixels !== 0) gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
-      if (st.unpackSkipRows !== 0) gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
-      if (st.unpackSkipImages !== 0) gl.pixelStorei(gl.UNPACK_SKIP_IMAGES, 0);
-      if (st.unpackFlipY) gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-      if (st.unpackPremultiplyAlpha) gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
     },
 
-    saveSourceTexParams: function(gl, st, srcTex, srcTarget) {
+    ensureSourceTexParamsSaved: function(gl, st, srcTex, srcTarget) {
+      if (st.srcTex === srcTex && st.srcTarget === srcTarget) return;
       st.srcTex = srcTex;
       st.srcTarget = srcTarget;
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(srcTarget, srcTex);
       st.srcBaseLevel = gl.getTexParameter(srcTarget, gl.TEXTURE_BASE_LEVEL);
       st.srcMaxLevel = gl.getTexParameter(srcTarget, gl.TEXTURE_MAX_LEVEL);
-      st.srcMinFilter = gl.getTexParameter(srcTarget, gl.TEXTURE_MIN_FILTER);
-      st.srcMagFilter = gl.getTexParameter(srcTarget, gl.TEXTURE_MAG_FILTER);
+      if (!this.nearestSampler) {
+        st.srcFiltersSaved = true;
+        st.srcMinFilter = gl.getTexParameter(srcTarget, gl.TEXTURE_MIN_FILTER);
+        st.srcMagFilter = gl.getTexParameter(srcTarget, gl.TEXTURE_MAG_FILTER);
+      }
     },
 
     restoreGlState: function(gl, st) {
@@ -262,8 +260,10 @@ var AstcWebGL2GpuLibrary = {
         gl.bindTexture(st.srcTarget, st.srcTex);
         gl.texParameteri(st.srcTarget, gl.TEXTURE_BASE_LEVEL, st.srcBaseLevel);
         gl.texParameteri(st.srcTarget, gl.TEXTURE_MAX_LEVEL, st.srcMaxLevel);
-        gl.texParameteri(st.srcTarget, gl.TEXTURE_MIN_FILTER, st.srcMinFilter);
-        gl.texParameteri(st.srcTarget, gl.TEXTURE_MAG_FILTER, st.srcMagFilter);
+        if (st.srcFiltersSaved) {
+          gl.texParameteri(st.srcTarget, gl.TEXTURE_MIN_FILTER, st.srcMinFilter);
+          gl.texParameteri(st.srcTarget, gl.TEXTURE_MAG_FILTER, st.srcMagFilter);
+        }
       }
 
       gl.bindTexture(gl.TEXTURE_2D, st.tex0_2d);
@@ -274,31 +274,14 @@ var AstcWebGL2GpuLibrary = {
 
       gl.bindBuffer(gl.PIXEL_PACK_BUFFER, st.packBuffer);
       gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, st.unpackBuffer);
-      gl.bindBuffer(gl.ARRAY_BUFFER, st.arrayBuffer);
 
-      gl.pixelStorei(gl.PACK_ALIGNMENT, st.packAlignment);
-      gl.pixelStorei(gl.PACK_ROW_LENGTH, st.packRowLength);
-      gl.pixelStorei(gl.PACK_SKIP_PIXELS, st.packSkipPixels);
-      gl.pixelStorei(gl.PACK_SKIP_ROWS, st.packSkipRows);
-
-      gl.pixelStorei(gl.UNPACK_ALIGNMENT, st.unpackAlignment);
-      gl.pixelStorei(gl.UNPACK_ROW_LENGTH, st.unpackRowLength);
-      gl.pixelStorei(gl.UNPACK_IMAGE_HEIGHT, st.unpackImageHeight);
-      gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, st.unpackSkipPixels);
-      gl.pixelStorei(gl.UNPACK_SKIP_ROWS, st.unpackSkipRows);
-      gl.pixelStorei(gl.UNPACK_SKIP_IMAGES, st.unpackSkipImages);
-      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, st.unpackFlipY);
-      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, st.unpackPremultiplyAlpha);
-      gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, st.unpackColorspaceConversion);
+      if (st.packAlignment !== 4) gl.pixelStorei(gl.PACK_ALIGNMENT, st.packAlignment);
+      if (st.packRowLength !== 0) gl.pixelStorei(gl.PACK_ROW_LENGTH, st.packRowLength);
+      if (st.packSkipPixels !== 0) gl.pixelStorei(gl.PACK_SKIP_PIXELS, st.packSkipPixels);
+      if (st.packSkipRows !== 0) gl.pixelStorei(gl.PACK_SKIP_ROWS, st.packSkipRows);
 
       gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, st.drawFbo);
       gl.bindFramebuffer(gl.READ_FRAMEBUFFER, st.readFbo);
-      if (st.readBuffer) {
-        var curRb = gl.getParameter(gl.READ_BUFFER);
-        if (curRb !== st.readBuffer) {
-          gl.readBuffer(st.readBuffer);
-        }
-      }
 
       gl.bindVertexArray(st.vao);
       gl.useProgram(st.program);
@@ -306,20 +289,21 @@ var AstcWebGL2GpuLibrary = {
       if (st.viewport) {
         gl.viewport(st.viewport[0], st.viewport[1], st.viewport[2], st.viewport[3]);
       }
-      if (st.colorMask) {
-        gl.colorMask(st.colorMask[0], st.colorMask[1], st.colorMask[2], st.colorMask[3]);
+      var cm = st.colorMask;
+      if (cm && (!cm[0] || !cm[1] || !cm[2] || !cm[3])) {
+        gl.colorMask(cm[0], cm[1], cm[2], cm[3]);
       }
 
-      if (st.blend) gl.enable(gl.BLEND); else gl.disable(gl.BLEND);
-      if (st.depthTest) gl.enable(gl.DEPTH_TEST); else gl.disable(gl.DEPTH_TEST);
-      if (st.stencilTest) gl.enable(gl.STENCIL_TEST); else gl.disable(gl.STENCIL_TEST);
-      if (st.cullFace) gl.enable(gl.CULL_FACE); else gl.disable(gl.CULL_FACE);
-      if (st.scissorTest) gl.enable(gl.SCISSOR_TEST); else gl.disable(gl.SCISSOR_TEST);
-      if (st.rasterizerDiscard) gl.enable(gl.RASTERIZER_DISCARD); else gl.disable(gl.RASTERIZER_DISCARD);
-      if (st.dither) gl.enable(gl.DITHER); else gl.disable(gl.DITHER);
-      if (st.polygonOffsetFill) gl.enable(gl.POLYGON_OFFSET_FILL); else gl.disable(gl.POLYGON_OFFSET_FILL);
-      if (st.sampleAlphaToCoverage) gl.enable(gl.SAMPLE_ALPHA_TO_COVERAGE); else gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE);
-      if (st.sampleCoverage) gl.enable(gl.SAMPLE_COVERAGE); else gl.disable(gl.SAMPLE_COVERAGE);
+      if (st.blend) gl.enable(gl.BLEND);
+      if (st.depthTest) gl.enable(gl.DEPTH_TEST);
+      if (st.stencilTest) gl.enable(gl.STENCIL_TEST);
+      if (st.cullFace) gl.enable(gl.CULL_FACE);
+      if (st.scissorTest) gl.enable(gl.SCISSOR_TEST);
+      if (st.rasterizerDiscard) gl.enable(gl.RASTERIZER_DISCARD);
+      if (st.dither) gl.enable(gl.DITHER);
+      if (st.polygonOffsetFill) gl.enable(gl.POLYGON_OFFSET_FILL);
+      if (st.sampleAlphaToCoverage) gl.enable(gl.SAMPLE_ALPHA_TO_COVERAGE);
+      if (st.sampleCoverage) gl.enable(gl.SAMPLE_COVERAGE);
     },
 
     registerProgram: function(gl, key, vsSource, fsSource, asyncCompile) {
@@ -437,6 +421,15 @@ var AstcWebGL2GpuLibrary = {
       if (!this.fbo) {
         this.fbo = gl.createFramebuffer();
       }
+      if (!this.nearestSampler && typeof gl.createSampler === 'function') {
+        this.nearestSampler = gl.createSampler();
+        if (this.nearestSampler) {
+          gl.samplerParameteri(this.nearestSampler, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+          gl.samplerParameteri(this.nearestSampler, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+          gl.samplerParameteri(this.nearestSampler, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+          gl.samplerParameteri(this.nearestSampler, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        }
+      }
       return !!(this.vao && this.fbo);
     },
 
@@ -448,6 +441,7 @@ var AstcWebGL2GpuLibrary = {
           gl.deleteTexture(this.blockTex);
         }
         this.blockTex = gl.createTexture();
+        gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, this.blockTex);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
@@ -516,28 +510,31 @@ var AstcWebGL2GpuLibrary = {
       return gl.RGBA8;
     },
 
-    ensureMipTexture: function(gl, width, height, mipCount, internalFormat) {
-      if (!this.mipTex ||
-          this.mipTexW !== width ||
-          this.mipTexH !== height ||
-          this.mipTexLevels < mipCount ||
-          this.mipTexFormat !== internalFormat) {
-        if (this.mipTex) {
-          gl.deleteTexture(this.mipTex);
+    ensureMipScratchTexture: function(gl, slot, width, height, internalFormat) {
+      var tex = this.mipScratch[slot];
+      var curW = this.mipScratchW[slot];
+      var curH = this.mipScratchH[slot];
+      var curFmt = this.mipScratchFormat[slot];
+      if (!tex || curW < width || curH < height || curFmt !== internalFormat) {
+        var newW = (curFmt === internalFormat) ? Math.max(curW, width) : width;
+        var newH = (curFmt === internalFormat) ? Math.max(curH, height) : height;
+        if (tex) {
+          gl.deleteTexture(tex);
         }
-        this.mipTex = gl.createTexture();
-        gl.bindTexture(gl.TEXTURE_2D, this.mipTex);
+        tex = gl.createTexture();
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, tex);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        gl.texStorage2D(gl.TEXTURE_2D, mipCount, internalFormat, width, height);
-        this.mipTexW = width;
-        this.mipTexH = height;
-        this.mipTexLevels = mipCount;
-        this.mipTexFormat = internalFormat;
+        gl.texStorage2D(gl.TEXTURE_2D, 1, internalFormat, newW, newH);
+        this.mipScratch[slot] = tex;
+        this.mipScratchW[slot] = newW;
+        this.mipScratchH[slot] = newH;
+        this.mipScratchFormat[slot] = internalFormat;
       }
-      return this.mipTex;
+      return tex;
     },
 
     ensureSliceTexture: function(gl, width, height, internalFormat) {
@@ -551,6 +548,7 @@ var AstcWebGL2GpuLibrary = {
           gl.deleteTexture(this.sliceTex);
         }
         this.sliceTex = gl.createTexture();
+        gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, this.sliceTex);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
@@ -603,7 +601,7 @@ var AstcWebGL2GpuLibrary = {
       return obj;
     },
 
-    extractSliceTo2D: function(gl, srcGlTex, srcKind, srcSlice, srcMip, mipW, mipH, isSrgb, isHdr) {
+    extractSliceTo2D: function(gl, st, srcGlTex, srcKind, srcSlice, srcMip, mipW, mipH, isSrgb, isHdr) {
       var internalFmt = isHdr
         ? (this.hasColorBufferFloat ? gl.RGBA16F : gl.RGBA8)
         : (isSrgb ? gl.SRGB8_ALPHA8 : gl.RGBA8);
@@ -641,12 +639,15 @@ var AstcWebGL2GpuLibrary = {
       if (!fbProg) return null;
 
       var srcTarget = isCube ? gl.TEXTURE_CUBE_MAP : gl.TEXTURE_2D_ARRAY;
+      this.ensureSourceTexParamsSaved(gl, st, srcGlTex, srcTarget);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(srcTarget, srcGlTex);
       gl.texParameteri(srcTarget, gl.TEXTURE_BASE_LEVEL, srcMip);
       gl.texParameteri(srcTarget, gl.TEXTURE_MAX_LEVEL, srcMip);
-      gl.texParameteri(srcTarget, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-      gl.texParameteri(srcTarget, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      if (!this.nearestSampler) {
+        gl.texParameteri(srcTarget, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(srcTarget, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      }
 
       gl.useProgram(fbProg.program);
       gl.uniform1i(fbProg.uSrc, 0);
@@ -661,53 +662,43 @@ var AstcWebGL2GpuLibrary = {
       return dst2D;
     },
 
-    generateGpuMipChain: function(gl, mipEntry, base2DTex, width, height, mipCount, mode, isSrgb, isHdr, useAlphaWeight) {
-      var mipFmt = this.resolveMipInternalFormat(gl, mode, isSrgb, isHdr);
-      if (!mipFmt) return null;
-
-      var mipTex = this.ensureMipTexture(gl, width, height, mipCount, mipFmt);
+    renderMipDownsampleStep: function(gl, st, mipEntry, src2DTex, srcIsUserTex, dst2DTex, prevW, prevH, dstW, dstH, isSrgbSrc, useAlphaWeight, isNormal) {
       gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.fbo);
-      gl.useProgram(mipEntry.program);
-      gl.bindVertexArray(this.vao);
+      gl.framebufferTexture2D(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, dst2DTex, 0);
+
       gl.activeTexture(gl.TEXTURE0);
-
-      var u = mipEntry.locs;
-      var isNormal = (mode === 2) ? 1 : 0;
-      if (u._MipSrcTex !== null) gl.uniform1i(u._MipSrcTex, 0);
-
-      for (var m = 1; m < mipCount; m++) {
-        var prevW = Math.max(1, width >> (m - 1));
-        var prevH = Math.max(1, height >> (m - 1));
-        var dstW = Math.max(1, width >> m);
-        var dstH = Math.max(1, height >> m);
-
-        gl.framebufferTexture2D(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, mipTex, m);
-
-        var srcTexForStep = (m === 1) ? base2DTex : mipTex;
-        var srcLevelForStep = (m === 1) ? 0 : (m - 1);
-        gl.bindTexture(gl.TEXTURE_2D, srcTexForStep);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_BASE_LEVEL, srcLevelForStep);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, srcLevelForStep);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-
-        if (u._MipSrcWidth !== null) gl.uniform1ui(u._MipSrcWidth, prevW >>> 0);
-        if (u._MipSrcHeight !== null) gl.uniform1ui(u._MipSrcHeight, prevH >>> 0);
-        if (u._MipDstWidth !== null) gl.uniform1ui(u._MipDstWidth, dstW >>> 0);
-        if (u._MipDstHeight !== null) gl.uniform1ui(u._MipDstHeight, dstH >>> 0);
-        // TEXTURE_BASE_LEVEL is pinned to srcLevelForStep, so texelFetch(..., int(_MipSrcLevel)) reads offset 0.
-        if (u._MipSrcLevel !== null) gl.uniform1ui(u._MipSrcLevel, 0);
-        if (u._MipIsSRGBSrc !== null) gl.uniform1ui(u._MipIsSRGBSrc, (m === 1 && isSrgb) ? 1 : 0);
-        if (u._MipIsAlphaWeighted !== null) gl.uniform1ui(u._MipIsAlphaWeighted, useAlphaWeight ? 1 : 0);
-        if (u._MipIsNormal !== null) gl.uniform1ui(u._MipIsNormal, isNormal >>> 0);
-
-        gl.viewport(0, 0, dstW, dstH);
-        gl.drawArrays(gl.TRIANGLES, 0, 3);
+      if (srcIsUserTex) {
+        this.ensureSourceTexParamsSaved(gl, st, src2DTex, gl.TEXTURE_2D);
+        gl.bindTexture(gl.TEXTURE_2D, src2DTex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_BASE_LEVEL, 0);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, 0);
+        if (!this.nearestSampler) {
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        }
+      } else {
+        gl.bindTexture(gl.TEXTURE_2D, src2DTex);
       }
-      return mipTex;
+
+      gl.useProgram(mipEntry.program);
+      var u = mipEntry.locs;
+      if (u._MipSrcTex !== null) gl.uniform1i(u._MipSrcTex, 0);
+      if (u._MipSrcWidth !== null) gl.uniform1ui(u._MipSrcWidth, prevW >>> 0);
+      if (u._MipSrcHeight !== null) gl.uniform1ui(u._MipSrcHeight, prevH >>> 0);
+      if (u._MipDstWidth !== null) gl.uniform1ui(u._MipDstWidth, dstW >>> 0);
+      if (u._MipDstHeight !== null) gl.uniform1ui(u._MipDstHeight, dstH >>> 0);
+      // Source is either level 0 of a 1-level scratch texture or user texture pinned to BASE_LEVEL=0.
+      if (u._MipSrcLevel !== null) gl.uniform1ui(u._MipSrcLevel, 0);
+      if (u._MipIsSRGBSrc !== null) gl.uniform1ui(u._MipIsSRGBSrc, isSrgbSrc ? 1 : 0);
+      if (u._MipIsAlphaWeighted !== null) gl.uniform1ui(u._MipIsAlphaWeighted, useAlphaWeight ? 1 : 0);
+      if (u._MipIsNormal !== null) gl.uniform1ui(u._MipIsNormal, isNormal >>> 0);
+
+      gl.bindVertexArray(this.vao);
+      gl.viewport(0, 0, dstW, dstH);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
     },
 
-    renderEncodeMipToFbo: function(gl, encodeEntry, src2DTex, srcBaseLevel, mipW, mipH, bw, bh, mode, encodeIsSrgb, useAlphaWeight) {
+    renderEncodeMipToFbo: function(gl, st, encodeEntry, src2DTex, srcIsUserTex, srcBaseLevel, mipW, mipH, bw, bh, mode, encodeIsSrgb, useAlphaWeight) {
       var blockTex = this.ensureBlockTexture(gl, bw, bh);
       gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.fbo);
       gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.fbo);
@@ -715,18 +706,25 @@ var AstcWebGL2GpuLibrary = {
       gl.readBuffer(gl.COLOR_ATTACHMENT0);
 
       gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, src2DTex);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_BASE_LEVEL, srcBaseLevel);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, srcBaseLevel);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      if (srcIsUserTex) {
+        this.ensureSourceTexParamsSaved(gl, st, src2DTex, gl.TEXTURE_2D);
+        gl.bindTexture(gl.TEXTURE_2D, src2DTex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_BASE_LEVEL, srcBaseLevel);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, srcBaseLevel);
+        if (!this.nearestSampler) {
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        }
+      } else {
+        gl.bindTexture(gl.TEXTURE_2D, src2DTex);
+      }
 
       gl.useProgram(encodeEntry.program);
       var u = encodeEntry.locs;
       if (u._AstcSourceTex !== null) gl.uniform1i(u._AstcSourceTex, 0);
       if (u._AstcSrcWidth !== null) gl.uniform1ui(u._AstcSrcWidth, mipW >>> 0);
       if (u._AstcSrcHeight !== null) gl.uniform1ui(u._AstcSrcHeight, mipH >>> 0);
-      // TEXTURE_BASE_LEVEL is pinned to srcBaseLevel, so texelFetch(..., int(_AstcMipLevel)) reads offset 0.
+      // TEXTURE_BASE_LEVEL is pinned to srcBaseLevel (or 0 on 1-level scratch), so texelFetch reads offset 0.
       if (u._AstcMipLevel !== null) gl.uniform1ui(u._AstcMipLevel, 0);
       if (u._AstcMode !== null) gl.uniform1ui(u._AstcMode, mode >>> 0);
       if (u._AstcIsSRGB !== null) gl.uniform1ui(u._AstcIsSRGB, encodeIsSrgb ? 1 : 0);
@@ -737,7 +735,20 @@ var AstcWebGL2GpuLibrary = {
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     },
 
-    uploadPboToCompressedDestination: function(gl, pbo, pboOffset, dstGlTex, dstKind, dstSlice, dstMip, dstMipW, dstMipH, destX, destY, uploadW, uploadH, glAstcFormat, mipBytes) {
+    isDestinationTextureImmutable: function(gl, bindTarget, dstGlTex) {
+      if (this.immutableTexCache && this.immutableTexCache.get(dstGlTex) === true) {
+        return true;
+      }
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(bindTarget, dstGlTex);
+      var isImmutable = !!gl.getTexParameter(bindTarget, gl.TEXTURE_IMMUTABLE_FORMAT);
+      if (isImmutable && this.immutableTexCache) {
+        this.immutableTexCache.set(dstGlTex, true);
+      }
+      return isImmutable;
+    },
+
+    uploadPboToCompressedDestination: function(gl, pbo, pboOffset, dstGlTex, dstKind, dstSlice, dstMip, dstMipW, dstMipH, destX, destY, uploadW, uploadH, glAstcFormat, mipBytes, knownImmutable) {
       gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, pbo);
       gl.activeTexture(gl.TEXTURE0);
 
@@ -763,8 +774,8 @@ var AstcWebGL2GpuLibrary = {
       var uploadTarget = (dstKind === 1) ? (gl.TEXTURE_CUBE_MAP_POSITIVE_X + dstSlice) : gl.TEXTURE_2D;
       gl.bindTexture(bindTarget, dstGlTex);
 
-      var isImmutable = !!gl.getTexParameter(bindTarget, gl.TEXTURE_IMMUTABLE_FORMAT);
       var isFullLevel = (destX === 0 && destY === 0 && uploadW === dstMipW && uploadH === dstMipH);
+      var isImmutable = !isFullLevel ? true : (typeof knownImmutable === 'boolean' ? knownImmutable : this.isDestinationTextureImmutable(gl, bindTarget, dstGlTex));
       if (!isImmutable && isFullLevel) {
         gl.compressedTexImage2D(
           uploadTarget,
@@ -791,22 +802,27 @@ var AstcWebGL2GpuLibrary = {
       }
     },
 
-    packSliceMipsToPbo: function(gl, encodeEntry, mipEntry, srcGlTex, srcKind, srcSlice, width, height, mipCount, generateMipmaps, blockDim, mode, isSrgb, isHdr, useAlphaWeight, targetPbo, baseByteOffset) {
-      var mipChainTex = null;
-      var base2DTex = srcGlTex;
-
+    packSliceMipsToPbo: function(gl, st, encodeEntry, mipEntry, srcGlTex, srcKind, srcSlice, width, height, mipCount, generateMipmaps, blockDim, mode, isSrgb, isHdr, useAlphaWeight, targetPbo, baseByteOffset) {
+      var mipFmt = 0;
       if (generateMipmaps && mipCount > 1) {
         if (!mipEntry) return -1;
-        if (srcKind !== 0) {
-          base2DTex = this.extractSliceTo2D(gl, srcGlTex, srcKind, srcSlice, 0, width, height, isSrgb, isHdr);
-          if (!base2DTex) return -1;
-        }
-        mipChainTex = this.generateGpuMipChain(gl, mipEntry, base2DTex, width, height, mipCount, mode, isSrgb, isHdr, useAlphaWeight);
-        if (!mipChainTex) return -1;
+        mipFmt = this.resolveMipInternalFormat(gl, mode, isSrgb, isHdr);
+        if (!mipFmt) return -1;
+      }
+
+      var base2DTex = srcGlTex;
+      var baseIsUserTex = (srcKind === 0);
+      if (generateMipmaps && mipCount > 1 && srcKind !== 0) {
+        base2DTex = this.extractSliceTo2D(gl, st, srcGlTex, srcKind, srcSlice, 0, width, height, isSrgb, isHdr);
+        if (!base2DTex) return -1;
+        baseIsUserTex = false;
       }
 
       var byteOffset = baseByteOffset;
       var generatedMipIsSrgb = (isSrgb && mode !== 2) ? 1 : 0;
+      var isNormal = (mode === 2) ? 1 : 0;
+      var prevMipTex = base2DTex;
+      var prevIsUserTex = baseIsUserTex;
 
       for (var mip = 0; mip < mipCount; mip++) {
         var mipW = Math.max(1, width >> mip);
@@ -816,26 +832,43 @@ var AstcWebGL2GpuLibrary = {
         var mipBytes = bw * bh * 16;
 
         var encodeSrc2D = null;
+        var encodeSrcIsUserTex = false;
         var encodeBaseLevel = 0;
         var encodeIsSrgb = isSrgb ? 1 : 0;
 
         if (generateMipmaps && mip > 0) {
-          encodeSrc2D = mipChainTex;
-          encodeBaseLevel = mip;
+          var prevW = Math.max(1, width >> (mip - 1));
+          var prevH = Math.max(1, height >> (mip - 1));
+          var dstScratch = this.ensureMipScratchTexture(gl, (mip & 1) ? 0 : 1, mipW, mipH, mipFmt);
+          this.renderMipDownsampleStep(
+            gl, st, mipEntry,
+            prevMipTex, prevIsUserTex, dstScratch,
+            prevW, prevH, mipW, mipH,
+            (mip === 1 && isSrgb) ? 1 : 0,
+            useAlphaWeight, isNormal
+          );
+          prevMipTex = dstScratch;
+          prevIsUserTex = false;
+          encodeSrc2D = dstScratch;
+          encodeSrcIsUserTex = false;
+          encodeBaseLevel = 0;
           encodeIsSrgb = generatedMipIsSrgb;
         } else if (srcKind === 0) {
           encodeSrc2D = srcGlTex;
+          encodeSrcIsUserTex = true;
           encodeBaseLevel = mip;
         } else if (generateMipmaps && mip === 0) {
           encodeSrc2D = base2DTex;
+          encodeSrcIsUserTex = false;
           encodeBaseLevel = 0;
         } else {
-          encodeSrc2D = this.extractSliceTo2D(gl, srcGlTex, srcKind, srcSlice, mip, mipW, mipH, isSrgb, isHdr);
+          encodeSrc2D = this.extractSliceTo2D(gl, st, srcGlTex, srcKind, srcSlice, mip, mipW, mipH, isSrgb, isHdr);
           if (!encodeSrc2D) return -1;
+          encodeSrcIsUserTex = false;
           encodeBaseLevel = 0;
         }
 
-        this.renderEncodeMipToFbo(gl, encodeEntry, encodeSrc2D, encodeBaseLevel, mipW, mipH, bw, bh, mode, encodeIsSrgb, useAlphaWeight);
+        this.renderEncodeMipToFbo(gl, st, encodeEntry, encodeSrc2D, encodeSrcIsUserTex, encodeBaseLevel, mipW, mipH, bw, bh, mode, encodeIsSrgb, useAlphaWeight);
 
         gl.bindBuffer(gl.PIXEL_PACK_BUFFER, targetPbo);
         gl.readPixels(0, 0, bw, bh, gl.RGBA_INTEGER, gl.UNSIGNED_INT, byteOffset);
@@ -875,7 +908,8 @@ var AstcWebGL2GpuLibrary = {
           gl.deleteProgram(this.sliceCubeProg.program);
         }
         if (this.blockTex) gl.deleteTexture(this.blockTex);
-        if (this.mipTex) gl.deleteTexture(this.mipTex);
+        if (this.mipScratch[0]) gl.deleteTexture(this.mipScratch[0]);
+        if (this.mipScratch[1]) gl.deleteTexture(this.mipScratch[1]);
         if (this.sliceTex) gl.deleteTexture(this.sliceTex);
         if (this.pbo) gl.deleteBuffer(this.pbo);
         for (var p = 0; p < this.asyncPboPool.length; p++) {
@@ -892,10 +926,13 @@ var AstcWebGL2GpuLibrary = {
         if (this.fbo) gl.deleteFramebuffer(this.fbo);
         if (this.readFbo) gl.deleteFramebuffer(this.readFbo);
         if (this.vao) gl.deleteVertexArray(this.vao);
+        if (this.nearestSampler && typeof gl.deleteSampler === 'function') gl.deleteSampler(this.nearestSampler);
       }
 
       this.programs = {};
       this.vao = null;
+      this.nearestSampler = null;
+      this.immutableTexCache = (typeof WeakMap !== 'undefined') ? new WeakMap() : null;
       this.fbo = null;
       this.readFbo = null;
       this.blockTex = null;
@@ -903,11 +940,10 @@ var AstcWebGL2GpuLibrary = {
       this.blockTexH = 0;
       this.pbo = null;
       this.pboCapacity = 0;
-      this.mipTex = null;
-      this.mipTexW = 0;
-      this.mipTexH = 0;
-      this.mipTexLevels = 0;
-      this.mipTexFormat = 0;
+      this.mipScratch = [null, null];
+      this.mipScratchW = [0, 0];
+      this.mipScratchH = [0, 0];
+      this.mipScratchFormat = [0, 0];
       this.sliceTex = null;
       this.sliceTexW = 0;
       this.sliceTexH = 0;
@@ -1000,9 +1036,12 @@ var AstcWebGL2GpuLibrary = {
     if (!encodeEntry) return 0;
 
     var mipEntry = null;
+    var mipFmt = 0;
     if (generateMipmaps && mipCount > 1) {
       mipEntry = AstcWebGL2State.getReadyProgram(gl, mipProgKey);
       if (!mipEntry) return 0;
+      mipFmt = AstcWebGL2State.resolveMipInternalFormat(gl, mode, isSrgb, isHdr);
+      if (!mipFmt) return 0;
     }
 
     if (!AstcWebGL2State.ensureBaseResources(gl)) return 0;
@@ -1012,7 +1051,6 @@ var AstcWebGL2GpuLibrary = {
       ? AstcWebGL2State.ASTC_SRGB_FORMATS[blockSlot]
       : AstcWebGL2State.ASTC_RGBA_FORMATS[blockSlot];
 
-    var srcTarget = (srcKind === 1) ? gl.TEXTURE_CUBE_MAP : ((srcKind === 2) ? gl.TEXTURE_2D_ARRAY : gl.TEXTURE_2D);
     var startSlice = srcSlice;
     var sliceCount = 1;
     if (srcSlice < 0) {
@@ -1023,26 +1061,30 @@ var AstcWebGL2GpuLibrary = {
     var saved = AstcWebGL2State.saveGlState(gl);
     try {
       AstcWebGL2State.preparePipelineGlState(gl, saved);
-      AstcWebGL2State.saveSourceTexParams(gl, saved, srcGlTex, srcTarget);
 
       var maxMip0Bytes = Math.ceil(width / blockDim) * Math.ceil(height / blockDim) * 16;
       var pbo = AstcWebGL2State.ensureSharedPbo(gl, maxMip0Bytes);
       var generatedMipIsSrgb = (isSrgb && mode !== 2) ? 1 : 0;
+      var isNormal = (mode === 2) ? 1 : 0;
+      var dstBindTarget = (dstKind === 1) ? gl.TEXTURE_CUBE_MAP : gl.TEXTURE_2D;
+      var dstIsImmutable = (dstKind === 2)
+        ? true
+        : AstcWebGL2State.isDestinationTextureImmutable(gl, dstBindTarget, dstGlTex);
 
       for (var s = 0; s < sliceCount; s++) {
         var curSrcSlice = startSlice + s;
         var curDstSlice = (srcSlice < 0) ? curSrcSlice : dstSlice;
-        var mipChainTex = null;
         var base2DTex = srcGlTex;
+        var baseIsUserTex = (srcKind === 0);
 
-        if (generateMipmaps && mipCount > 1) {
-          if (srcKind !== 0) {
-            base2DTex = AstcWebGL2State.extractSliceTo2D(gl, srcGlTex, srcKind, curSrcSlice, 0, width, height, isSrgb, isHdr);
-            if (!base2DTex) return 0;
-          }
-          mipChainTex = AstcWebGL2State.generateGpuMipChain(gl, mipEntry, base2DTex, width, height, mipCount, mode, isSrgb, isHdr, useAlphaWeight);
-          if (!mipChainTex) return 0;
+        if (generateMipmaps && mipCount > 1 && srcKind !== 0) {
+          base2DTex = AstcWebGL2State.extractSliceTo2D(gl, saved, srcGlTex, srcKind, curSrcSlice, 0, width, height, isSrgb, isHdr);
+          if (!base2DTex) return 0;
+          baseIsUserTex = false;
         }
+
+        var prevMipTex = base2DTex;
+        var prevIsUserTex = baseIsUserTex;
 
         for (var mip = 0; mip < mipCount; mip++) {
           var mipW = Math.max(1, width >> mip);
@@ -1052,26 +1094,43 @@ var AstcWebGL2GpuLibrary = {
           var mipBytes = bw * bh * 16;
 
           var encodeSrc2D = null;
+          var encodeSrcIsUserTex = false;
           var encodeBaseLevel = 0;
           var encodeIsSrgb = isSrgb ? 1 : 0;
 
           if (generateMipmaps && mip > 0) {
-            encodeSrc2D = mipChainTex;
-            encodeBaseLevel = mip;
+            var prevW = Math.max(1, width >> (mip - 1));
+            var prevH = Math.max(1, height >> (mip - 1));
+            var dstScratch = AstcWebGL2State.ensureMipScratchTexture(gl, (mip & 1) ? 0 : 1, mipW, mipH, mipFmt);
+            AstcWebGL2State.renderMipDownsampleStep(
+              gl, saved, mipEntry,
+              prevMipTex, prevIsUserTex, dstScratch,
+              prevW, prevH, mipW, mipH,
+              (mip === 1 && isSrgb) ? 1 : 0,
+              useAlphaWeight, isNormal
+            );
+            prevMipTex = dstScratch;
+            prevIsUserTex = false;
+            encodeSrc2D = dstScratch;
+            encodeSrcIsUserTex = false;
+            encodeBaseLevel = 0;
             encodeIsSrgb = generatedMipIsSrgb;
           } else if (srcKind === 0) {
             encodeSrc2D = srcGlTex;
+            encodeSrcIsUserTex = true;
             encodeBaseLevel = mip;
           } else if (generateMipmaps && mip === 0) {
             encodeSrc2D = base2DTex;
+            encodeSrcIsUserTex = false;
             encodeBaseLevel = 0;
           } else {
-            encodeSrc2D = AstcWebGL2State.extractSliceTo2D(gl, srcGlTex, srcKind, curSrcSlice, mip, mipW, mipH, isSrgb, isHdr);
+            encodeSrc2D = AstcWebGL2State.extractSliceTo2D(gl, saved, srcGlTex, srcKind, curSrcSlice, mip, mipW, mipH, isSrgb, isHdr);
             if (!encodeSrc2D) return 0;
+            encodeSrcIsUserTex = false;
             encodeBaseLevel = 0;
           }
 
-          AstcWebGL2State.renderEncodeMipToFbo(gl, encodeEntry, encodeSrc2D, encodeBaseLevel, mipW, mipH, bw, bh, mode, encodeIsSrgb, useAlphaWeight);
+          AstcWebGL2State.renderEncodeMipToFbo(gl, saved, encodeEntry, encodeSrc2D, encodeSrcIsUserTex, encodeBaseLevel, mipW, mipH, bw, bh, mode, encodeIsSrgb, useAlphaWeight);
 
           // Dual-bound PBO zero-readback GPU DMA transfer: GL_RGBA32UI FBO -> PIXEL_PACK_BUFFER -> PIXEL_UNPACK_BUFFER -> ASTC texture
           gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
@@ -1092,7 +1151,8 @@ var AstcWebGL2GpuLibrary = {
             mipW,
             mipH,
             glAstcFormat,
-            mipBytes
+            mipBytes,
+            dstIsImmutable
           );
         }
       }
@@ -1157,23 +1217,23 @@ var AstcWebGL2GpuLibrary = {
     var glAstcFormat = (isSrgb && !isHdr && mode !== 2)
       ? AstcWebGL2State.ASTC_SRGB_FORMATS[blockSlot]
       : AstcWebGL2State.ASTC_RGBA_FORMATS[blockSlot];
-    var srcTarget = (srcKind === 1) ? gl.TEXTURE_CUBE_MAP : ((srcKind === 2) ? gl.TEXTURE_2D_ARRAY : gl.TEXTURE_2D);
 
     var saved = AstcWebGL2State.saveGlState(gl);
     try {
       AstcWebGL2State.preparePipelineGlState(gl, saved);
-      AstcWebGL2State.saveSourceTexParams(gl, saved, srcGlTex, srcTarget);
 
       var pbo = AstcWebGL2State.ensureSharedPbo(gl, mipBytes);
       var encodeSrc2D = srcGlTex;
+      var encodeSrcIsUserTex = (srcKind === 0);
       var encodeBaseLevel = srcMip;
       if (srcKind !== 0) {
-        encodeSrc2D = AstcWebGL2State.extractSliceTo2D(gl, srcGlTex, srcKind, srcSlice, srcMip, srcMipW, srcMipH, isSrgb, isHdr);
+        encodeSrc2D = AstcWebGL2State.extractSliceTo2D(gl, saved, srcGlTex, srcKind, srcSlice, srcMip, srcMipW, srcMipH, isSrgb, isHdr);
         if (!encodeSrc2D) return 0;
+        encodeSrcIsUserTex = false;
         encodeBaseLevel = 0;
       }
 
-      AstcWebGL2State.renderEncodeMipToFbo(gl, encodeEntry, encodeSrc2D, encodeBaseLevel, srcRegionW, srcRegionH, bw, bh, mode, isSrgb ? 1 : 0, useAlphaWeight);
+      AstcWebGL2State.renderEncodeMipToFbo(gl, saved, encodeEntry, encodeSrc2D, encodeSrcIsUserTex, encodeBaseLevel, srcRegionW, srcRegionH, bw, bh, mode, isSrgb ? 1 : 0, useAlphaWeight);
 
       gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
       gl.readPixels(0, 0, bw, bh, gl.RGBA_INTEGER, gl.UNSIGNED_INT, 0);
@@ -1243,16 +1303,15 @@ var AstcWebGL2GpuLibrary = {
     if (!AstcWebGL2State.ensureBaseResources(gl)) return 0;
 
     var blockDim = AstcWebGL2State.BLOCK_DIMS[blockSlot];
-    var srcTarget = (srcKind === 1) ? gl.TEXTURE_CUBE_MAP : ((srcKind === 2) ? gl.TEXTURE_2D_ARRAY : gl.TEXTURE_2D);
 
     var saved = AstcWebGL2State.saveGlState(gl);
     try {
       AstcWebGL2State.preparePipelineGlState(gl, saved);
-      AstcWebGL2State.saveSourceTexParams(gl, saved, srcGlTex, srcTarget);
 
       var pbo = AstcWebGL2State.ensureSharedPbo(gl, totalBytes);
       var written = AstcWebGL2State.packSliceMipsToPbo(
         gl,
+        saved,
         encodeEntry,
         mipEntry,
         srcGlTex,
@@ -1318,18 +1377,17 @@ var AstcWebGL2GpuLibrary = {
     if (!AstcWebGL2State.ensureBaseResources(gl)) return 0;
 
     var blockDim = AstcWebGL2State.BLOCK_DIMS[blockSlot];
-    var srcTarget = (srcKind === 1) ? gl.TEXTURE_CUBE_MAP : ((srcKind === 2) ? gl.TEXTURE_2D_ARRAY : gl.TEXTURE_2D);
 
     var saved = AstcWebGL2State.saveGlState(gl);
     var pboItem = null;
     var jobCreated = false;
     try {
       AstcWebGL2State.preparePipelineGlState(gl, saved);
-      AstcWebGL2State.saveSourceTexParams(gl, saved, srcGlTex, srcTarget);
 
       pboItem = AstcWebGL2State.acquireAsyncPbo(gl, totalBytes);
       var written = AstcWebGL2State.packSliceMipsToPbo(
         gl,
+        saved,
         encodeEntry,
         mipEntry,
         srcGlTex,

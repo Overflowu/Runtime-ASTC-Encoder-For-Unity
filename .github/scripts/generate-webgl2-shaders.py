@@ -73,25 +73,38 @@ PINNED_GLSLANG_URLS = {
     ("Darwin", "arm64"): f"https://github.com/KhronosGroup/glslang/releases/download/{PINNED_GLSLANG_TAG}/glslang-{PINNED_GLSLANG_TAG}-macos-universal-release.zip",
 }
 
-# Non-inlining SPIRV-Tools optimization pipeline: preserves structured helper functions so
-# browser WebGL 2.0 ANGLE/D3D11/Metal/GLES drivers compile shaders ~10x faster and 3.5x smaller
-# than monolithic exhaustive-inlined -O3 output.
+# Non-inlining, non-SSA SPIRV-Tools optimization pipeline:
+# 1. Preserves structured helper functions so browser WebGL 2.0 ANGLE/D3D11/Metal/GLES drivers
+#    compile shaders ~10x faster and smaller than monolithic exhaustive-inlined -O3 output.
+# 2. Deliberately omits local-to-SSA passes (--ssa-rewrite, --eliminate-local-*, --convert-local-access-chains)
+#    because SPIR-V OpPhi chains lower via SPIRV-Cross to multi-assignment comma-operator `for` loops
+#    that Qualcomm Adreno 750 GLSL ES 3.00 miscompiles (e.g. flipping CEM bit 15 on HDR shaders).
 DXC_SPIRV_OCONFIG = (
     "-Oconfig="
     "--eliminate-dead-branches,"
     "--merge-return,"
     "--eliminate-dead-functions,"
-    "--eliminate-local-multi-store,"
-    "--eliminate-local-single-block,"
-    "--eliminate-local-single-store,"
-    "--convert-local-access-chains,"
-    "--ssa-rewrite,"
-    "--ccp,"
     "--eliminate-dead-code-aggressive,"
     "--simplify-instructions,"
     "--eliminate-dead-branches,"
     "--cfg-cleanup,"
     "--eliminate-dead-functions,"
+    "--compact-ids"
+)
+
+# Exhaustive-inlining, non-SSA pipeline for the compact 12x12 LDR Fast kernel only:
+# works around a Qualcomm Adreno 750 GLSL ES 3.00 non-inlined `out bool` miscompile in
+# AstcQuantizeEndpoints -> AstcPack36TritsQ3Weights that otherwise inverts all 36 trit weights.
+DXC_SPIRV_OCONFIG_INLINE = (
+    "-Oconfig="
+    "--eliminate-dead-branches,"
+    "--merge-return,"
+    "--inline-entry-points-exhaustive,"
+    "--eliminate-dead-branches,"
+    "--eliminate-dead-functions,"
+    "--eliminate-dead-code-aggressive,"
+    "--simplify-instructions,"
+    "--cfg-cleanup,"
     "--compact-ids"
 )
 
@@ -168,6 +181,7 @@ class FragmentJob:
     out_name: str
     cs_const_name: str
     cs_guard: str
+    dxc_oconfig: str = DXC_SPIRV_OCONFIG
 
 
 def _make_executable(path: Path) -> None:
@@ -699,7 +713,7 @@ def compile_and_validate_job(job: FragmentJob, tools: ToolPaths, vert_path: Path
             "ps_6_0",
             "-E",
             "FragMain",
-            DXC_SPIRV_OCONFIG,
+            job.dxc_oconfig,
             "-fspv-target-env=vulkan1.0",
             "-I",
             str(HLSL_SHADERS_DIR),
@@ -935,6 +949,7 @@ def build_jobs() -> list[FragmentJob]:
                 guards = [f"!{block_strip}", f"!{q_strip}"]
                 if is_hdr:
                     guards.insert(1, "!ASTC_STRIP_HDR")
+                use_inline = (not is_hdr) and bx == 12 and by == 12 and q_tier == 0
                 jobs.append(
                     FragmentJob(
                         key=f"Encode_{bx}x{by}_{profile_tag}_{q_name}",
@@ -944,6 +959,7 @@ def build_jobs() -> list[FragmentJob]:
                         out_name="_AstcOutBlock",
                         cs_const_name=f"k_Encode_{bx}x{by}_{profile_tag}_{q_name}",
                         cs_guard=" && ".join(guards),
+                        dxc_oconfig=DXC_SPIRV_OCONFIG_INLINE if use_inline else DXC_SPIRV_OCONFIG,
                     )
                 )
     return jobs

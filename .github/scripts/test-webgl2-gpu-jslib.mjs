@@ -7,10 +7,10 @@
 // 3. Exact 1-to-1 GLSL uniform contract with AstcWebGL2Shaders (#version 300 es encode & mip fragment shaders)
 // 4. Dual-bound PBO zero-readback compressedTexSubImage2D / compressedTexImage2D / compressedTexSubImage3D
 //    (immutable + mutable textures, non-divisible dimensions down to 1x1 mip tail, Cubemap 6 faces, Texture2DArray slices, sub-region atlas updates)
-// 5. GPU multi-mip generation (TEXTURE_BASE_LEVEL = m - 1, TEXTURE_MAX_LEVEL = m - 1)
+// 5. GPU multi-mip generation via ping-pong single-level scratch textures (enforcing WebGL 2.0 Spec §4.1.2 no same-texture feedback loop)
 // 6. Sync & non-blocking async PBO byte readback (fenceSync + flush + clientWaitSync + getBufferSubData + cancel/free)
-// 7. 100% GLctx state save & restore across all 10 gl.isEnabled flags, all bindings, READ_BUFFER, VIEWPORT, COLOR_WRITEMASK,
-//    ACTIVE_TEXTURE, source texture BASE_LEVEL/MAX_LEVEL/MIN_FILTER/MAG_FILTER, and all PACK_* / UNPACK_* parameters
+// 7. 100% GLctx state save & restore across all 10 gl.isEnabled flags, all bindings, VIEWPORT, COLOR_WRITEMASK,
+//    ACTIVE_TEXTURE, source texture BASE_LEVEL/MAX_LEVEL/MIN_FILTER/MAG_FILTER, PACK_* parameters, and untouched UNPACK_* parameters
 // 8. Real WebGL 2.0 GPU execution in headless Chrome / Edge when available on the host machine.
 
 import assert from 'node:assert/strict';
@@ -52,6 +52,7 @@ function loadJslib(envGlobals) {
     Math,
     Object,
     Array,
+    WeakMap,
     Uint8Array,
     Int32Array,
     ...envGlobals
@@ -220,7 +221,8 @@ class MockWebGL2Context {
     this.nextObjId = 1;
     this.uploads = [];
     this.drawLog = [];
-    this.deleted = { programs: 0, textures: 0, buffers: 0, fbos: 0, vaos: 0, syncs: 0 };
+    this.deleted = { programs: 0, textures: 0, buffers: 0, fbos: 0, vaos: 0, samplers: 0, syncs: 0 };
+    this.syncIpcCalls = 0;
   }
 
   isContextLost() { return false; }
@@ -260,6 +262,12 @@ class MockWebGL2Context {
   }
 
   activeTexture(t) { this.params.set(this.ACTIVE_TEXTURE, t); }
+  createSampler() { return { id: `sampler_${this.nextObjId++}`, params: new Map() }; }
+  deleteSampler() { this.deleted.samplers++; }
+  samplerParameteri(sampler, pname, val) {
+    assert.ok(sampler, 'samplerParameteri requires a WebGLSampler');
+    sampler.params.set(pname, val);
+  }
   bindSampler(unitIndex, sampler) {
     assert.ok(unitIndex >= 0 && unitIndex < 8, 'bindSampler unit index out of range');
     this.samplers.set(unitIndex, sampler || null);
@@ -409,7 +417,11 @@ class MockWebGL2Context {
     assert.equal(mode, this.TRIANGLES);
     assert.equal(first, 0);
     assert.equal(count, 3);
-    assert.equal(this.samplers.get(0), null, 'WebGLSampler on unit 0 must be unbound during fullscreen triangle pass');
+    const s0 = this.samplers.get(0);
+    assert.ok(
+      s0 === null || (s0.params && s0.params.get(this.TEXTURE_MIN_FILTER) === this.NEAREST && s0.params.get(this.TEXTURE_MAG_FILTER) === this.NEAREST),
+      'Unit 0 WebGLSampler must be either unbound or configured with NEAREST filtering during fullscreen triangle pass'
+    );
     for (const [, enabled] of this.caps.entries()) {
       assert.equal(enabled, false, 'All pipeline raster caps must be disabled during ASTC/mip fullscreen triangle pass');
     }
@@ -417,13 +429,16 @@ class MockWebGL2Context {
     const vp = this.params.get(this.VIEWPORT);
     const prog = this.params.get(this.CURRENT_PROGRAM);
 
-    // Check no feedback loop exists when sampling and rendering to the same multi-mip texture
+    // Enforce strict WebGL 2.0 Spec §4.1.2 Rendering Feedback Loop check:
+    // the texture attached to the active draw framebuffer must NEVER be simultaneously bound to TEXTURE0,
+    // even at different mip levels.
     const bound2D = this.texUnits.get(this.TEXTURE0)[this.TEXTURE_2D];
-    if (bound2D && drawFbo && drawFbo.attachment === bound2D) {
-      const base = bound2D.params.get(this.TEXTURE_BASE_LEVEL);
-      const max = bound2D.params.get(this.TEXTURE_MAX_LEVEL);
-      assert.ok(drawFbo.level < base || drawFbo.level > max,
-        `Feedback loop detected: FBO level ${drawFbo.level} overlaps sampled [${base}, ${max}]`);
+    if (bound2D && drawFbo && drawFbo.attachment) {
+      assert.notEqual(
+        drawFbo.attachment,
+        bound2D,
+        `WebGL 2.0 §4.1.2 feedback loop detected: FBO attachment ${drawFbo.attachment.id} (level ${drawFbo.level}) is simultaneously bound to TEXTURE0`
+      );
     }
 
     this.drawLog.push({
@@ -467,15 +482,7 @@ class MockWebGL2Context {
   }
 
   _recordCompressedUpload(fn, target, level, xoff, yoff, zoff, w, h, depth, format, imageSize, offset) {
-    assert.equal(this.params.get(this.UNPACK_FLIP_Y_WEBGL), false);
-    assert.equal(this.params.get(this.UNPACK_PREMULTIPLY_ALPHA_WEBGL), false);
-    assert.equal(this.params.get(this.UNPACK_ALIGNMENT), 4);
-    assert.equal(this.params.get(this.UNPACK_ROW_LENGTH), 0);
-    assert.equal(this.params.get(this.UNPACK_IMAGE_HEIGHT), 0);
-    assert.equal(this.params.get(this.UNPACK_SKIP_PIXELS), 0);
-    assert.equal(this.params.get(this.UNPACK_SKIP_ROWS), 0);
-    assert.equal(this.params.get(this.UNPACK_SKIP_IMAGES), 0);
-
+    // Per OpenGL ES 3.0.6 §3.8.5 & WebGL 2.0 Spec §3.7.6, compressedTex* ignores all UNPACK_* pixel store parameters.
     const pbo = this.params.get(this.PIXEL_UNPACK_BUFFER_BINDING);
     assert.ok(pbo && pbo.data, 'compressedTex* must read from bound PIXEL_UNPACK_BUFFER');
     assert.ok(offset + imageSize <= pbo.data.length);
@@ -654,16 +661,16 @@ function runMockSuite() {
     ]
   );
 
-  // Verify exact 1-to-1 uniform names bound on mip and encode programs
-  const mipDraw0 = gl.drawLog[0].uniforms;
-  assert.deepEqual(
-    Object.keys(mipDraw0).sort(),
-    ['_MipDstHeight', '_MipDstWidth', '_MipIsAlphaWeighted', '_MipIsNormal', '_MipIsSRGBSrc', '_MipSrcHeight', '_MipSrcLevel', '_MipSrcTex', '_MipSrcWidth']
-  );
-  const encDraw0 = gl.drawLog[3].uniforms;
+  // Verify exact 1-to-1 uniform names bound on mip and encode programs (interleaved ping-pong order: enc0, mip1, enc1, ...)
+  const encDraw0 = gl.drawLog.find((d) => '_AstcSourceTex' in d.uniforms).uniforms;
   assert.deepEqual(
     Object.keys(encDraw0).sort(),
     ['_AstcIsSRGB', '_AstcMipLevel', '_AstcMode', '_AstcSourceTex', '_AstcSrcHeight', '_AstcSrcWidth', '_AstcUseAlphaWeight']
+  );
+  const mipDraw0 = gl.drawLog.find((d) => '_MipSrcTex' in d.uniforms).uniforms;
+  assert.deepEqual(
+    Object.keys(mipDraw0).sort(),
+    ['_MipDstHeight', '_MipDstWidth', '_MipIsAlphaWeighted', '_MipIsNormal', '_MipIsSRGBSrc', '_MipSrcHeight', '_MipSrcLevel', '_MipSrcTex', '_MipSrcWidth']
   );
 
   assert.deepEqual(gl.snapshotFullState(), baselineState, 'GLctx state must be 100% restored after EncodeToTexture');
@@ -778,7 +785,7 @@ function runMockSuite() {
   assert.equal(library.AstcWebGL2_PollAsyncReadback(cancelledJob), -1);
 
   library.AstcWebGL2_ReleaseCache();
-  assert.ok(gl.deleted.programs > 0 && gl.deleted.textures > 0 && gl.deleted.buffers > 0 && gl.deleted.fbos > 0 && gl.deleted.vaos > 0);
+  assert.ok(gl.deleted.programs > 0 && gl.deleted.textures > 0 && gl.deleted.buffers > 0 && gl.deleted.fbos > 0 && gl.deleted.vaos > 0 && gl.deleted.samplers > 0);
   console.log('[PASS] Node.js Mock WebGL2 suite passed (all pipelines, 1-to-1 uniform contract, extensions, async fences, and 100% GLctx state restoration).');
 }
 
@@ -871,6 +878,8 @@ async function runRealHeadlessWebGL2Suite(browserBin) {
     gl.colorMask(true, false, true, true);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 128);
+    gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 8);
     gl.pixelStorei(gl.PACK_ALIGNMENT, 8);
 
     const GL = { textures: { 10: srcTex } };
@@ -998,6 +1007,8 @@ void main() {
       cmRestored: cm[0] === true && cm[1] === false && cm[2] === true && cm[3] === true,
       flipYRestored: gl.getParameter(gl.UNPACK_FLIP_Y_WEBGL) === true,
       unpackAlignRestored: gl.getParameter(gl.UNPACK_ALIGNMENT) === 1,
+      unpackRowLenRestored: gl.getParameter(gl.UNPACK_ROW_LENGTH) === 128,
+      unpackSkipPxRestored: gl.getParameter(gl.UNPACK_SKIP_PIXELS) === 8,
       packAlignRestored: gl.getParameter(gl.PACK_ALIGNMENT) === 8,
       srcMaxLevelRestored: restoredMaxLevel === 4,
       srcMinFilterRestored: restoredMinFilter === gl.LINEAR,
@@ -1065,7 +1076,7 @@ void main() {
   for (const key of [
     'vaoRestored', 'vboRestored', 'tex0Restored', 'sampler0Restored', 'activeUnitRestored',
     'blendRestored', 'depthRestored', 'scissorRestored', 'vpRestored',
-    'cmRestored', 'flipYRestored', 'unpackAlignRestored', 'packAlignRestored',
+    'cmRestored', 'flipYRestored', 'unpackAlignRestored', 'unpackRowLenRestored', 'unpackSkipPxRestored', 'packAlignRestored',
     'srcMaxLevelRestored', 'srcMinFilterRestored'
   ]) {
     assert.equal(c[key], true, `Real WebGL2 state restoration failed for ${key}`);
