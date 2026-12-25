@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       commit_binaries:
-        description: 'Commit built binaries directly into Assets/ASTC Encoder/Plugins/ on this branch'
+        description: 'Commit built native binaries & synced WebGL C++ CPU plugin directly into Assets/ASTC Encoder/Plugins/ on this branch'
         required: false
         default: false
         type: boolean
@@ -345,8 +345,14 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Verify Plugins/WebGL source sync & run SIMD128 + Scalar WASM roundtrip tests
+      - name: Sync/verify Plugins/WebGL source & run SIMD128 + Scalar WASM roundtrip tests
+        env:
+          AUTO_SYNC_WEBGL: ${{ github.event_name == 'workflow_dispatch' && inputs.commit_binaries }}
         run: |
+          if [ "$AUTO_SYNC_WEBGL" = "true" ]; then
+            echo "commit_binaries=true: regenerating WebGL C++ CPU plugin from ThirdParty/astc-encoder..."
+            python3 .github/scripts/sync-webgl-cpu-plugin.py
+          fi
           python3 .github/scripts/sync-webgl-cpu-plugin.py --check
           if [ -f ".github/scripts/test-webgl-wasm-cpu.py" ]; then
             python3 .github/scripts/test-webgl-wasm-cpu.py
@@ -356,6 +362,15 @@ jobs:
             echo "ERROR: Missing WebGL WASM roundtrip test script under .github/scripts/" >&2
             exit 1
           fi
+
+      - name: Upload WebGL CPU C++ source plugin artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: plugin-webgl-cpu
+          path: |
+            Assets/ASTC Encoder/Plugins/WebGL/AstcCpuWebGL.cpp
+            Assets/ASTC Encoder/Plugins/WebGL/AstcCpuWebGL.cpp.meta
+          if-no-files-found: error
 
   package-plugins:
     name: Package Unity Native Plugins
@@ -390,7 +405,8 @@ jobs:
             dist/Plugins/Mac \
             dist/Plugins/iOS \
             dist/Plugins/Android/arm64-v8a \
-            dist/Plugins/Android/armeabi-v7a
+            dist/Plugins/Android/armeabi-v7a \
+            dist/Plugins/WebGL
 
           cp staging/plugin-windows-x64/astcenc-sse4.1-shared.dll dist/Plugins/x64/
           cp staging/plugin-windows-x64-avx2/astcenc-avx2-shared.dll dist/Plugins/x64/
@@ -401,6 +417,8 @@ jobs:
           cp -r staging/plugin-ios-xcframework/. dist/Plugins/iOS/astcenc.xcframework/
           cp staging/plugin-android-arm64-v8a/libastcenc-neon-shared.so dist/Plugins/Android/arm64-v8a/
           cp staging/plugin-android-armeabi-v7a/libastcenc-none-shared.so dist/Plugins/Android/armeabi-v7a/
+          cp staging/plugin-webgl-cpu/AstcCpuWebGL.cpp dist/Plugins/WebGL/
+          cp staging/plugin-webgl-cpu/AstcCpuWebGL.cpp.meta dist/Plugins/WebGL/
 
           VERSION=$(sed -n 's/^project(astcencoder VERSION \([^)]*\)).*/\1/p' ThirdParty/astc-encoder/CMakeLists.txt)
           VERSION="${VERSION:-unknown}"
@@ -415,7 +433,7 @@ jobs:
           path: dist/Plugins/
           if-no-files-found: error
 
-      - name: Commit updated binaries to branch (optional)
+      - name: Commit updated plugins to branch (optional)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.commit_binaries }}
         run: |
           mkdir -p "Assets/ASTC Encoder/Plugins/Linux/x86_64"
@@ -428,14 +446,18 @@ jobs:
           cp dist/Plugins/iOS/libastcenc-neon-static.a "Assets/ASTC Encoder/Plugins/iOS/"
           cp dist/Plugins/Android/arm64-v8a/libastcenc-neon-shared.so "Assets/ASTC Encoder/Plugins/Android/arm64-v8a/"
           cp dist/Plugins/Android/armeabi-v7a/libastcenc-none-shared.so "Assets/ASTC Encoder/Plugins/Android/armeabi-v7a/"
+          python3 .github/scripts/sync-webgl-cpu-plugin.py
+          python3 .github/scripts/sync-webgl-cpu-plugin.py --check
+          cmp -s dist/Plugins/WebGL/AstcCpuWebGL.cpp "Assets/ASTC Encoder/Plugins/WebGL/AstcCpuWebGL.cpp"
+          cmp -s dist/Plugins/WebGL/AstcCpuWebGL.cpp.meta "Assets/ASTC Encoder/Plugins/WebGL/AstcCpuWebGL.cpp.meta"
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           git add "Assets/ASTC Encoder/Plugins/"
           if git diff --cached --quiet; then
-            echo "No binary changes detected."
+            echo "No plugin changes detected."
           else
-            git commit -m "Update prebuilt astc-encoder native plugins to ${ASTCENC_VERSION}"
+            git commit -m "Update astc-encoder native plugins & WebGL CPU plugin to ${ASTCENC_VERSION}"
             git push origin "HEAD:${GITHUB_REF_NAME}"
           fi
