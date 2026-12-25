@@ -2,6 +2,28 @@
 
 All notable changes to `com.aperture.astcenc` (Runtime ASTC Encoder for Unity) are documented in this file.
 
+## [2.4.0] - 2026-12-25
+
+### Added
+- **WebGL 2.0 Zero-Readback GPU Backend (`AstcWebGLGpuBackend`, `AstcWebGL2Gpu.jslib`)**:
+  - Added automated HLSL-to-GLSL ES 3.00 transpilation (`.github/scripts/generate-webgl2-shaders.py` → `AstcWebGL2Shaders.Generated.cs`, 39 `#version 300 es` shaders: 1 vertex + 2 mip + 36 encode variants covering all 6 square ASTC block sizes `4x4`–`12x12`, LDR/sRGB/Normal/HDR, and `Fast`/`Medium`/`Thorough`).
+  - Encodes 128-bit ASTC blocks into `GL_RGBA32UI` FBOs and transfers directly via dual-bound `PIXEL_PACK_BUFFER` / `PIXEL_UNPACK_BUFFER` PBOs into `compressedTexSubImage2D/3D` (`Texture2D`, `Cubemap`, `Texture2DArray`, full mip chains down to `1x1`, and ES 3.0.6 sub-regions) with zero CPU readback.
+  - Added non-blocking `fenceSync` + `getBufferSubData` async byte readback, `KHR_parallel_shader_compile` warmup, and complete `GLctx` state restoration.
+- **Emscripten WebAssembly SIMD128 / Scalar CPU Backend (`Plugins/WebGL/AstcCpuWebGL.cpp`)**:
+  - Integrated source-level ARM `astc-encoder v5.7.1` C++ plugin for Unity WebGL (`__Internal` P/Invoke) with automatic compile-time `-msimd128` (`ASTCENC_SSE=41`) vs scalar dispatch, synced and verified via `.github/scripts/sync-webgl-cpu-plugin.py`.
+  - Added single-threaded cooperative `Task.Yield()` async scheduling (`ThreadCount = 1`), `parentContext` lookup-table sharing, full LDR/sRGB/HDR software ASTC decompression, and debounced IndexedDB persistence (`AstcWebGLFsSync.jslib` `FS.syncfs` in `AstcDiskCache`).
+- **Unity 6+ WebGPU Async Compute Support**:
+  - Hardened `GraphicsDeviceType.WebGPU` compute encoding via `RWStructuredBuffer<uint4>` + non-blocking `AsyncGPUReadback` (disabling unsupported synchronous GPU readback and direct ASTC `CopyTexture` on WebGPU, with seamless `EncodeBackend.Auto` WASM CPU fallback for synchronous calls).
+  - Isolated WGSL translation to the 21 active WebGPU-compatible compute shaders (`<= 4` storage textures, 0 storage-texture reads/atomics, 0 unguarded `precise`).
+- **Opt-In Software Decompression Preview Fallback (`AstcCompressOptions.FallbackToSoftwareDecompress`)**:
+  - Unified 3-backend runtime routing (Compute GPU → WebGL 2.0 Fragment+PBO GPU → Native/WASM CPU) across `Encoder`, `AstcCompressionQueue`, and `AstcKtxContainer`, with opt-in `FallbackToSoftwareDecompress` for desktop GPUs and desktop browsers lacking hardware `WEBGL_compressed_texture_astc` / `texture-compression-astc`.
+- **Web Testing & CI Automation**:
+  - Added `AstcWebAndFallbackTests.cs` EditMode unit tests, `test-webgl2-gpu-jslib.mjs` (Node Mock + real Headless Chromium WebGL 2.0 GPU tests), `test-webgl-wasm-cpu.py` (Emscripten SIMD128 + Scalar roundtrip), and Headless Chromium WebGL 2.0 E2E (`e2e-webgl`) in `unity-multiplatform-e2e.yml`.
+
+### Changed & Optimized
+- **Pure WebGL 2.0 Compute Shader Stripping**: Extended `AstcComputeShaderStripper` to strip 100% of ASTC `.compute` shader variants on pure WebGL 2.0 builds while `ASTC_STRIP_*` defines trim unused GLSL ES 3.00 shader strings at IL2CPP compile time.
+- **Expanded CI Shader Verification**: Extended `verify-shaders-and-code.yml` to audit WGSL/WebGPU compatibility, validate all 39 generated `#version 300 es` shaders via `glslangValidator`, check `AstcCpuWebGL.cpp` synchronization, run `test-webgl2-gpu-jslib.mjs`, and verify `Plugins/WebGL/*.meta` `PluginImporter` bindings.
+
 ## [2.3.3] - 2026-12-25
 
 ### Added
