@@ -332,10 +332,12 @@ jobs:
           #!/usr/bin/env bash
           set -euo pipefail
           adb shell getprop ro.product.cpu.abilist
+          adb shell wm dismiss-keyguard || true
+          adb shell input keyevent 82 || true
           adb logcat -c
           adb install -r "${APK_PATH}"
-          adb shell am start -n com.DefaultCompany.ASTCEncoder/com.unity3d.player.UnityPlayerActivity
-          for i in $(seq 1 45); do
+          adb shell am start -W -S -n com.DefaultCompany.ASTCEncoder/com.unity3d.player.UnityPlayerActivity
+          for i in $(seq 1 60); do
             LOGS="$(adb logcat -d -s Unity:V)"
             if grep -q "ASTC_E2E_PASSED" <<< "${LOGS}"; then
               echo "${LOGS}"
@@ -350,7 +352,13 @@ jobs:
             sleep 2
           done
           echo "ERROR: Timed out waiting for ASTC_E2E_PASSED in adb logcat." >&2
-          adb logcat -d -s Unity:V
+          echo "=== Unity logcat ===" >&2
+          adb logcat -d -s Unity:V || true
+          echo "=== Crash / Runtime / ActivityManager logcat ===" >&2
+          adb logcat -d -s AndroidRuntime:E DEBUG:F libc:E linker:E crash_dump64:E ActivityManager:W | tail -n 120 || true
+          echo "=== Process & Top Activity ===" >&2
+          adb shell pidof com.DefaultCompany.ASTCEncoder || true
+          adb shell dumpsys activity top | head -n 40 || true
           exit 1
           EOF
           chmod +x /tmp/run-android-e2e.sh

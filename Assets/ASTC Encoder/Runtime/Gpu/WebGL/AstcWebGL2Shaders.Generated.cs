@@ -7,6 +7,7 @@ namespace Aperture.Astcenc.Runtime
 {
     internal static class AstcWebGL2Shaders
     {
+#if UNITY_WEBGL || UNITY_EDITOR
 #if (!ASTC_STRIP_4X4 || !ASTC_STRIP_5X5 || !ASTC_STRIP_6X6 || !ASTC_STRIP_8X8 || !ASTC_STRIP_10X10 || !ASTC_STRIP_12X12) && (!ASTC_STRIP_FAST || !ASTC_STRIP_MED || !ASTC_STRIP_FULL)
         internal const bool HasAnyCompiledShader = true;
 #else
@@ -1982,5 +1983,12 @@ z=uvec4[](uvec4(0u),uvec4(0u),uvec4(0u),uvec4(0u),uvec4(0u),uvec4(0u));dh=uvec2[
 ";
 #endif
 
+#else
+        internal const bool HasAnyCompiledShader = false;
+        internal static string GetFullscreenVertexShader() => null;
+        internal static string GetMipFragmentShader(bool isHdr) => null;
+        internal static string GetEncodeFragmentShader(BlockSize blockSize, bool isHdr, CompressQuality quality) => null;
+        internal static string GetEncodeFragmentShaderForMode(BlockSize blockSize, bool isHdr, CompressQuality quality, int mode) => null;
+#endif
     }
 }
