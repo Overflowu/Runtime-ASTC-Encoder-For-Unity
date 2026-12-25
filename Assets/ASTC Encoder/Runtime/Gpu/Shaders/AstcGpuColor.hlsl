@@ -306,14 +306,14 @@ void AstcQuantizeHdrRgbEndpoints(
                 uint cb = (mv == 5u) ? 8u : ((mv == 2u || mv == 3u || mv == 6u || mv == 7u) ? 7u : 6u);
                 uint db = (mv == 0u || mv == 2u) ? 7u : ((mv == 4u || mv == 6u) ? 5u : 6u);
 
-                int halfStep = (sh > 0u) ? (int)(1u << (sh - 1u)) : 0;
+                int halfStep = (int)((1u << sh) >> 1u);
                 int aS  = min((int)((1u << (12u - sh)) - 1u), (A_12 + halfStep) >> (int)sh);
                 int b0S = (B0_12 + halfStep) >> (int)sh;
                 int b1S = (B1_12 + halfStep) >> (int)sh;
                 int cS  = (C_12 + halfStep) >> (int)sh;
-                float invStep = 1.0 / (float)(1u << sh);
-                int d0S = (int)floor((float)D0_12 * invStep + 0.5);
-                int d1S = (int)floor((float)D1_12 * invStep + 0.5);
+                // Signed shifts preserve floor rounding for negative channel deltas.
+                int d0S = (D0_12 + halfStep) >> (int)sh;
+                int d1S = (D1_12 + halfStep) >> (int)sh;
 
                 int dMin = -(int)(1u << (db - 1u));
                 int dMax = (int)(1u << (db - 1u)) - 1;
@@ -528,11 +528,14 @@ void AstcComputeInfillTap(
         uint _js, _jt;                                                                                \
         uint4 _tw;                                                                                    \
         AstcComputeInfillTap((tx), (ty), (bx), (by), (gw), (gh), _js, _jt, _tw);                      \
-        uint _idx00 = _jt * (gw) + _js;                                                               \
-        uint _v00 = (gridArr)[_idx00].z;                                                              \
-        uint _v10 = (_tw.y > 0u) ? (gridArr)[_idx00 + 1u].z : 0u;                                     \
-        uint _v01 = (_tw.z > 0u) ? (gridArr)[_idx00 + (gw)].z : 0u;                                   \
-        uint _v11 = (_tw.w > 0u) ? (gridArr)[_idx00 + (gw) + 1u].z : 0u;                              \
+        uint _js1 = min(_js + 1u, (gw) - 1u);                                                        \
+        uint _jt1 = min(_jt + 1u, (gh) - 1u);                                                        \
+        uint _top = _jt * (gw);                                                                      \
+        uint _bottom = _jt1 * (gw);                                                                  \
+        uint _v00 = (gridArr)[_top + _js].z;                                                          \
+        uint _v10 = (gridArr)[_top + _js1].z;                                                         \
+        uint _v01 = (gridArr)[_bottom + _js].z;                                                       \
+        uint _v11 = (gridArr)[_bottom + _js1].z;                                                      \
         (outW0) = ((_v00 & 0xFFu) * _tw.x + (_v10 & 0xFFu) * _tw.y + (_v01 & 0xFFu) * _tw.z + (_v11 & 0xFFu) * _tw.w + 8u) >> 4u; \
         (outW1) = (isDual)                                                                            \
             ? ((((_v00 >> 8u) & 0xFFu) * _tw.x + ((_v10 >> 8u) & 0xFFu) * _tw.y + ((_v01 >> 8u) & 0xFFu) * _tw.z + ((_v11 >> 8u) & 0xFFu) * _tw.w + 8u) >> 4u) \

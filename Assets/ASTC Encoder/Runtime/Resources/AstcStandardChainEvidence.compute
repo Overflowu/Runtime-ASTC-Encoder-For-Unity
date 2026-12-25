@@ -1,0 +1,23 @@
+#pragma only_renderers vulkan gles3
+#pragma kernel CaptureTexture
+#pragma kernel CaptureTail
+
+Texture2D<uint4> _ChainTexture;
+StructuredBuffer<uint4> _ChainTail;
+RWStructuredBuffer<uint4> _ChainOutput;
+uint _ChainColumns, _ChainRows, _ChainInputY, _ChainOffset;
+
+[numthreads(8, 8, 1)]
+void CaptureTexture(uint2 id : SV_DispatchThreadID)
+{
+    if (id.x >= _ChainColumns || id.y >= _ChainRows)
+        return;
+    _ChainOutput[_ChainOffset + id.y * _ChainColumns + id.x] =
+        _ChainTexture.Load(int3(id.x, id.y + _ChainInputY, 0));
+}
+
+[numthreads(2, 1, 1)]
+void CaptureTail(uint id : SV_DispatchThreadID)
+{
+    _ChainOutput[_ChainOffset + id] = _ChainTail[id];
+}

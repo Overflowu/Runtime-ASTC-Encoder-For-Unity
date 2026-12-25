@@ -1,0 +1,317 @@
+#pragma kernel EncodeSmallGrid5 FOOTPRINT=5
+#pragma kernel EncodeSmallGrid6 FOOTPRINT=6
+#pragma kernel EncodeSmallGrid8 FOOTPRINT=8
+#pragma kernel EncodeSmallGrid10 FOOTPRINT=10
+#pragma kernel EncodeSmallGrid12 FOOTPRINT=12
+#pragma kernel EncodeBinaryGrid8 FOOTPRINT=8 BINARY_GRID
+
+Texture2D<float4> _AstcSourceTex;
+RWTexture2D<uint4> _AstcDestTex;
+uint _AstcSrcWidth;
+uint _AstcSrcHeight;
+uint _AstcMipLevel;
+uint _AstcBlockCountX;
+uint _AstcBlockCountY;
+uint _AstcMode;
+uint _AstcQuality;
+
+uint4 ReadColor(uint2 position)
+{
+    uint2 edge = uint2(_AstcSrcWidth, _AstcSrcHeight) - 1;
+    uint4 color = (uint4)floor(saturate(_AstcSourceTex.Load(int3(min(position, edge), _AstcMipLevel))) * 255.0 + 0.5);
+    if (_AstcMode == 0u)
+        color.a = 255u;
+    return color;
+}
+
+#if !defined(BINARY_GRID)
+// Column i of pinv(B), where B maps four equally spaced grid weights to the
+// footprint's texels using ASTC's rounded 4-bit 1D interpolation coordinates.
+#if FOOTPRINT == 5
+static const float4 axisFit[FOOTPRINT] = {
+    float4(0.985714286, -0.252380952, 0.080952381, -0.0142857143),
+    float4(0.0571428571, 1.00952381, -0.323809524, 0.0571428571),
+    float4(-0.0857142857, 0.485714286, 0.485714286, -0.0857142857),
+    float4(0.0571428571, -0.323809524, 1.00952381, 0.0571428571),
+    float4(-0.0142857143, 0.080952381, -0.252380952, 0.985714286)
+};
+#elif FOOTPRINT == 6
+static const float4 axisFit[FOOTPRINT] = {
+    float4(0.921234917, -0.216676598, 0.0636153732, -0.013071652),
+    float4(0.21004022, 0.57780426, -0.169640995, 0.0348577387),
+    float4(-0.164121853, 0.798726352, -0.0538283927, 0.0110606286),
+    float4(0.0110606286, -0.0538283927, 0.798726352, -0.164121853),
+    float4(0.0348577387, -0.169640995, 0.57780426, 0.21004022),
+    float4(-0.013071652, 0.0636153732, -0.216676598, 0.921234917)
+};
+#elif FOOTPRINT == 8
+static const float4 axisFit[FOOTPRINT] = {
+    float4(0.805363218, -0.204712716, 0.0614056296, -0.0163868396),
+    float4(0.363454997, 0.220459848, -0.0661291396, 0.0176473657),
+    float4(-0.0784532245, 0.645632413, -0.193663909, 0.051681571),
+    float4(-0.121550733, 0.455481319, 0.0815265552, -0.0217563535),
+    float4(-0.0217563535, 0.0815265552, 0.455481319, -0.121550733),
+    float4(0.051681571, -0.193663909, 0.645632413, -0.0784532245),
+    float4(0.0176473657, -0.0661291396, 0.220459848, 0.363454997),
+    float4(-0.0163868396, 0.0614056296, -0.204712716, 0.805363218)
+};
+#elif FOOTPRINT == 10
+static const float4 axisFit[FOOTPRINT] = {
+    float4(0.675575093, -0.141647157, 0.0300852913, -0.00823229363),
+    float4(0.42019314, 0.0643850715, -0.0136751324, 0.00374195165),
+    float4(0.113734796, 0.311623746, -0.0661876408, 0.018111046),
+    float4(-0.141647157, 0.517655975, -0.109948064, 0.0300852913),
+    float4(-0.0879807672, 0.321529713, 0.0861781979, -0.0235810989),
+    float4(-0.0235810989, 0.0861781979, 0.321529713, -0.0879807672),
+    float4(0.0300852913, -0.109948064, 0.517655975, -0.141647157),
+    float4(0.018111046, -0.0661876408, 0.311623746, 0.113734796),
+    float4(0.00374195165, -0.0136751324, 0.0643850715, 0.42019314),
+    float4(-0.00823229363, 0.0300852913, -0.141647157, 0.675575093)
+};
+#elif FOOTPRINT == 12
+static const float4 axisFit[FOOTPRINT] = {
+    float4(0.609802314, -0.155263067, 0.040232392, -0.0131765476),
+    float4(0.418535969, 0.00207017422, -0.000536431893, 0.000175687301),
+    float4(0.179453037, 0.198736726, -0.0514974617, 0.0168659809),
+    float4(-0.0118133078, 0.356069967, -0.0922662856, 0.0302182158),
+    float4(-0.143044601, 0.436762847, -0.0855358535, 0.0280139258),
+    float4(-0.0819522698, 0.250227597, 0.100999397, -0.0330784051),
+    float4(-0.0330784051, 0.100999397, 0.250227597, -0.0819522698),
+    float4(0.0280139258, -0.0855358535, 0.436762847, -0.143044601),
+    float4(0.0302182158, -0.0922662856, 0.356069967, -0.0118133078),
+    float4(0.0168659809, -0.0514974617, 0.198736726, 0.179453037),
+    float4(0.000175687301, -0.000536431893, 0.00207017422, 0.418535969),
+    float4(-0.0131765476, 0.040232392, -0.155263067, 0.609802314)
+};
+#endif
+
+void EncodeSmallGrid(uint2 block)
+{
+    if (block.x >= _AstcBlockCountX || block.y >= _AstcBlockCountY) return;
+    const uint count = FOOTPRINT * FOOTPRINT;
+    uint2 origin = block * FOOTPRINT;
+    uint4 lo = 255u, hi = 0u, sum = 0u, squares = 0u;
+    uint3 redProducts = 0u;
+    uint3 otherProducts = 0u;
+    [loop] for (uint y = 0; y < FOOTPRINT; ++y)
+    [loop] for (uint x = 0; x < FOOTPRINT; ++x)
+    {
+        uint4 c = ReadColor(origin + uint2(x,y));
+        lo = min(lo,c);
+        hi = max(hi,c);
+        sum += c;
+        squares += c*c;
+        redProducts += c.rrr*c.gba;
+        otherProducts += c.ggb*c.baa;
+    }
+
+    uint4 range = hi-lo;
+    uint axis = 0;
+    if (range.g > range[axis]) axis = 1u;
+    if (range.b > range[axis]) axis = 2u;
+    if (range.a > range[axis]) axis = 3u;
+    uint4 products;
+    if (axis==0) products=uint4(squares.r,redProducts);
+    else if (axis==1) products=uint4(redProducts.x,squares.g,otherProducts.xy);
+    else if (axis==2) products=uint4(redProducts.y,otherProducts.x,squares.b,otherProducts.z);
+    else products=uint4(redProducts.z,otherProducts.yz,squares.a);
+    int4 covariance = (int4)(count * products) - (int4)(sum * sum[axis]);
+    float4 slope = (float4)covariance / (float)max((int)count, covariance[axis]);
+    float4 mean = (float4)sum / count;
+    uint4 ep0 = (uint4)floor(clamp(mean + slope * ((float)lo[axis] - mean[axis]), 0.0, 255.0) + 0.5);
+    uint4 ep1 = (uint4)floor(clamp(mean + slope * ((float)hi[axis] - mean[axis]), 0.0, 255.0) + 0.5);
+    if (ep0.r + ep0.g + ep0.b > ep1.r + ep1.g + ep1.b)
+    {
+        uint4 tmp = ep0; ep0 = ep1; ep1 = tmp;
+    }
+    float4 dir = (float4)ep1 - (float4)ep0;
+    float norm = max(dot(dir, dir), 1.0);
+    float4 grid[4];
+    [unroll] for (uint g = 0; g < 4; ++g) grid[g] = 0.0;
+    [loop] for (uint v = 0; v < FOOTPRINT; ++v)
+    {
+        float4 row = 0.0;
+        [loop] for (uint u = 0; u < FOOTPRINT; ++u)
+        {
+            float4 delta = (float4)ReadColor(origin + uint2(u,v)) - ep0;
+            row += dot(delta,dir) * axisFit[u];
+        }
+        [unroll] for (uint k = 0; k < 4; ++k)
+            grid[k] += row * axisFit[v][k];
+    }
+    uint weights = 0u;
+    [unroll] for (uint i = 0; i < 4; ++i)
+    {
+        uint4 rank = (uint4)floor(clamp(grid[i] * (3.0/norm), 0.0, 3.0) + 0.5);
+        weights |= (rank.r | (rank.g << 2) | (rank.b << 4) | (rank.a << 6)) << (8*i);
+    }
+    // Mode 0x042, single partition, Q4 grid, direct Q256 endpoints.
+    bool alpha = lo.a != 255u;
+    uint4 packed = uint4((alpha ? 0x18042u : 0x10042u) | (ep0.r<<17) | (ep1.r<<25),
+                         (ep1.r>>7) | (ep0.g<<1) | (ep1.g<<9) | (ep0.b<<17) | (ep1.b<<25),
+                         ep1.b>>7, reversebits(weights));
+    if (alpha) packed.z |= (ep0.a<<1) | (ep1.a<<9);
+    _AstcDestTex[block] = packed;
+}
+[numthreads(8,8,1)]
+void EncodeSmallGrid5(uint3 id : SV_DispatchThreadID) { EncodeSmallGrid(id.xy); }
+
+[numthreads(8,8,1)]
+void EncodeSmallGrid6(uint3 id : SV_DispatchThreadID) { EncodeSmallGrid(id.xy); }
+
+[numthreads(8,8,1)]
+void EncodeSmallGrid8(uint3 id : SV_DispatchThreadID) { EncodeSmallGrid(id.xy); }
+
+[numthreads(8,8,1)]
+void EncodeSmallGrid10(uint3 id : SV_DispatchThreadID) { EncodeSmallGrid(id.xy); }
+
+[numthreads(8,8,1)]
+void EncodeSmallGrid12(uint3 id : SV_DispatchThreadID) { EncodeSmallGrid(id.xy); }
+#else
+#define BLOCK_X 8
+#define BLOCK_Y 8
+#include "../Gpu/Shaders/AstcGpuBise.hlsl"
+
+// Q192 RGB or Q48 RGBA endpoints fit before the 64 full-resolution Q2 weights.
+void QuantizeBinaryEndpoints(float4 center, bool alpha, out uint4 code, out uint4 value)
+{
+    uint4 rounded = (uint4)floor(clamp(center, 0.0, 255.0) + 0.5);
+    uint4 upper = rounded >> 7u;
+    uint4 lower = rounded ^ (255u * upper);
+    if (alpha)
+    {
+        uint4 rank = min((lower * 23u + 62u) / 124u, 23u);
+        uint4 group = rank / 3u;
+        uint4 trit = rank - group * 3u;
+        code = (trit << 4u) | (group << 1u) | upper;
+        value = (((group << 6u) + group + 22u * trit) >> 2u) ^ (255u * upper);
+    }
+    else
+    {
+        uint4 group = lower >> 2u;
+        uint4 trit = min(lower & 3u, 2u);
+        code = (trit << 6u) | (group << 1u) | upper;
+        value = ((group << 2u) | trit) ^ (255u * upper);
+        code.a = 0u;
+        value.a = 255u;
+    }
+}
+
+uint4 PackBinaryBlock(uint4 code0, uint4 code1, uint2 weights, bool alpha)
+{
+    uint bits = alpha ? 4u : 6u;
+    uint mask = (1u << bits) - 1u;
+    uint t = AstcPack5Trits(code0.r >> bits, code1.r >> bits, code0.g >> bits, code1.g >> bits, code0.b >> bits);
+    uint u = AstcPack5Trits(code1.b >> bits, code0.a >> bits, code1.a >> bits, 0u, 0u);
+    uint4 block = uint4(0x544u | ((alpha ? 12u : 8u) << 13u), 0u,
+                       AstcReverseBits32(weights.y), AstcReverseBits32(weights.x));
+    uint offset = 17u;
+    AstcWriteBits128(block, offset, bits + 2u, (code0.r & mask) | ((t & 3u) << bits));
+    offset += bits + 2u;
+    AstcWriteBits128(block, offset, bits + 2u, (code1.r & mask) | (((t >> 2u) & 3u) << bits));
+    offset += bits + 2u;
+    AstcWriteBits128(block, offset, bits + 1u, (code0.g & mask) | (((t >> 4u) & 1u) << bits));
+    offset += bits + 1u;
+    AstcWriteBits128(block, offset, bits + 2u, (code1.g & mask) | (((t >> 5u) & 3u) << bits));
+    offset += bits + 2u;
+    AstcWriteBits128(block, offset, bits + 1u, (code0.b & mask) | ((t >> 7u) << bits));
+    offset += bits + 1u;
+    AstcWriteBits128(block, offset, bits + 2u, (code1.b & mask) | ((u & 3u) << bits));
+    if (alpha)
+    {
+        offset += bits + 2u;
+        AstcWriteBits128(block, offset, bits + 2u, (code0.a & mask) | (((u >> 2u) & 3u) << bits));
+        offset += bits + 2u;
+        AstcWriteBits128(block, offset, bits + 1u, (code1.a & mask) | (((u >> 4u) & 1u) << bits));
+    }
+    return block;
+}
+
+[numthreads(8, 8, 1)]
+void EncodeBinaryGrid8(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _AstcBlockCountX || id.y >= _AstcBlockCountY)
+        return;
+
+    uint2 origin = id.xy * 8u;
+    uint2 valid = min(8u, uint2(_AstcSrcWidth, _AstcSrcHeight) - origin);
+    float4 lo = 255.0, hi = 0.0, sum = 0.0;
+    [loop] for (uint i = 0u; i < 64u; ++i)
+    {
+        float4 pixel = ReadColor(origin + uint2(i & 7u, i >> 3u));
+        lo = min(lo, pixel);
+        hi = max(hi, pixel);
+        sum += pixel;
+    }
+
+    if (all(lo == hi))
+    {
+        _AstcDestTex[id.xy] = AstcEncodeVoidExtentLDR((uint4)lo * 257u);
+        return;
+    }
+
+    float4 span = hi - lo;
+    uint axis = span.r >= span.g ? 0u : 1u;
+    if (span.b > span[axis]) axis = 2u;
+    if (span.a > span[axis]) axis = 3u;
+    float midpoint = (lo[axis] + hi[axis]) * 0.5;
+    float4 upperSum = 0.0;
+    uint upperCount = 0u;
+    [loop] for (uint j = 0u; j < 64u; ++j)
+    {
+        float4 pixel = ReadColor(origin + uint2(j & 7u, j >> 3u));
+        if (pixel[axis] > midpoint)
+        {
+            upperSum += pixel;
+            ++upperCount;
+        }
+    }
+
+    bool alpha = lo.a < 255.0;
+    uint4 bestBlock = 0u;
+    uint2 bestError = ~0u;
+    // Higher tiers also evaluate the lower tier's centers.
+    [loop] for (uint fit = 0u; fit <= min(_AstcQuality, 2u); ++fit)
+    {
+        float4 center0 = upperCount == 64u ? sum / 64.0 : (sum - upperSum) / max(1u, 64u - upperCount);
+        float4 center1 = upperCount == 0u ? center0 : upperSum / max(1u, upperCount);
+        uint4 code0, code1, ep0, ep1;
+        QuantizeBinaryEndpoints(center0, alpha, code0, ep0);
+        QuantizeBinaryEndpoints(center1, alpha, code1, ep1);
+        if (ep0.r + ep0.g + ep0.b > ep1.r + ep1.g + ep1.b)
+        {
+            uint4 tmp = code0; code0 = code1; code1 = tmp;
+            tmp = ep0; ep0 = ep1; ep1 = tmp;
+        }
+        uint2 weights = 0u, error = 0u;
+        upperSum = 0.0;
+        upperCount = 0u;
+        [loop] for (uint k = 0u; k < 64u; ++k)
+        {
+            uint2 inBlock = uint2(k & 7u, k >> 3u);
+            float4 pixel = ReadColor(origin + inBlock);
+            float4 d0 = pixel - ep0, d1 = pixel - ep1;
+            bool upper = dot(d1, d1) < dot(d0, d0);
+            if (all(inBlock < valid))
+            {
+                float4 diff = upper ? d1 : d0;
+                uint rgbError = (uint)dot(diff.rgb, diff.rgb);
+                error += uint2(rgbError, (uint)(diff.a * diff.a));
+            }
+            if (upper)
+            {
+                if (k < 32u) weights.x |= 1u << k;
+                else weights.y |= 1u << (k - 32u);
+                upperSum += pixel;
+                ++upperCount;
+            }
+        }
+        if (all(error <= bestError) && any(error < bestError))
+        {
+            bestError = error;
+            bestBlock = PackBinaryBlock(code0, code1, weights, alpha);
+        }
+    }
+    _AstcDestTex[id.xy] = bestBlock;
+}
+#endif

@@ -1,0 +1,26 @@
+#pragma only_renderers vulkan gles3
+#pragma kernel ResetStrip
+
+Texture2D<uint> _HdrMediumStripRoute;
+RWByteAddressBuffer _SelectiveWork;
+uint _AstcBlockCountX, _AstcBlockCountY;
+#if defined(SHADER_API_GLES3)
+RWByteAddressBuffer _HdrFastQueue, _HdrSelectiveAlphaQueue;
+RWTexture2D<uint> _BrightTailCounter;
+#endif
+
+[numthreads(1, 1, 1)]
+void ResetStrip(uint3 id : SV_DispatchThreadID)
+{
+    uint lightmap = _HdrMediumStripRoute.Load(int3(0, 0, 0));
+    _SelectiveWork.Store4(0u, uint4(0u, 1u, 1u, 0u));
+    _SelectiveWork.Store(16u, lightmap);
+#if defined(SHADER_API_GLES3)
+    uint2 groups = (uint2(_AstcBlockCountX, _AstcBlockCountY) + 7u) / 8u;
+    _SelectiveWork.Store3(20u, uint3(lightmap != 0u ? groups : 0u, 1u));
+    _SelectiveWork.Store3(32u, uint3(lightmap != 0u ? 0u : groups, 1u));
+    _HdrFastQueue.Store4(0u, uint4(1u, 1u, 1u, 0u));
+    _HdrSelectiveAlphaQueue.Store4(0u, uint4(0u, 1u, 1u, 0u));
+    _BrightTailCounter[uint2(0u, 0u)] = 0u;
+#endif
+}

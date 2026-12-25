@@ -1,0 +1,62 @@
+#pragma only_renderers vulkan gles3
+#pragma kernel EncodeHdrFastQueue ASTC_HDR_VARIANT ASTC_FAST_ONLY ASTC_DUAL_QUEUE_PRIMARY ASTC_DUAL_FIXED_PACK ASTC_DUAL_DIRECT_RANK ASTC_HDR_REUSE_RAW_BOUNDS ASTC_HDR_LNS_HINGES ASTC_HDR_INTEGER_MANTISSA ASTC_HDR_PAIRED_SWEEPS
+#pragma kernel ApplyHdrFastDual ASTC_HDR_VARIANT ASTC_FAST_ONLY ASTC_DUAL_QUEUE_REFINE
+#pragma kernel ResetHdrFastQueue ASTC_HDR_VARIANT ASTC_FAST_ONLY
+
+#define BLOCK_X 4
+#define BLOCK_Y 4
+#define ASTC_THREADS_Y 8
+#define ASTC_CUSTOM_FAST_ENTRY
+#include "../Gpu/Shaders/AstcGpuEntry.hlsl"
+#include "../Gpu/Shaders/AstcGpuHdrFastQueue4x4.hlsl"
+
+Texture2D<uint> _CommandHdrRoute;
+#if !defined(ASTC_DUAL_QUEUE_REFINE)
+RWTexture2D<uint> _HdrFastLocalCount;
+RWTexture2D<uint> _HdrFastLocalQueue;
+#endif
+
+#if defined(ASTC_DUAL_QUEUE_PRIMARY)
+[numthreads(8, 8, 1)]
+void EncodeHdrFastQueue(uint3 id : SV_DispatchThreadID)
+{
+    if (_CommandHdrRoute.Load(int3(0, 0, 0)) == 0u)
+        return;
+    if (id.x >= _AstcBlockCountX || id.y >= _AstcBlockCountY)
+        return;
+
+    g_AstcDualChannel = 0u;
+    uint4 block = AstcEncodeHdrFast4x4(id.xy * 4u);
+    if (g_AstcDualChannel == 0u)
+    {
+        _AstcDestTex[id.xy] = block;
+        return;
+    }
+
+    uint index = id.y * _AstcBlockCountX + id.x;
+    uint slot;
+    InterlockedAdd(_HdrFastLocalCount[uint2(0u, 0u)], 1u, slot);
+    _HdrFastLocalQueue[uint2(slot % _AstcBlockCountX, slot / _AstcBlockCountX)] = index * 4u + g_AstcDualChannel - 1u;
+}
+#elif defined(ASTC_DUAL_QUEUE_REFINE)
+Texture2D<uint> _HdrFastLocalCountInput;
+Texture2D<uint> _HdrFastLocalQueueInput;
+
+[numthreads(64, 1, 1)]
+void ApplyHdrFastDual(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _HdrFastLocalCountInput.Load(int3(0, 0, 0)))
+        return;
+
+    uint entry = _HdrFastLocalQueueInput.Load(int3(id.x % _AstcBlockCountX, id.x / _AstcBlockCountX, 0));
+    uint index = entry >> 2u;
+    uint2 block = uint2(index % _AstcBlockCountX, index / _AstcBlockCountX);
+    _AstcDestTex[block] = AstcReloadAndPackDual(block * 4u, entry & 3u);
+}
+#else
+[numthreads(1, 1, 1)]
+void ResetHdrFastQueue(uint3 id : SV_DispatchThreadID)
+{
+    _HdrFastLocalCount[uint2(0u, 0u)] = 0u;
+}
+#endif

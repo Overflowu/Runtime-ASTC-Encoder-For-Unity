@@ -1,0 +1,484 @@
+#pragma only_renderers vulkan gles3
+#pragma kernel RefineSparseQ32 ASTC_HDR_REFINE_Q32
+#pragma kernel EncodeSparseMetadataQ12 CLASSIFY_ALPHA ASTC_HDR_SPARSE_METADATA ASTC_HDR_LIGHTMAP_Q12
+#define BLOCK_X 4
+#define BLOCK_Y 4
+#define ASTC_THREADS_Y 8
+#define ASTC_HDR_VARIANT
+#define ASTC_FAST_ONLY
+#define ASTC_DIRECT_ENDPOINT_RANK
+#include "../Gpu/Shaders/AstcGpuEntry.hlsl"
+
+Texture2D<uint> _CommandHdrRoute;
+#if defined(ASTC_HDR_SPARSE_METADATA)
+RWTexture2D<uint4> _AstcSparseMetadata;
+#endif
+#if defined(ASTC_HDR_REFINE_Q32)
+Texture2D<uint4> _AstcPrimaryBlocks;
+Texture2D<uint4> _AstcSparseMetadataInput;
+#endif
+
+
+
+struct HdrFit
+{
+    uint2 weights;
+    uint2 endpoints;
+    uint blockMode;
+    uint weightQuant;
+    uint endpointQuant;
+    uint separateChannel;
+    float3 channelError;
+    float3 refitLow;
+    float3 refitHigh;
+};
+
+float3 FetchRgb(uint index)
+{
+    float importance;
+    return AstcFetchWorkingPixel(0, 0, index & 3u, index >> 2u, ASTC_EFF_HDR_RGB, importance).rgb;
+}
+
+HdrFit Evaluate(float3 low, float3 high, uint blockMode, uint weightQuant, uint endpointQuant, uint separateChannel)
+{
+    if (max(low.r, max(low.g, low.b)) > max(high.r, max(high.g, high.b)))
+    {
+        float3 swap = low;
+        low = high;
+        high = swap;
+    }
+    float3 decodedLow, decodedHigh;
+    AstcQuantizeHdrRgbEndpoints(low, high, endpointQuant, decodedLow, decodedHigh);
+    uint2 packedEndpoints = uint2(
+        g_AstcHdrWork[0].x | (g_AstcHdrWork[1].x << 8) | (g_AstcHdrWork[2].x << 16),
+        g_AstcHdrWork[3].x | (g_AstcHdrWork[4].x << 8) | (g_AstcHdrWork[5].x << 16));
+    bool dual = separateChannel < 3u;
+    float3 separate = float3(separateChannel == 0u, separateChannel == 1u, separateChannel == 2u);
+    float3 delta = decodedHigh - decodedLow;
+    float3 direction = delta * (1.0 - separate);
+    direction /= max(dot(direction, direction), 1e-6);
+    float separateDelta = dot(delta, separate);
+    float separateScale = (separateDelta >= 0.0 ? 1.0 : -1.0) / max(abs(separateDelta), 1e-6);
+    uint2 packedWeights = 0u;
+    float3 error = 0.0;
+    float3 sumWeight = 0.0, sumWeightSq = 0.0;
+    float3 sumPixel = 0.0, sumPixelWeight = 0.0;
+    [loop] for (uint i = 0u; i < 16u; ++i)
+    {
+        float3 p = FetchRgb(i);
+        float3 centered = p - decodedLow;
+        uint decodedWeight;
+        uint symbol = AstcQuantizeWeight(saturate(dot(centered, direction)), weightQuant, decodedWeight);
+        float3 t = (float)decodedWeight * (1.0 / 64.0);
+        if (dual)
+        {
+            uint decodedSeparate;
+            uint symbolSeparate = AstcQuantizePow2Weight(saturate(dot(centered, separate) * separateScale), 3u, 2u,
+                decodedSeparate);
+            symbol |= symbolSeparate << 2u;
+            t = lerp(t, (float)decodedSeparate * (1.0 / 64.0), separate);
+        }
+        uint bits = symbol << (4u * (i & 7u));
+        if (i < 8u)
+            packedWeights.x |= bits;
+        else
+            packedWeights.y |= bits;
+        float3 diff = p - floor(lerp(decodedLow, decodedHigh, t) + 0.5);
+        error += diff * diff;
+        sumWeight += t;
+        sumWeightSq += t * t;
+        sumPixel += p;
+        sumPixelWeight += p * t;
+    }
+    float3 det = 16.0 * sumWeightSq - sumWeight * sumWeight;
+    float3 reconstructedDelta = (16.0 * sumPixelWeight - sumPixel * sumWeight) / max(det, 1e-6);
+    float3 reconstructedLow = (sumPixel - reconstructedDelta * sumWeight) * (1.0 / 16.0);
+    HdrFit result;
+    result.weights = packedWeights;
+    result.endpoints = packedEndpoints;
+    result.blockMode = blockMode;
+    result.weightQuant = weightQuant;
+    result.endpointQuant = endpointQuant;
+    result.separateChannel = separateChannel;
+    result.channelError = error;
+    result.refitLow = clamp(lerp(decodedLow, reconstructedLow, float3(det > 1e-6)), 0.0, 65535.0);
+    result.refitHigh = clamp(lerp(decodedHigh, reconstructedLow + reconstructedDelta, float3(det > 1e-6)), 0.0, 65535.0);
+    return result;
+}
+
+void Select(inout HdrFit best, HdrFit candidate)
+{
+    if (dot(candidate.channelError, 1.0) < dot(best.channelError, 1.0))
+        best = candidate;
+}
+
+void AstcHdr4QuantizeQ256(float3 low, float3 high, out float3 decodedLow, out float3 decodedHigh)
+{
+    uint3 directLow = (uint3)min(floor(low * float3(1.0 / 256.0, 1.0 / 256.0, 1.0 / 512.0) + 0.5),
+        float3(255.0, 255.0, 127.0));
+    uint3 directHigh = (uint3)min(floor(high * float3(1.0 / 256.0, 1.0 / 256.0, 1.0 / 512.0) + 0.5),
+        float3(255.0, 255.0, 127.0));
+    decodedLow = (float3)(directLow << uint3(8u, 8u, 9u));
+    decodedHigh = (float3)(directHigh << uint3(8u, 8u, 9u));
+
+    g_AstcHdrWork[0].x = directLow.r;
+    g_AstcHdrWork[1].x = directHigh.r;
+    g_AstcHdrWork[2].x = directLow.g;
+    g_AstcHdrWork[3].x = directHigh.g;
+    g_AstcHdrWork[4].x = directLow.b | 128u;
+    g_AstcHdrWork[5].x = directHigh.b | 128u;
+
+    int3 e0 = (int3)min(floor(low * (1.0 / 16.0) + 0.5), 4095.0);
+    int3 e1 = (int3)min(floor(high * (1.0 / 16.0) + 0.5), 4095.0);
+    if (max(e1.r, max(e1.g, e1.b)) < max(e0.r, max(e0.g, e0.b)))
+        return;
+    uint major = (e1.g >= max(e1.r, e1.b)) ? 1u : (e1.b > max(e1.r, e1.g)) ? 2u : 0u;
+    int3 a = major == 0u ? e0 : major == 1u ? e0.grb : e0.bgr;
+    int3 b = major == 0u ? e1 : major == 1u ? e1.grb : e1.bgr;
+    int base = b.r;
+    int2 colorDelta = base - b.gb;
+    int span = base - a.r;
+    int2 slope = a.r - a.gb - colorDelta;
+
+    [loop] for (uint i = 0u; i < 8u; ++i)
+    {
+        uint mode = 7u - i;
+        uint shift = (mode >> 1u) ^ 3u;
+        uint gbBits = (mode == 1u || mode == 4u) ? 8u : ((mode == 0u || mode == 3u || mode == 6u) ? 7u : 6u);
+        uint spanBits = (mode == 5u) ? 8u : ((mode == 2u || mode == 3u || mode == 6u || mode == 7u) ? 7u : 6u);
+        uint slopeBits = (mode == 0u || mode == 2u) ? 7u : ((mode == 4u || mode == 6u) ? 5u : 6u);
+        int roundOffset = (int)((1u << shift) >> 1u);
+        int baseCode = min((int)((1u << (12u - shift)) - 1u), (base + roundOffset) >> (int)shift);
+        int2 colorCode = (colorDelta + roundOffset) >> (int)shift;
+        int spanCode = (span + roundOffset) >> (int)shift;
+        int2 slopeCode = (slope + roundOffset) >> (int)shift;
+        int slopeLimit = (int)(1u << (slopeBits - 1u));
+        if (any(colorCode < 0) || any(colorCode >= (int)(1u << gbBits)) ||
+            spanCode < 0 || spanCode >= (int)(1u << spanBits) ||
+            any(slopeCode < -slopeLimit) || any(slopeCode >= slopeLimit))
+            continue;
+
+        int3 reconstructedHigh = baseCode - int3(0, colorCode);
+        int3 reconstructedLow = reconstructedHigh - spanCode - int3(0, slopeCode);
+        int stepLns = (int)(16u << shift);
+        float3 candidateLow = (float3)clamp(reconstructedLow * stepLns, 0, 65520);
+        float3 candidateHigh = (float3)clamp(reconstructedHigh * stepLns, 0, 65520);
+        candidateLow = major == 0u ? candidateLow : major == 1u ? candidateLow.grb : candidateLow.bgr;
+        candidateHigh = major == 0u ? candidateHigh : major == 1u ? candidateHigh.grb : candidateHigh.bgr;
+        float3 directErrorLow = decodedLow - low, directErrorHigh = decodedHigh - high;
+        float3 deltaErrorLow = candidateLow - low, deltaErrorHigh = candidateHigh - high;
+        if (dot(deltaErrorLow, deltaErrorLow) + dot(deltaErrorHigh, deltaErrorHigh) <
+            dot(directErrorLow, directErrorLow) + dot(directErrorHigh, directErrorHigh))
+        {
+            uint slopeMask = (1u << slopeBits) - 1u;
+            AstcPackHdrRgbDeltaMode(major, mode, (uint)baseCode, (uint)colorCode.x, (uint)colorCode.y,
+                (uint)spanCode, (uint)slopeCode.x & slopeMask, (uint)slopeCode.y & slopeMask);
+            [unroll] for (uint endpoint = 0u; endpoint < 6u; ++endpoint)
+                g_AstcHdrWork[endpoint].x = g_AstcHdrWork[endpoint].y;
+            decodedLow = candidateLow;
+            decodedHigh = candidateHigh;
+        }
+        break;
+    }
+}
+
+uint4 Pack(HdrFit winner)
+{
+    bool dual = winner.separateChannel < 3u;
+    uint4 result = 0u;
+    if (winner.weightQuant == ASTC_QUANT_12)
+    {
+        [loop] for (uint i = 0u; i < 16u; ++i)
+            AstcSetBiseVal(i, (winner.weights[i >> 3u] >> (4u * (i & 7u))) & 15u);
+        AstcEncodeBise(result, 0u, ASTC_QUANT_12, 16u);
+        result = AstcReverse128(result);
+    }
+    else
+    {
+        result.z = reversebits(winner.weights.y);
+        result.w = reversebits(winner.weights.x);
+    }
+    uint header = winner.blockMode | (ASTC_CEM_HDR_RGB_DIRECT << 13u);
+    if (winner.weightQuant == ASTC_QUANT_12 && winner.endpointQuant == ASTC_QUANT_256)
+    {
+        // Six 8-bit endpoints occupy bits 17 through 64. Retain only weight bits 70 through 127.
+        return uint4(header | ((winner.endpoints.x & 0x7FFFu) << 17u),
+            (winner.endpoints.x >> 15u) | (winner.endpoints.y << 9u),
+            (result.z & 0xFFFFFFC0u) | (winner.endpoints.y >> 23u), result.w);
+    }
+    result.x |= header;
+    if (dual)
+        AstcWriteBits128(result, 62u, 2u, winner.separateChannel);
+    [unroll] for (uint k = 0u; k < 6u; ++k)
+        AstcSetBiseVal(k, (winner.endpoints[k / 3u] >> (8u * (k % 3u))) & 255u);
+    AstcEncodeBise(result, 17u, winner.endpointQuant, 6u);
+    return result;
+}
+
+uint SparseLine(float4 target)
+{
+    // Least-squares inverse of the ASTC 4-to-3 1D infill matrix per line.
+    float a = saturate(dot(target, float4(0.95551601, 0.14234875, -0.14234875, 0.04448399)));
+    float b = saturate(dot(target, float4(-0.22727273, 0.72727273, 0.72727273, -0.22727273)));
+    float c = saturate(dot(target, float4(0.04448399, -0.14234875, 0.14234875, 0.95551601)));
+    uint unused;
+    uint codeA = AstcQuantizePow2Weight(a, 31u, 5u, unused);
+    uint codeB = AstcQuantizePow2Weight(b, 31u, 5u, unused);
+    uint codeC = AstcQuantizePow2Weight(c, 31u, 5u, unused);
+    return codeA | (codeB << 5u) | (codeC << 10u);
+}
+
+uint SparseTexelWeight(uint lineCodes, uint index)
+{
+    uint a = AstcUnquantizePow2Weight(lineCodes & 31u, 5u);
+    uint b = AstcUnquantizePow2Weight((lineCodes >> 5u) & 31u, 5u);
+    uint c = AstcUnquantizePow2Weight((lineCodes >> 10u) & 31u, 5u);
+    if (index == 0u)
+        return a;
+    if (index == 3u)
+        return c;
+    return (11u * b + 5u * (index == 1u ? a : c) + 8u) >> 4u;
+}
+
+uint4 PackSparse(bool vertical, uint4 lines, uint2 endpoints)
+{
+    uint4 packed = 0u;
+    [unroll] for (uint i = 0u; i < 12u; ++i)
+    {
+        uint lineIndex = vertical ? i & 3u : i / 3u;
+        uint code = (lines[lineIndex] >> (5u * (vertical ? i / 4u : i % 3u))) & 31u;
+        AstcWriteBits128(packed, i * 5u, 5u, code);
+    }
+    uint header = (vertical ? 0x233u : 0x3DFu) | (ASTC_CEM_HDR_RGB_DIRECT << 13u);
+    return uint4(header | ((endpoints.x & 0x7FFFu) << 17u),
+        (endpoints.x >> 15u) | (endpoints.y << 9u),
+        (AstcReverseBits32(packed.y) & 0xFFFFFFF0u) | (endpoints.y >> 23u),
+        AstcReverseBits32(packed.x));
+}
+
+uint4 EncodeOpaqueHdr(uint2 blockPosition, bool thorough)
+{
+    uint2 viewportEnd = uint2(_AstcSrcWidth, _AstcSrcHeight) - 1;
+    uint2 basePixel = blockPosition * 4u;
+    float3 first = 0.0;
+#if defined(ASTC_HDR_SPARSE_METADATA)
+    uint2 metadata = blockPosition * uint2(2u, 1u);
+#endif
+#if defined(CLASSIFY_ALPHA)
+    bool hasAlpha = false;
+#endif
+    float3 rawMin = 65504.0, rawMax = 0.0;
+    float4 sum = 0.0, lo = 65535.0, hi = 0.0;
+#if defined(ASTC_HDR_LIGHTMAP_Q12)
+    [loop] for (uint pair = 0u; pair < 8u; ++pair)
+    {
+        uint2 origin = basePixel + uint2((pair & 1u) * 2u, pair >> 1u);
+        float4 a = _AstcSourceTex.Load(int3(min(origin, viewportEnd), _AstcMipLevel));
+        float4 b = _AstcSourceTex.Load(int3(min(origin + uint2(1u, 0u), viewportEnd), _AstcMipLevel));
+        hasAlpha = hasAlpha || !(a.a >= 0.999 && a.a <= 1.001) || !(b.a >= 0.999 && b.a <= 1.001);
+        float3 aRgb = a.rgb > 0.0 ? min(a.rgb, 65504.0) : 0.0;
+        float3 bRgb = b.rgb > 0.0 ? min(b.rgb, 65504.0) : 0.0;
+        if (pair == 0u)
+            first = aRgb;
+        rawMin = min(rawMin, min(aRgb, bRgb));
+        rawMax = max(rawMax, max(aRgb, bRgb));
+        float4 aLns = AstcFloatToLns4(float4(aRgb, 1.0));
+        float4 bLns = AstcFloatToLns4(float4(bRgb, 1.0));
+        g_AstcPackedBlock[pair] = uint4(AstcPackRgba16(aLns), AstcPackRgba16(bLns));
+        sum += aLns;
+        sum += bLns;
+        lo = min(lo, min(aLns, bLns));
+        hi = max(hi, max(aLns, bLns));
+    }
+#else
+    [loop] for (uint i = 0u; i < 16u; ++i)
+    {
+        uint2 position = min(basePixel + uint2(i & 3u, i >> 2u), viewportEnd);
+        float4 sample = _AstcSourceTex.Load(int3(position, _AstcMipLevel));
+        float3 raw = sample.rgb;
+#if defined(CLASSIFY_ALPHA)
+        hasAlpha = hasAlpha || !(sample.a >= 0.999 && sample.a <= 1.001);
+#endif
+        raw = float3(raw.r > 0.0 ? min(raw.r, 65504.0) : 0.0,
+            raw.g > 0.0 ? min(raw.g, 65504.0) : 0.0,
+            raw.b > 0.0 ? min(raw.b, 65504.0) : 0.0);
+        if (i == 0u)
+            first = raw;
+        rawMin = min(rawMin, raw);
+        rawMax = max(rawMax, raw);
+        float4 lns = AstcFloatToLns4(float4(raw, 1.0));
+        uint2 packed = AstcPackRgba16(lns);
+        if ((i & 1u) == 0u)
+            g_AstcPackedBlock[i >> 1u].xy = packed;
+        else
+            g_AstcPackedBlock[i >> 1u].zw = packed;
+        sum += lns;
+        lo = min(lo, lns);
+        hi = max(hi, lns);
+    }
+#endif
+#if defined(CLASSIFY_ALPHA)
+    // A valid opaque ASTC block always has a nonzero low word.
+    if (hasAlpha)
+    {
+#if defined(ASTC_HDR_SPARSE_METADATA)
+        _AstcSparseMetadata[metadata] = 0u;
+#endif
+        return 0u;
+    }
+#endif
+    if (all(rawMax - rawMin <= max(rawMax * 1e-4, 1e-5)))
+    {
+#if defined(ASTC_HDR_SPARSE_METADATA)
+        _AstcSparseMetadata[metadata] = 0u;
+#endif
+        return AstcEncodeVoidExtentHDR(uint4(AstcFloatToHalfU16(first.r), AstcFloatToHalfU16(first.g),
+            AstcFloatToHalfU16(first.b), 0x3C00u));
+    }
+
+    float4 firstLow, firstHigh;
+    AstcFitSubsetEndpoints(0, 0, ASTC_EFF_HDR_RGB, 4u, 0u, 2u, 0u, true,
+        sum * (1.0 / 16.0), lo, hi, firstLow, firstHigh);
+    HdrFit best = Evaluate(firstLow.rgb, firstHigh.rgb, 0x251u, ASTC_QUANT_12, ASTC_QUANT_256, 3u);
+#if !defined(ASTC_HDR_LIGHTMAP_Q12)
+    Select(best, Evaluate(firstLow.rgb, firstHigh.rgb, 0x242u, ASTC_QUANT_16, ASTC_QUANT_192, 3u));
+#endif
+    Select(best, Evaluate(best.refitLow, best.refitHigh, best.blockMode, best.weightQuant, best.endpointQuant,
+        best.separateChannel));
+#if !defined(ASTC_HDR_LIGHTMAP_Q12)
+    if (thorough
+#if defined(TEST_DUAL_MEDIUM)
+        || true
+#endif
+        )
+    {
+        // Plane one is eligible only when its largest residual exceeds approximately one LNS step per texel.
+        float3 channelError = best.channelError;
+        uint channel = channelError.g > channelError.r ? 1u : 0u;
+        channel = channelError.b > channelError[channel] ? 2u : channel;
+        if (channelError[channel] >= 16.0 * 64.0 * 64.0)
+        {
+            float4 dualLow, dualHigh;
+            AstcFitSubsetEndpoints(0, 0, ASTC_EFF_HDR_RGB, channel, 0u, 2u, 0u, true,
+                sum * (1.0 / 16.0), lo, hi, dualLow, dualHigh);
+            HdrFit alternate = Evaluate(dualLow.rgb, dualHigh.rgb, 0x442u, ASTC_QUANT_4, ASTC_QUANT_160, channel);
+            Select(best, alternate);
+            if (best.separateChannel < 3u)
+                Select(best, Evaluate(best.refitLow, best.refitHigh, best.blockMode, best.weightQuant,
+                    best.endpointQuant, best.separateChannel));
+        }
+    }
+#endif
+    float3 span = hi.rgb - lo.rgb;
+    // Try high-resolution sparse weights only within a quarter of an LNS exponent interval.
+    // Keep the existing fit for any tile requiring clamped edge replication.
+    const float sparseSpanLimit = 224.0;
+    bool sparseEligible = max(span.r, max(span.g, span.b)) <= sparseSpanLimit &&
+        all(basePixel + 4u <= uint2(_AstcSrcWidth, _AstcSrcHeight));
+#if defined(ASTC_HDR_SPARSE_METADATA)
+    _AstcSparseMetadata[metadata] = sparseEligible
+        ? uint4(asuint(best.refitLow), asuint(dot(best.channelError, 1.0))) : 0u;
+    if (sparseEligible)
+    {
+        uint tail = (max(span.r, max(span.g, span.b)) <= 96.0 && max(rawMax.r, max(rawMax.g, rawMax.b)) >= 16.0) ? 1u : 0u;
+        _AstcSparseMetadata[metadata + uint2(1u, 0u)] = uint4(asuint(best.refitHigh), tail);
+    }
+#endif
+    return Pack(best);
+}
+
+#if defined(ASTC_HDR_SPARSE_METADATA)
+[numthreads(8, 8, 1)]
+#if defined(ASTC_HDR_LIGHTMAP_Q12)
+void EncodeSparseMetadataQ12(uint3 id : SV_DispatchThreadID)
+#else
+void EncodeSparseMetadataTail(uint3 id : SV_DispatchThreadID)
+#endif
+{
+    if (_CommandHdrRoute.Load(int3(0, 0, 0)) == 0u)
+        return;
+    if (id.x < _AstcBlockCountX && id.y < _AstcBlockCountY)
+        _AstcDestTex[id.xy] = EncodeOpaqueHdr(id.xy, false);
+}
+#endif
+
+#if defined(ASTC_HDR_REFINE_Q32)
+uint4 RefineFromMetadata(uint2 block)
+{
+    uint4 incumbent = _AstcPrimaryBlocks.Load(int3(block, 0));
+    uint2 coord = block * uint2(2u, 1u);
+    uint4 metadata = _AstcSparseMetadataInput.Load(int3(coord, 0));
+    float upper = asfloat(metadata.w) * (1.0 - 1e-5);
+    if (incumbent.x == 0u || upper <= 0.0)
+        return incumbent;
+
+    float3 low = asfloat(metadata.xyz);
+    float3 high = asfloat(_AstcSparseMetadataInput.Load(int3(coord + uint2(1u, 0u), 0)).xyz);
+    if (max(low.r, max(low.g, low.b)) > max(high.r, max(high.g, high.b)))
+    {
+        float3 tmp = low;
+        low = high;
+        high = tmp;
+    }
+
+    float3 decodedLow, decodedHigh;
+    AstcHdr4QuantizeQ256(low, high, decodedLow, decodedHigh);
+    uint2 endpoints = uint2(g_AstcHdrWork[0].x | (g_AstcHdrWork[1].x << 8u) | (g_AstcHdrWork[2].x << 16u),
+        g_AstcHdrWork[3].x | (g_AstcHdrWork[4].x << 8u) | (g_AstcHdrWork[5].x << 16u));
+    float3 delta = decodedHigh - decodedLow;
+    float3 direction = delta / max(dot(delta, delta), 1e-6);
+    // Keep the source working pixels and the projected coordinates for both sparse grids.
+    uint2 pixels[16];
+    float4 target[4];
+    [unroll] for (uint row = 0u; row < 4u; ++row)
+    {
+        [unroll] for (uint col = 0u; col < 4u; ++col)
+        {
+            uint2 position = block * 4u + uint2(col, row);
+            float3 rgb = _AstcSourceTex.Load(int3(position, _AstcMipLevel)).rgb;
+            rgb = float3(rgb.r > 0.0 ? min(rgb.r, 65504.0) : 0.0,
+                rgb.g > 0.0 ? min(rgb.g, 65504.0) : 0.0,
+                rgb.b > 0.0 ? min(rgb.b, 65504.0) : 0.0);
+            uint3 packedLns = (uint3)floor(AstcFloatToLns4(float4(rgb, 1.0)).rgb + 0.5);
+            float3 lns = (float3)packedLns;
+            pixels[4u * row + col] = uint2(packedLns.x | (packedLns.y << 16u), packedLns.z);
+            target[row][col] = saturate(dot(lns - decodedLow, direction));
+        }
+    }
+    uint4 horizontal = uint4(SparseLine(target[0]), SparseLine(target[1]),
+        SparseLine(target[2]), SparseLine(target[3]));
+    uint4 vertical = uint4(
+        SparseLine(float4(target[0].x, target[1].x, target[2].x, target[3].x)),
+        SparseLine(float4(target[0].y, target[1].y, target[2].y, target[3].y)),
+        SparseLine(float4(target[0].z, target[1].z, target[2].z, target[3].z)),
+        SparseLine(float4(target[0].w, target[1].w, target[2].w, target[3].w)));
+    precise float2 error = 0.0;
+    [unroll] for (uint index = 0u; index < 16u; ++index)
+    {
+        uint x = index & 3u, y = index >> 2u;
+        uint verticalWeight = SparseTexelWeight(vertical[x], y);
+        uint horizontalWeight = SparseTexelWeight(horizontal[y], x);
+        uint3 v = ((uint3)decodedLow * (64u - verticalWeight) + (uint3)decodedHigh * verticalWeight + 32u) >> 6u;
+        uint3 h = ((uint3)decodedLow * (64u - horizontalWeight) + (uint3)decodedHigh * horizontalWeight + 32u) >> 6u;
+        uint2 packedLns = pixels[index];
+        float3 sample = float3(packedLns.x & 65535u, packedLns.x >> 16u, packedLns.y);
+        float3 vd = sample - (float3)v;
+        float3 hd = sample - (float3)h;
+        error += float2(dot(vd, vd), dot(hd, hd));
+    }
+    if (error.x < upper && error.x <= error.y)
+        return PackSparse(true, vertical, endpoints);
+    if (error.y < upper)
+        return PackSparse(false, horizontal, endpoints);
+    return incumbent;
+}
+
+[numthreads(8, 8, 1)]
+void RefineSparseQ32(uint3 id : SV_DispatchThreadID)
+{
+    if (_CommandHdrRoute.Load(int3(0, 0, 0)) == 0u)
+        return;
+    if (id.x < _AstcBlockCountX && id.y < _AstcBlockCountY)
+        _AstcDestTex[id.xy] = RefineFromMetadata(id.xy);
+}
+#endif

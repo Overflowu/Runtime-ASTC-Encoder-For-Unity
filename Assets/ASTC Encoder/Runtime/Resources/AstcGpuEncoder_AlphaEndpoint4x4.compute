@@ -1,0 +1,228 @@
+#pragma only_renderers vulkan gles3
+#pragma kernel RelabelAlphaRanks
+#pragma kernel RelabelAlphaRanksRouted ASTC_ALPHA_ENDPOINT_ROUTED
+
+#define BLOCK_X 4
+#define BLOCK_Y 4
+#define ASTC_FIT_SRGB_SOURCE
+#define ASTC_FIT_ALWAYS_SRGB
+
+Texture2D<float4> _AstcSourceTex;
+Texture2D<uint4> _AstcSrcBlockTex;
+RWTexture2D<uint4> _AstcDestTex;
+uint _AstcSrcWidth, _AstcSrcHeight, _AstcMipLevel;
+uint _AstcBlockCountX, _AstcBlockCountY, _AstcMode;
+uint _AstcSrcYOffset;
+#if defined(ASTC_ALPHA_ENDPOINT_ROUTED)
+Texture2D<uint> _ScalarCounterInput;
+static const uint kNaturalThoroughRoute = 5u;
+#endif
+
+#include "../Gpu/Shaders/AstcGpuFit4x4.hlsl"
+
+uint ReadBits(uint4 block, uint start, uint length)
+{
+    uint word = start >> 5u;
+    uint shift = start & 31u;
+    uint value = block[word] >> shift;
+    if (shift + length > 32u)
+        value |= block[word + 1u] << (32u - shift);
+    return value & ((1u << length) - 1u);
+}
+
+uint UnpackCanonicalTrits(uint packed)
+{
+    uint firstThree = packed & 31u;
+    uint fourth = (packed >> 5u) & 3u;
+    uint fifth = packed >> 7u;
+    if ((packed & 28u) == 28u)
+    {
+        firstThree = ((packed >> 5u) << 2u) | (packed & 3u);
+        fourth = 2u;
+        fifth = 2u;
+    }
+    else if (fourth == 3u)
+    {
+        fourth = packed >> 7u;
+        fifth = 2u;
+    }
+
+    uint first = firstThree & 3u;
+    uint second = (firstThree >> 2u) & 3u;
+    uint third = firstThree >> 4u;
+    if (first == 3u)
+    {
+        first = second;
+        second = third;
+        third = 2u;
+    }
+    else if (second == 3u)
+    {
+        second = 2u;
+        third = 2u;
+    }
+    return first | (second << 2u) | (third << 4u) | (fourth << 6u) | (fifth << 8u);
+}
+
+void ReadFiveTritSymbols(uint4 block, uint start, uint bits, out uint4 values, out uint last)
+{
+    uint packed = ReadBits(block, start + bits, 2u);
+    packed |= ReadBits(block, start + 2u * bits + 2u, 2u) << 2u;
+    packed |= ReadBits(block, start + 3u * bits + 4u, 1u) << 4u;
+    packed |= ReadBits(block, start + 4u * bits + 5u, 2u) << 5u;
+    packed |= ReadBits(block, start + 5u * bits + 7u, 1u) << 7u;
+    uint trits = UnpackCanonicalTrits(packed);
+    values = uint4(ReadBits(block, start, bits), ReadBits(block, start + bits + 2u, bits),
+        ReadBits(block, start + 2u * bits + 4u, bits), ReadBits(block, start + 3u * bits + 5u, bits));
+    values |= (((trits >> uint4(0u, 2u, 4u, 6u)) & 3u) << bits);
+    last = ReadBits(block, start + 4u * bits + 7u, bits) | (((trits >> 8u) & 3u) << bits);
+}
+
+uint4 UnquantizeQ48(uint4 code)
+{
+    uint4 group = (code >> 1u) & 7u;
+    uint4 lower = (group * 65u + (code >> 4u) * 22u) >> 2u;
+    return lower ^ ((code & 1u) * 255u);
+}
+
+void ReadQ48Endpoints(uint4 block, out uint4 first, out uint4 last, out uint blueLastCode, out bool direct)
+{
+    uint4 initial;
+    uint fifth;
+    ReadFiveTritSymbols(block, 17u, 4u, initial, fifth);
+    uint packed = ReadBits(block, 49u, 2u) |
+        (ReadBits(block, 55u, 2u) << 2u) | (ReadBits(block, 61u, 1u) << 4u);
+    uint3 tail = uint3(ReadBits(block, 45u, 4u), ReadBits(block, 51u, 4u), ReadBits(block, 57u, 4u));
+    tail |= ((UnpackCanonicalTrits(packed) >> uint3(0u, 2u, 4u)) & 3u) << 4u;
+    first = UnquantizeQ48(uint4(initial.xz, fifth, tail.y));
+    last = UnquantizeQ48(uint4(initial.yw, tail.xz));
+    blueLastCode = tail.x;
+    direct = dot(first.rgb, 1u) <= dot(last.rgb, 1u);
+    if (!direct)
+    {
+        first.rg = (first.rg + first.b) >> 1u;
+        last.rg = (last.rg + last.b) >> 1u;
+        uint4 swap = first;
+        first = last;
+        last = swap;
+    }
+}
+
+uint2 RankedError(int4 pixel, uint4 first, uint4 last, uint rank)
+{
+    uint weight = AstcFitQ16Weight(rank);
+    int4 delta = pixel - (int4)AstcFitDecodeBytes(first * (64u - weight) + last * weight);
+    uint4 squared = (uint4)(delta * delta);
+    return uint2(squared.r + squared.g + squared.b, squared.a);
+}
+
+void TryRank(int4 pixel, uint4 first, uint4 last, uint trial, uint2 incumbentError,
+             inout uint2 bestError, inout uint rank)
+{
+    uint2 candidate = RankedError(pixel, first, last, trial);
+    if (all(candidate <= incumbentError) && candidate.x + candidate.y < bestError.x + bestError.y)
+    {
+        bestError = candidate;
+        rank = trial;
+    }
+}
+
+uint Q48Rank(uint alpha)
+{
+    bool upper = alpha >= 128u;
+    uint lower = upper ? 255u - alpha : alpha;
+    uint rank = min((lower * 23u + 62u) / 124u, 23u);
+    return upper ? 47u - rank : rank;
+}
+
+uint Q48Code(uint rank)
+{
+    uint upper = uint(rank >= 24u);
+    uint folded = upper != 0u ? 47u - rank : rank;
+    uint group = folded / 3u;
+    return ((folded - group * 3u) << 4u) | (group << 1u) | upper;
+}
+
+uint4 ReplaceQ48Alpha(uint4 block, uint blueLast, uint first, uint last)
+{
+    uint packed = AstcPack5Trits(blueLast >> 4u, first >> 4u, last >> 4u, 0u, 0u);
+    uint bits = (blueLast & 15u) | ((packed & 3u) << 4u)
+        | ((first & 15u) << 6u) | (((packed >> 2u) & 3u) << 10u)
+        | ((last & 15u) << 12u) | (((packed >> 4u) & 1u) << 16u);
+    block.y = (block.y & ~(0x1FFFFu << 13u)) | (bits << 13u);
+    return block;
+}
+
+[numthreads(8, 8, 1)]
+#if defined(ASTC_ALPHA_ENDPOINT_ROUTED)
+void RelabelAlphaRanksRouted(uint2 block : SV_DispatchThreadID)
+#else
+void RelabelAlphaRanks(uint2 block : SV_DispatchThreadID)
+#endif
+{
+    if (any(block >= uint2(_AstcBlockCountX, _AstcBlockCountY)))
+        return;
+    uint4 incumbent = _AstcSrcBlockTex.Load(int3(block, 0));
+    uint2 origin = block * 4u;
+    if (any(origin + 3u >= uint2(_AstcSrcWidth, _AstcSrcHeight)))
+    {
+        _AstcDestTex[block] = incumbent;
+        return;
+    }
+#if defined(ASTC_ALPHA_ENDPOINT_ROUTED)
+    if (_ScalarCounterInput.Load(int3(1, 0, 0)) == kNaturalThoroughRoute)
+    {
+        _AstcDestTex[block] = incumbent;
+        return;
+    }
+#endif
+    // Refine complete Q16 CEM 12 blocks against their 16 source texels.
+    if ((incumbent.x & 0x1FFFFu) == 0x18242u)
+    {
+        uint4 first, last;
+        uint blueLast;
+        bool direct;
+        ReadQ48Endpoints(incumbent, first, last, blueLast, direct);
+        uint lo = Q48Rank(first.a), hi = Q48Rank(last.a);
+        uint4 loCode = uint4(Q48Code(max(lo, 1u) - 1u), Q48Code(min(lo + 1u, 47u)), Q48Code(lo), Q48Code(lo));
+        uint4 hiCode = uint4(Q48Code(hi), Q48Code(hi), Q48Code(max(hi, 1u) - 1u), Q48Code(min(hi + 1u, 47u)));
+        uint4 loAlpha = UnquantizeQ48(loCode);
+        uint4 hiAlpha = UnquantizeQ48(hiCode);
+        uint4 endpointError = 0u;
+        uint incumbentAlphaError = 0u;
+        uint2 ranks = uint2(reversebits(incumbent.w), reversebits(incumbent.z));
+        origin.y += _AstcSrcYOffset;
+        [unroll] for (uint i = 0u; i < 16u; ++i)
+        {
+            uint2 pos = origin + uint2(i & 3u, i >> 2u);
+            int4 pixel = (int4)AstcFitSourceToBytes(saturate(_AstcSourceTex.Load(int3(pos, _AstcMipLevel))));
+            uint shift = 4u * (i & 7u);
+            uint old = (ranks[i >> 3u] >> shift) & 15u;
+            uint rank = old;
+            uint2 oldError = RankedError(pixel, first, last, old);
+            uint2 bestError = oldError;
+            TryRank(pixel, first, last, max(old, 1u) - 1u, oldError, bestError, rank);
+            TryRank(pixel, first, last, min(old + 1u, 15u), oldError, bestError, rank);
+            ranks[i >> 3u] ^= (rank ^ old) << shift;
+            uint weight = AstcFitQ16Weight(rank);
+            uint4 decoded = AstcFitDecodeBytes(loAlpha * (64u - weight) + hiAlpha * weight);
+            int4 error = pixel.a - (int4)decoded;
+            endpointError += (uint4)(error * error);
+            incumbentAlphaError += bestError.y;
+        }
+        incumbent.zw = uint2(reversebits(ranks.y), reversebits(ranks.x));
+        uint best = incumbentAlphaError;
+        uint choice = 4u;
+        [unroll] for (uint candidate = 0u; candidate < 4u; ++candidate)
+        {
+            if (endpointError[candidate] < best)
+            {
+                best = endpointError[candidate];
+                choice = candidate;
+            }
+        }
+        if (direct && choice < 4u)
+            incumbent = ReplaceQ48Alpha(incumbent, blueLast, loCode[choice], hiCode[choice]);
+    }
+    _AstcDestTex[block] = incumbent;
+}

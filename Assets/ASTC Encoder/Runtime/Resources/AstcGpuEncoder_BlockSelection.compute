@@ -1,0 +1,64 @@
+#pragma kernel InitializeWinner ASTC_INITIALIZE_WINNER
+#pragma kernel ImproveWinner
+
+Texture2D<float4> _Input;
+Texture2D<float4> _Decoded;
+Texture2D<uint4> _Candidate;
+RWTexture2D<uint4> _Best;
+RWTexture2D<uint> _Error;
+
+uint _Width, _Height, _BlockWidth, _BlockHeight;
+uint _SourceMip, _DestinationMip, _DestinationX, _DestinationY;
+
+void ScoreBlock(uint2 block)
+{
+    uint2 origin = block * uint2(_BlockWidth, _BlockHeight);
+    if (origin.x >= _Width || origin.y >= _Height)
+        return;
+
+    // Adjacent R32_UINT elements allow image load/store on OpenGL ES 3.1.
+    uint2 rgbAddress = uint2(2u * block.x, block.y);
+    uint2 alphaAddress = rgbAddress + uint2(1u, 0u);
+#if !defined(ASTC_INITIALIZE_WINNER)
+    uint previousRgb = _Error[rgbAddress];
+    uint previousAlpha = _Error[alphaAddress];
+    if ((previousRgb | previousAlpha) == 0u)
+        return;
+#endif
+
+    uint2 end = min(origin + uint2(_BlockWidth, _BlockHeight), uint2(_Width, _Height));
+    uint2 decodedOffset = uint2(_DestinationX, _DestinationY);
+    uint rgb = 0u, alpha = 0u;
+    [loop] for (uint y = origin.y; y < end.y; ++y)
+    {
+        [loop] for (uint x = origin.x; x < end.x; ++x)
+        {
+            uint2 p = uint2(x, y);
+            int4 source = (int4)floor(_Input.Load(int3(p, _SourceMip)) * 255.0 + 0.5);
+            int4 decoded = (int4)floor(_Decoded.Load(int3(p + decodedOffset, _DestinationMip)) * 255.0 + 0.5);
+            int4 delta = decoded - source;
+            uint4 squared = (uint4)(delta * delta);
+            rgb += squared.r + squared.g + squared.b;
+            alpha += squared.a;
+        }
+#if !defined(ASTC_INITIALIZE_WINNER)
+        // Remaining texels can only add error. Equal final scores keep the earlier tier.
+        if (rgb > previousRgb || alpha > previousAlpha)
+            return;
+#endif
+    }
+#if !defined(ASTC_INITIALIZE_WINNER)
+    if (rgb == previousRgb && alpha == previousAlpha)
+        return;
+#endif
+
+    _Best[block] = _Candidate.Load(int3(block, 0));
+    _Error[rgbAddress] = rgb;
+    _Error[alphaAddress] = alpha;
+}
+
+[numthreads(8, 8, 1)]
+void InitializeWinner(uint3 id : SV_DispatchThreadID) { ScoreBlock(id.xy); }
+
+[numthreads(8, 8, 1)]
+void ImproveWinner(uint3 id : SV_DispatchThreadID) { ScoreBlock(id.xy); }

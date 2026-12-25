@@ -1,0 +1,365 @@
+#pragma kernel SixMipEncode1To4_Rgba_Srgb   F6_MIP_ENC_BIG=1 ASTC6_RGBA=1 ASTC6_SRGB=1
+#pragma kernel SixMipEncode1To4_Rgba_Lin    F6_MIP_ENC_BIG=1 ASTC6_RGBA=1
+#pragma kernel SixMipEncode1To4_Rgba_Srgb_Tail F6_MIP_ENC_BIG=1 ASTC6_RGBA=1 ASTC6_SRGB=1 SIX_MIP_TAIL=1
+#pragma kernel SixMipEncode1To4_Rgba_Lin_Tail  F6_MIP_ENC_BIG=1 ASTC6_RGBA=1 SIX_MIP_TAIL=1
+#pragma kernel SixMipEncode1To4_Norm        F6_MIP_ENC_BIG=1 ASTC6_NORM=1
+#pragma kernel SixMipEncode1To4_Norm_Tail   F6_MIP_ENC_BIG=1 ASTC6_NORM=1 SIX_MIP_TAIL=1
+#pragma kernel SixMipEncode5To10_Rgba       F6_MIP_ENC_SMALL=1 ASTC6_RGBA=1
+#pragma kernel SixMipEncode5To10_Rgba_Tail  F6_MIP_ENC_SMALL=1 ASTC6_RGBA=1 SIX_MIP_TAIL=1
+#pragma kernel SixMipEncode5To10_Norm       F6_MIP_ENC_SMALL=1 ASTC6_NORM=1
+#pragma kernel SixMipEncode5To10_Norm_Tail  F6_MIP_ENC_SMALL=1 ASTC6_NORM=1 SIX_MIP_TAIL=1
+
+#include "../Gpu/Shaders/AstcGpuSixTile.hlsl"
+
+#if defined(F6_MIP_ENC_BIG) || defined(F6_MIP_ENC_SMALL)
+#if defined(SIX_MIP_TAIL)
+RWTexture2D<uint4> _SixMipBlockAtlas;
+RWStructuredBuffer<uint4> _SixMipTailBlocks;
+#else
+#if defined(F6_MIP_ENC_BIG)
+RWTexture2D<uint4> _SixMipBlk1;
+RWTexture2D<uint4> _SixMipBlk2;
+RWTexture2D<uint4> _SixMipBlk3;
+RWTexture2D<uint4> _SixMipBlk4;
+#endif
+#if defined(F6_MIP_ENC_SMALL)
+RWTexture2D<uint4> _SixMipBlk5;
+RWTexture2D<uint4> _SixMipBlk6;
+RWTexture2D<uint4> _SixMipBlk7;
+RWTexture2D<uint4> _SixMipBlk8;
+RWTexture2D<uint4> _SixMipBlk9;
+RWTexture2D<uint4> _SixMipBlk10;
+#endif
+#endif
+
+uint4 EncodeQuick3x3From4(uint p00, uint p10, uint p01, uint p11)
+{
+    uint4 res = 0u;
+#if defined(ASTC6_NORM)
+    uint2 u0 = UnpackU2Bytes(p00), u1 = UnpackU2Bytes(p10), u2 = UnpackU2Bytes(p01), u3 = UnpackU2Bytes(p11);
+    uint2 minLA = min(min(u0, u1), min(u2, u3));
+    uint2 maxLA = max(max(u0, u1), max(u2, u3));
+    if (all(minLA == maxLA))
+    {
+        res = AstcEncodeVoidExtentLDR(uint4(minLA.x, minLA.x, minLA.x, minLA.y) * 257u);
+    }
+    else
+    {
+        float2 f0 = (float2)minLA, f1 = (float2)maxLA;
+        float2 inv = float2((f1.x > f0.x) ? (1.0 / (f1.x - f0.x)) : 0.0, (f1.y > f0.y) ? (1.0 / (f1.y - f0.y)) : 0.0);
+        uint2 a00 = min((uint2)(saturate(((float2)u0 - f0) * inv) * 7.0 + 0.5), 7u);
+        uint2 a10 = min((uint2)(saturate(((float2)u1 - f0) * inv) * 7.0 + 0.5), 7u);
+        uint2 a01 = min((uint2)(saturate(((float2)u2 - f0) * inv) * 7.0 + 0.5), 7u);
+        uint2 a11 = min((uint2)(saturate(((float2)u3 - f0) * inv) * 7.0 + 0.5), 7u);
+        uint2 a0m = (a00 + a10 + 1u) >> 1u;
+        uint2 am0 = (a00 + a01 + 1u) >> 1u;
+        uint2 amm = (a00 + a10 + a01 + a11 + 2u) >> 2u;
+        uint2 am1 = (a10 + a11 + 1u) >> 1u;
+        uint2 a1m = (a01 + a11 + 1u) >> 1u;
+        uint3 pr0 = uint3(
+            a00.x | (a0m.x << 3u) | (a10.x << 6u) | (am0.x << 9u) | (amm.x << 12u) | (am1.x << 15u) | (a01.x << 18u) | (a1m.x << 21u) | (a11.x << 24u),
+            0u, 0u);
+        uint3 pr1 = uint3(
+            a00.y | (a0m.y << 3u) | (a10.y << 6u) | (am0.y << 9u) | (amm.y << 12u) | (am1.y << 15u) | (a01.y << 18u) | (a1m.y << 21u) | (a11.y << 24u),
+            0u, 0u);
+        uint4 dep0 = 0u; uint2 dep1 = 0u, du0, du1;
+        QuantNormPow2_6(f0, f1, 8u, 0u, dep0, dep1, du0, du1);
+        uint4 hdr = uint4(0x5bfu | (4u << 13u), 0u, 0u, 0u);
+        PackEpPow2_6(hdr, 17u, 8u, 4u, dep0, dep1);
+        uint4 ws; uint wBits;
+        PackW_DualPow2_6(pr0, pr1, 3u, 9u, 3u, 0u, 0u, ws, wBits);
+        AstcWriteBits128(hdr, 126u - wBits, 2u, 3u);
+        res = hdr | AstcReverse128(ws);
+    }
+#else
+    uint4 u0 = UnpackU4Bytes(p00), u1 = UnpackU4Bytes(p10), u2 = UnpackU4Bytes(p01), u3 = UnpackU4Bytes(p11);
+    uint4 minC = min(min(u0, u1), min(u2, u3));
+    uint4 maxC = max(max(u0, u1), max(u2, u3));
+    if (all(minC == maxC))
+    {
+        res = AstcEncodeVoidExtentLDR(minC * 257u);
+    }
+    else
+    {
+        bool isAlpha = (minC.a < 255u);
+        float4 mask = isAlpha ? float4(1, 1, 1, 1) : float4(1, 1, 1, 0);
+        float4 e0 = (float4)minC;
+        float4 e1 = (float4)maxC;
+        if (!isAlpha) { e0.a = 255.0; e1.a = 255.0; }
+        float4 dv = (e1 - e0) * mask, prj = dv / max(dot(dv, dv), 1e-6);
+        uint w00 = min((uint)(saturate(dot(((float4)u0 - e0) * mask, prj)) * 7.0 + 0.5), 7u);
+        uint w10 = min((uint)(saturate(dot(((float4)u1 - e0) * mask, prj)) * 7.0 + 0.5), 7u);
+        uint w01 = min((uint)(saturate(dot(((float4)u2 - e0) * mask, prj)) * 7.0 + 0.5), 7u);
+        uint w11 = min((uint)(saturate(dot(((float4)u3 - e0) * mask, prj)) * 7.0 + 0.5), 7u);
+        uint w0m = (w00 + w10 + 1u) >> 1u;
+        uint wm0 = (w00 + w01 + 1u) >> 1u;
+        uint wmm = (w00 + w10 + w01 + w11 + 2u) >> 2u;
+        uint wm1 = (w10 + w11 + 1u) >> 1u;
+        uint w1m = (w01 + w11 + 1u) >> 1u;
+        uint3 pr = uint3(
+            w00 | (w0m << 3u) | (w10 << 6u) | (wm0 << 9u) | (wmm << 12u) | (wm1 << 15u) | (w01 << 18u) | (w1m << 21u) | (w11 << 24u),
+            0u, 0u);
+        uint4 ep0 = 0u; uint2 ep1 = 0u; uint fl = 0u;
+        if (isAlpha)
+        {
+            uint4 qu0, qu1;
+            QuantRgbaPow2_6(e0, e1, 8u, 0u, ep0, ep1, qu0, qu1, fl);
+            res = Finalize1P_Pow2_6(0x1bfu, 12u, 8u, 8u, ep0, ep1, pr, 27u, fl);
+        }
+        else
+        {
+            uint3 qu0, qu1;
+            QuantRgbPow2_6(e0.rgb, e1.rgb, 8u, 0u, ep0, ep1, qu0, qu1, fl);
+            res = Finalize1P_Pow2_6(0x1bfu, 8u, 8u, 6u, ep0, ep1, pr, 27u, fl);
+        }
+    }
+#endif
+    return res;
+}
+
+void WriteMipBlock6(uint mip, uint2 tile, uint4 blk)
+{
+#if defined(SIX_MIP_TAIL)
+    uint fullCols = (mip == 1u) ? 85u : ((mip == 2u) ? 42u : ((mip == 3u) ? 21u : ((mip == 4u) ? 10u : ((mip == 5u) ? 5u : ((mip == 6u) ? 2u : ((mip == 7u) ? 1u : 0u))))));
+    uint fullRows = fullCols;
+    uint2 atlasOrg = (mip == 1u) ? uint2(0u, 0u) : ((mip == 2u) ? uint2(0u, 86u) : ((mip == 3u) ? uint2(43u, 86u) : ((mip == 4u) ? uint2(65u, 86u)
+                   : ((mip == 5u) ? uint2(65u, 97u) : ((mip == 6u) ? uint2(65u, 103u) : ((mip == 7u) ? uint2(65u, 106u) : uint2(65u, 100u + mip)))))));
+    bool isEdge = (tile.x >= fullCols || tile.y >= fullRows);
+    if (!isEdge)
+    {
+        _SixMipBlockAtlas[atlasOrg + tile] = blk;
+    }
+    else
+    {
+        uint mipOff = (mip == 1u) ? 341u : ((mip == 2u) ? 512u : ((mip == 3u) ? 597u : ((mip == 4u) ? 640u
+                    : ((mip == 5u) ? 661u : ((mip == 6u) ? 672u : ((mip == 7u) ? 677u : (672u + mip)))))));
+        uint edgeIdx = (tile.x == fullCols && tile.y < fullRows) ? tile.y : ((tile.y == fullRows && tile.x < fullCols) ? (fullRows + tile.x) : (fullRows + fullCols));
+        _SixMipTailBlocks[mipOff + edgeIdx] = blk;
+    }
+#elif defined(F6_MIP_ENC_BIG)
+    if (mip == 1u)      _SixMipBlk1[tile] = blk;
+    else if (mip == 2u) _SixMipBlk2[tile] = blk;
+    else if (mip == 3u) _SixMipBlk3[tile] = blk;
+    else                _SixMipBlk4[tile] = blk;
+#else
+    if (mip == 5u)      _SixMipBlk5[tile] = blk;
+    else if (mip == 6u) _SixMipBlk6[tile] = blk;
+    else if (mip == 7u) _SixMipBlk7[tile] = blk;
+    else if (mip == 8u) _SixMipBlk8[tile] = blk;
+    else if (mip == 9u) _SixMipBlk9[tile] = blk;
+    else                _SixMipBlk10[tile] = blk;
+#endif
+}
+#endif
+
+#if defined(F6_MIP_ENC_BIG)
+uint SampleMipPx6(uint x, uint y, float scale)
+{
+    float2 uv = (float2(x, y) * scale + 0.5 * scale) * (1.0 / 1024.0);
+#if defined(ASTC6_NORM)
+    float2 rg = saturate(_AstcSourceTex.SampleLevel(sampler_LinearClamp, uv, 0.0).rg);
+    uint2 rgi = (uint2)floor(rg * 255.0 + 0.5);
+    return (rgi.x & 255u) | ((rgi.y & 255u) << 8u) | (255u << 24u);
+#else
+    float4 c = saturate(_AstcSourceTex.SampleLevel(sampler_LinearClamp, uv, 0.0));
+#if defined(ASTC6_SRGB)
+    uint3 rgb = (uint3)floor(sqrt(c.rgb) * 255.0 + 0.5);
+#else
+    uint3 rgb = (uint3)floor(c.rgb * 255.0 + 0.5);
+#endif
+    uint a = (uint)floor(c.a * 255.0 + 0.5);
+    return (rgb.r & 255u) | ((rgb.g & 255u) << 8u) | ((rgb.b & 255u) << 16u) | ((a & 255u) << 24u);
+#endif
+}
+
+void SixMipEncode1To4_Impl(uint3 id, uint lane)
+{
+    if (id.x >= 86u || id.y >= 129u) return;
+
+    uint mip = 0u;
+    uint2 tile = 0u;
+    uint mipSide = 0u;
+    float scale = 2.0;
+    if (id.y < 86u)
+    {
+        mip = 1u; tile = id.xy; mipSide = 512u; scale = 2.0;
+    }
+    else if (id.x < 43u)
+    {
+        mip = 2u; tile = uint2(id.x, id.y - 86u); mipSide = 256u; scale = 4.0;
+    }
+    else if (id.x < 65u && id.y < 108u)
+    {
+        mip = 3u; tile = uint2(id.x - 43u, id.y - 86u); mipSide = 128u; scale = 8.0;
+    }
+    else if (id.x >= 65u && id.x < 76u && id.y < 97u)
+    {
+        mip = 4u; tile = uint2(id.x - 65u, id.y - 86u); mipSide = 64u; scale = 16.0;
+    }
+    else
+    {
+        return;
+    }
+
+    uint2 origin = tile * 6u;
+    uint lastS = mipSide - 1u;
+    uint x0 = min(origin.x + 1u, lastS), x1 = min(origin.x + 4u, lastS);
+    uint y0 = min(origin.y + 1u, lastS), y1 = min(origin.y + 4u, lastS);
+    uint p00 = SampleMipPx6(x0, y0, scale);
+    uint p10 = SampleMipPx6(x1, y0, scale);
+    uint p01 = SampleMipPx6(x0, y1, scale);
+    uint p11 = SampleMipPx6(x1, y1, scale);
+    WriteMipBlock6(mip, tile, EncodeQuick3x3From4(p00, p10, p01, p11));
+}
+#if defined(ASTC6_NORM)
+    #if defined(SIX_MIP_TAIL)
+    [numthreads(8, 8, 1)]
+    void SixMipEncode1To4_Norm_Tail(uint3 id : SV_DispatchThreadID, uint l : SV_GroupIndex) { SixMipEncode1To4_Impl(id, l); }
+    #else
+    [numthreads(8, 8, 1)]
+    void SixMipEncode1To4_Norm(uint3 id : SV_DispatchThreadID, uint l : SV_GroupIndex)      { SixMipEncode1To4_Impl(id, l); }
+    #endif
+#elif defined(ASTC6_SRGB)
+    #if defined(SIX_MIP_TAIL)
+    [numthreads(8, 8, 1)]
+    void SixMipEncode1To4_Rgba_Srgb_Tail(uint3 id : SV_DispatchThreadID, uint l : SV_GroupIndex) { SixMipEncode1To4_Impl(id, l); }
+    #else
+    [numthreads(8, 8, 1)]
+    void SixMipEncode1To4_Rgba_Srgb(uint3 id : SV_DispatchThreadID, uint l : SV_GroupIndex)      { SixMipEncode1To4_Impl(id, l); }
+    #endif
+#else
+    #if defined(SIX_MIP_TAIL)
+    [numthreads(8, 8, 1)]
+    void SixMipEncode1To4_Rgba_Lin_Tail(uint3 id : SV_DispatchThreadID, uint l : SV_GroupIndex) { SixMipEncode1To4_Impl(id, l); }
+    #else
+    [numthreads(8, 8, 1)]
+    void SixMipEncode1To4_Rgba_Lin(uint3 id : SV_DispatchThreadID, uint l : SV_GroupIndex)      { SixMipEncode1To4_Impl(id, l); }
+    #endif
+#endif
+#endif
+
+#if defined(F6_MIP_ENC_SMALL)
+groupshared uint gsMipPx[1365]; // Mip5(32*32=1024) + Mip6(256) + Mip7(64) + Mip8(16) + Mip9(4) + Mip10(1)
+
+uint ReduceSmallPx(uint a, uint b, uint c, uint d)
+{
+    uint4 va = uint4(a & 255u, (a >> 8u) & 255u, (a >> 16u) & 255u, a >> 24u);
+    uint4 vb = uint4(b & 255u, (b >> 8u) & 255u, (b >> 16u) & 255u, b >> 24u);
+    uint4 vc = uint4(c & 255u, (c >> 8u) & 255u, (c >> 16u) & 255u, c >> 24u);
+    uint4 vd = uint4(d & 255u, (d >> 8u) & 255u, (d >> 16u) & 255u, d >> 24u);
+#if defined(ASTC6_NORM)
+    float2 n0 = (float2)va.xy * (2.0 / 255.0) - 1.0, n1 = (float2)vb.xy * (2.0 / 255.0) - 1.0;
+    float2 n2 = (float2)vc.xy * (2.0 / 255.0) - 1.0, n3 = (float2)vd.xy * (2.0 / 255.0) - 1.0;
+    float3 s = float3(n0, sqrt(saturate(1.0 - dot(n0, n0))))
+             + float3(n1, sqrt(saturate(1.0 - dot(n1, n1))))
+             + float3(n2, sqrt(saturate(1.0 - dot(n2, n2))))
+             + float3(n3, sqrt(saturate(1.0 - dot(n3, n3))));
+    float l = length(s);
+    float2 xy = (l > 1e-5) ? saturate((s.xy / l) * 0.5 + 0.5) : float2(0.5, 0.5);
+    uint2 rgi = (uint2)floor(xy * 255.0 + 0.5);
+    return rgi.x | (rgi.y << 8u) | (255u << 24u);
+#else
+    uint4 avg = (va + vb + vc + vd + 2u) >> 2u;
+    return avg.r | (avg.g << 8u) | (avg.b << 16u) | (avg.a << 24u);
+#endif
+}
+
+void SixMipEncode5To10_Impl(uint lane)
+{
+    for (uint i = lane; i < 1024u; i += 64u)
+    {
+        uint2 xy = uint2(i & 31u, i >> 5u);
+        float2 uv = (float2(xy) * 32.0 + 16.0) * (1.0 / 1024.0);
+#if defined(ASTC6_NORM)
+        float2 rg = saturate(_AstcSourceTex.SampleLevel(sampler_LinearClamp, uv, 0.0).rg);
+        uint2 rgi = (uint2)floor(rg * 255.0 + 0.5);
+        gsMipPx[i] = (rgi.x & 255u) | ((rgi.y & 255u) << 8u) | (255u << 24u);
+#else
+        float4 c = saturate(_AstcSourceTex.SampleLevel(sampler_LinearClamp, uv, 0.0));
+        float3 rgbF = c.rgb;
+        if (_AstcPassParam != 0u)
+        {
+            float3 nl = 1.055 * pow(max(rgbF, 1e-8), 5.0 / 12.0) - 0.055;
+            rgbF = saturate((rgbF <= 0.0031308) ? (rgbF * 12.92) : nl);
+        }
+        uint3 rgb = (uint3)floor(rgbF * 255.0 + 0.5);
+        uint a = (uint)floor(c.a * 255.0 + 0.5);
+        gsMipPx[i] = (rgb.r & 255u) | ((rgb.g & 255u) << 8u) | ((rgb.b & 255u) << 16u) | ((a & 255u) << 24u);
+#endif
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // Mip6 (16x16=256), Mip7 (8x8=64), Mip8 (4x4=16), Mip9 (2x2=4), Mip10 (1x1=1)
+    for (uint k6 = lane; k6 < 256u; k6 += 64u)
+    {
+        uint2 xy = uint2(k6 & 15u, k6 >> 4u);
+        uint si = (xy.y * 2u) * 32u + (xy.x * 2u);
+        gsMipPx[1024u + k6] = ReduceSmallPx(gsMipPx[si], gsMipPx[si + 1u], gsMipPx[si + 32u], gsMipPx[si + 33u]);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (lane < 64u)
+    {
+        uint2 xy = uint2(lane & 7u, lane >> 3u);
+        uint si = 1024u + (xy.y * 2u) * 16u + (xy.x * 2u);
+        gsMipPx[1280u + lane] = ReduceSmallPx(gsMipPx[si], gsMipPx[si + 1u], gsMipPx[si + 16u], gsMipPx[si + 17u]);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (lane < 16u)
+    {
+        uint2 xy = uint2(lane & 3u, lane >> 2u);
+        uint si = 1280u + (xy.y * 2u) * 8u + (xy.x * 2u);
+        gsMipPx[1344u + lane] = ReduceSmallPx(gsMipPx[si], gsMipPx[si + 1u], gsMipPx[si + 8u], gsMipPx[si + 9u]);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (lane < 4u)
+    {
+        uint2 xy = uint2(lane & 1u, lane >> 1u);
+        uint si = 1344u + (xy.y * 2u) * 4u + (xy.x * 2u);
+        gsMipPx[1360u + lane] = ReduceSmallPx(gsMipPx[si], gsMipPx[si + 1u], gsMipPx[si + 4u], gsMipPx[si + 5u]);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (lane == 0u)
+    {
+        gsMipPx[1364u] = ReduceSmallPx(gsMipPx[1360u], gsMipPx[1361u], gsMipPx[1362u], gsMipPx[1363u]);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (lane >= 52u) return;
+    uint mip = (lane < 36u) ? 5u : ((lane < 45u) ? 6u : ((lane < 49u) ? 7u : (8u + (lane - 49u))));
+    uint cols = (mip == 5u) ? 6u : ((mip == 6u) ? 3u : ((mip == 7u) ? 2u : 1u));
+    uint prevBlks = (mip == 5u) ? 0u : ((mip == 6u) ? 36u : ((mip == 7u) ? 45u : (49u + (mip - 8u))));
+    uint localIdx = lane - prevBlks;
+    uint2 tile = uint2(localIdx % cols, localIdx / cols);
+    uint mipSide = 32u >> (mip - 5u);
+    uint pxBase = (mip == 5u) ? 0u : ((mip == 6u) ? 1024u : ((mip == 7u) ? 1280u : ((mip == 8u) ? 1344u : ((mip == 9u) ? 1360u : 1364u))));
+
+    uint2 origin = tile * 6u;
+    uint lastS = mipSide - 1u;
+    uint x0 = min(origin.x + 1u, lastS), x1 = min(origin.x + 4u, lastS);
+    uint y0 = min(origin.y + 1u, lastS), y1 = min(origin.y + 4u, lastS);
+    uint p00 = gsMipPx[pxBase + y0 * mipSide + x0], p10 = gsMipPx[pxBase + y0 * mipSide + x1];
+    uint p01 = gsMipPx[pxBase + y1 * mipSide + x0], p11 = gsMipPx[pxBase + y1 * mipSide + x1];
+    WriteMipBlock6(mip, tile, EncodeQuick3x3From4(p00, p10, p01, p11));
+}
+#if defined(ASTC6_NORM)
+    #if defined(SIX_MIP_TAIL)
+    [numthreads(64, 1, 1)]
+    void SixMipEncode5To10_Norm_Tail(uint lane : SV_GroupIndex) { SixMipEncode5To10_Impl(lane); }
+    #else
+    [numthreads(64, 1, 1)]
+    void SixMipEncode5To10_Norm(uint lane : SV_GroupIndex)      { SixMipEncode5To10_Impl(lane); }
+    #endif
+#else
+    #if defined(SIX_MIP_TAIL)
+    [numthreads(64, 1, 1)]
+    void SixMipEncode5To10_Rgba_Tail(uint lane : SV_GroupIndex) { SixMipEncode5To10_Impl(lane); }
+    #else
+    [numthreads(64, 1, 1)]
+    void SixMipEncode5To10_Rgba(uint lane : SV_GroupIndex)      { SixMipEncode5To10_Impl(lane); }
+    #endif
+#endif
+#endif

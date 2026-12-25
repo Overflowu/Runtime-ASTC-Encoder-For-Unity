@@ -1,0 +1,585 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="从数百轮 ASTC 真机测试中整理的48项优化经验，覆盖解码评分、BISE、GPU内核、稀疏调度、Mip链、原生交付与异步资源生命周期。">
+<title>几百轮真机测试之后 · Unity 运行时 ASTC 优化复盘</title><style>
+:root{--paper:#f7f6f2;--ink:#18303f;--muted:#5e6c72;--line:#d9deda;--accent:#a34c35;--green:#446e66;--white:#fff;--mono:Consolas,"Cascadia Code",monospace}
+*{box-sizing:border-box}html{scroll-behavior:smooth;scroll-padding-top:72px}body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.95 "Microsoft YaHei","PingFang SC",system-ui,sans-serif}a{color:var(--accent);text-underline-offset:4px}a:hover{color:#6c3023}a:focus-visible,button:focus-visible,summary:focus-visible{outline:3px solid var(--green);outline-offset:4px}.skip{position:absolute;left:16px;top:-100px;background:white;padding:10px;z-index:10}.skip:focus{top:10px}.topbar{height:56px;border-bottom:1px solid var(--line);background:rgba(247,246,242,.96);position:sticky;top:0;z-index:5;display:flex;align-items:center;justify-content:space-between;padding:0 32px;font-size:12px;letter-spacing:.06em}.topbar strong{font-weight:700}.topbar span{color:var(--muted)}.topbar button{border:1px solid var(--line);background:transparent;padding:6px 14px;color:var(--ink);font:inherit;cursor:pointer}.progress{height:2px;background:var(--accent);position:fixed;top:54px;left:0;width:0;z-index:6}.layout{display:grid;grid-template-columns:230px minmax(0,860px);gap:60px;max-width:1250px;margin:0 auto;padding:58px 34px 100px}.sidebar{align-self:start;position:sticky;top:88px;max-height:calc(100vh - 114px);overflow:auto;scrollbar-width:thin}.sidebar .label{font-size:11px;letter-spacing:.14em;color:var(--green);font-weight:700;margin-bottom:16px}.sidebar nav{display:grid;gap:3px}.sidebar nav a{font-size:12px;line-height:1.7;text-decoration:none;color:var(--muted);border-left:2px solid transparent;padding:7px 12px}.sidebar nav a:hover,.sidebar nav a.active{border-color:var(--accent);color:var(--ink);background:#eceee8}.sidebar footer{border-top:1px solid var(--line);margin:24px 12px 0 0;padding-top:18px;font-size:11px;color:var(--muted);line-height:1.9}.sidebar footer a{display:block}.article{min-width:0}.eyebrow{font-size:11px;letter-spacing:.15em;color:var(--green);font-weight:700;margin-bottom:18px}.article h1{font-family:"Source Han Serif SC","Noto Serif CJK SC",SimSun,serif;font-size:45px;line-height:1.38;font-weight:700;letter-spacing:-.025em;margin:0 0 22px;max-width:22em}.article h1+p{font-size:20px;line-height:1.8;color:var(--muted);margin:0 0 14px}.byline{font-size:12px;color:var(--muted);padding-bottom:28px;border-bottom:1px solid var(--line);margin-bottom:28px!important}.article p{margin:18px 0}.article h2{font-size:26px;line-height:1.65;font-weight:700;margin:66px 0 28px;padding-top:26px;border-top:2px solid var(--ink);scroll-margin-top:78px}.article h3{font-size:20px;line-height:1.75;margin:40px 0 18px;scroll-margin-top:82px;letter-spacing:-.015em}.article h3+p{margin-top:14px}.article strong{font-weight:700}.article code{font-family:var(--mono);font-size:.89em;overflow-wrap:anywhere}.article p code,.article td code{background:#eaece7;border-radius:3px;padding:2px 4px}.article pre{background:#193240;color:#eff4ed;padding:22px 24px;border-radius:3px;overflow:auto;line-height:1.8;margin:25px 0}.article pre code{white-space:pre;overflow-wrap:normal;font-size:13px}.table-wrap{overflow-x:auto;margin:28px 0;border:1px solid var(--line);background:var(--white);border-radius:3px}.article table{border-collapse:collapse;min-width:520px;width:100%;font-size:13px;line-height:1.8;text-align:left}.article th{background:#e8ece7;color:var(--ink);font-weight:700;border-bottom:1px solid #c9d0ca;padding:13px 15px;vertical-align:top}.article td{padding:12px 15px;border-bottom:1px solid #e7eae5;vertical-align:top}.article tr:last-child td{border-bottom:0}.article td:first-child{font-weight:600}.article td a{white-space:nowrap}.bit-figure{margin:30px 0 34px;padding:22px 24px 18px;background:#fff;border:1px solid var(--line);border-radius:3px}.bit-figure svg{display:block;width:100%;height:auto}.bit-figure figcaption{font-size:11px;line-height:1.8;color:var(--muted);margin-top:4px}.mobile-toc{display:none}.endnote{margin-top:54px;padding-top:22px;border-top:1px solid var(--line);font-size:12px;color:var(--muted)}.endnote a{margin-right:18px}.article>p>a[href^="../Build/"],.article>p>a[href^="benchmarks/"]{font-size:.87em}.reading-meta{display:flex;gap:24px;flex-wrap:wrap;font-size:12px;color:var(--muted);padding-bottom:24px}.reading-meta b{color:var(--green);font-weight:700}
+@media(min-width:1450px){.layout{max-width:1350px;gap:80px;grid-template-columns:245px minmax(0,900px)}}
+@media(max-width:1080px){.layout{grid-template-columns:190px minmax(0,1fr);gap:34px;padding:40px 26px}.article h1{font-size:36px}.sidebar nav a{font-size:11px}.article h2{font-size:24px}}
+@media(max-width:760px){html{scroll-padding-top:64px}.topbar{padding:0 18px}.topbar span{display:none}.layout{display:block;padding:30px 22px 70px}.sidebar{display:none}.article h1{font-size:31px;line-height:1.5;letter-spacing:-.035em}.article h1+p{font-size:17px}.article h2{font-size:23px;margin-top:52px}.article h3{font-size:19px;margin-top:34px}.article p{font-size:15px;line-height:2}.article pre{padding:18px 16px}.article pre code{font-size:12px}.mobile-toc{display:block;margin:0 0 30px;background:#e9ede7;padding:12px 16px;border-radius:3px;font-size:13px}.mobile-toc summary{cursor:pointer;color:var(--green);font-weight:700}.mobile-toc nav{display:grid;padding-top:12px;gap:9px}.mobile-toc nav a{line-height:1.8;text-decoration:none}.bit-figure{padding:12px 10px}.reading-meta{gap:10px 20px}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+@media print{@page{margin:18mm 17mm}.topbar,.progress,.sidebar,.mobile-toc,.eyebrow,.endnote{display:none!important}.layout{display:block;margin:0;padding:0;max-width:none}.article{max-width:none}body{background:#fff;color:#111;font-size:10pt;line-height:1.7}.article h1{font-size:24pt}.article h1+p{font-size:12pt}.article h2{font-size:16pt;margin-top:30pt;break-after:avoid}.article h3{font-size:12pt;margin-top:20pt;break-after:avoid}.article p{orphans:3;widows:3}.article pre{background:#f1f1ed;color:#111;white-space:pre-wrap}.article pre code{font-size:8pt;white-space:pre-wrap}.table-wrap{overflow:visible;break-inside:auto}.article table{font-size:8pt;min-width:0}.article tr{break-inside:avoid}.article th,.article td{padding:6pt}a{color:#333;text-decoration:none}.bit-figure{break-inside:avoid}}
+</style></head><body>
+<a class="skip" href="#content">跳到正文</a><header class="topbar"><strong>ASTC / 工程复盘</strong><span>2026.12.10 · 48 项经验</span><button type="button" id="print">打印 / 导出 PDF</button></header><div class="progress" aria-hidden="true"></div>
+<div class="layout"><aside class="sidebar" aria-label="文章目录"><div class="label">CONTENTS / 目录</div><nav><a href="#part-01">一、先解决测量问题，才知道优化了什么</a><a href="#part-02">二、优化算法之前，先把解码规则变成编码器的一部分</a><a href="#part-03">三、GPU 优化的单位是完整内核，而不只是一条表达式</a><a href="#part-04">四、选择哪些块做昂贵工作，比微调算式更有影响</a><a href="#part-05">五、同一套 ASTC 格式，需要不同纹理语义的编码策略</a><a href="#part-06">六、完整 Mip 链往往把瓶颈从计算变成调度与交付</a><a href="#part-07">七、把压缩块交给硬件，也是编码器的一部分</a><a href="#part-08">八、异步、重放与跨帧预算决定优化能否进入公开 API</a><a href="#part-09">九、最后一道优化：让错误的好成绩无法混进结论</a><a href="#part-10">十、目前这些证据支持什么结论</a><a href="#part-11">实验与实现索引</a></nav><footer>主要真机：小米 14 / Adreno 750<br>完整组合截面：标准 R374<br>代表性实验：核对至 R380<a href="Runtime-ASTC-Optimization-Retrospective-CN.md">Markdown 原稿</a><a href="benchmarks/Runtime-ASTC-Optimization-Evidence-2026-12-10.json">关键数据与来源快照</a></footer></aside>
+<main class="article" id="content"><div class="eyebrow">RUNTIME TEXTURE COMPRESSION / 实测与实现</div><div class="reading-meta"><span><b>48</b> 项具体经验</span><span><b>21</b> 张固定标准语料</span><span><b>2</b> 种手机图形 API</span></div>
+<details class="mobile-toc"><summary>展开文章目录</summary><nav><a href="#part-01">一、先解决测量问题，才知道优化了什么</a><a href="#part-02">二、优化算法之前，先把解码规则变成编码器的一部分</a><a href="#part-03">三、GPU 优化的单位是完整内核，而不只是一条表达式</a><a href="#part-04">四、选择哪些块做昂贵工作，比微调算式更有影响</a><a href="#part-05">五、同一套 ASTC 格式，需要不同纹理语义的编码策略</a><a href="#part-06">六、完整 Mip 链往往把瓶颈从计算变成调度与交付</a><a href="#part-07">七、把压缩块交给硬件，也是编码器的一部分</a><a href="#part-08">八、异步、重放与跨帧预算决定优化能否进入公开 API</a><a href="#part-09">九、最后一道优化：让错误的好成绩无法混进结论</a><a href="#part-10">十、目前这些证据支持什么结论</a><a href="#part-11">实验与实现索引</a></nav></details><h1 id="article-title">几百轮真机测试之后：Unity 运行时 ASTC 编码器的优化方法与工程细节</h1>
+<p>从 128 bit 的表示选择，到移动 GPU 上可重复、可交付的压缩管线</p>
+<p class="byline">2026 年 12 月 10 日 · Runtime ASTC Encoder for Unity</p>
+<p>把 ASTC 编码器搬到 GPU 上，最先获得的往往是并行性，随后遇到的是另一套成本：每线程要保留多少数据，哪些候选值得尝试，工作列表怎样组织，压缩块怎样成为真正可采样的纹理，以及一次尚未执行的命令到底拥有哪些资源。</p>
+<p>这个项目的优化经历了数百个迭代编号。早期记录围绕合成频率纹理、项目贴图和 Spark 对照展开，后续 <code>Standard4x4</code> 系列扩展到自然图、透明纹理、法线、ORM、HDR 与完整 Mip 链。本文选取已经核对到 <strong>R380</strong> 的代表性实验，按问题组织经验。轮次是一次实现或实验配置的编号，单轮内部还有多张图、多个 API、多个档位和多次计时；轮次数与有效统计样本数不能互换。</p>
+<p>主要真机是小米 14，型号 <code>23127PN0CC</code>，GPU 为 Adreno 750，使用 Vulkan 与 OpenGL ES，测试工程为团结引擎 <code>2022.3.61t4</code>。RTX 5080 上的 D3D11 回放用于筛选方案、验证位流和复现算法，文章会明确标出这些结果。桌面使用 Vulkan/GLES 的编译宏，仍然属于 D3D11 执行，不能当作手机或对应 API 的性能。</p>
+<p>下面的数字来自历史冻结包，<strong>不拼接成一个并不存在的“最终统一版本”</strong>。尤其要区分早期“与 Arm 同档 RGB/RGBA PSNR 绝对差不超过 1 dB”的实验要求，与后来的固定 Arm <code>-medium</code> 锚点和分档容差。本文附有<a href="benchmarks/Runtime-ASTC-Optimization-Evidence-2026-12-10.json">关键数据快照</a>，正文中的实验链接可回到本地原始归档。<code>Build/</code> 属于本地测试目录，公开分享时正文中的表格与数据快照可以独立阅读。</p>
+<h2 id="part-01">一、先解决测量问题，才知道优化了什么</h2>
+<h3 id="detail-01">01．冻结输入像素，而不只冻结图片文件名</h3>
+<p>同一张 PNG 经过不同解码器、缩放器、颜色转换或行方向处理，进入编码器的字节可能不同。把“同图”当成“同输入”，会让性能和画质的比较从起点就失去依据。</p>
+<p>后期测试固定源像素的尺寸、行顺序、通道布局、颜色语义与 SHA-256。LDR 使用 RGBA8，HDR 使用小端 RGBA16F；Arm、项目和 Spark 都核对实际输入。最终码流还要检查长度：二维单级 ASTC 应为 <code>ceil(W/Bx) × ceil(H/By) × 16</code> 字节。</p>
+<p>标准语料固定为七类、每类三张，共 21 张 <code>1024×1024</code> 输入：UI、渐变、透明、法线、ORM、自然图和 HDR。这比只靠低中高频程序纹理更接近业务，但仍然是一套开发语料。反复用它调整分类阈值之后，必须另外保留未参与调参的图，才能评价泛化能力。<a href="benchmarks/ASTC_GPU_Quality_Performance_Standard.md">E01</a> <a href="benchmarks/astc-standard-corpus-v1.json">S01</a></p>
+<h3 id="detail-02">02．画质基准要固定，验收规则也要注明版本</h3>
+<p>早期实验要求对齐 Arm 相同档位的 RGB 与 RGBA PSNR，并使用绝对差门槛。这样的实验中，某一指标比 Arm 高很多，也可能被判定为“未落在 ±1 dB 范围”。后期标准固定 Arm <code>astcenc 5.7.1 -medium</code>，再为 GPU 的 Fast、Medium、Thorough 规定不同的单侧容差。</p>
+<p>这两套规则回答的问题不同：前者检查与同档参考的接近程度，后者定义围绕固定质量锚点的产品档位。文章中引用某轮“通过”，必须连同那一轮的规则理解，不能把旧轮次的通过数迁移到新标准。</p>
+<p>同样，档位名称不代表算法等价。GPU Fast、Arm Fast、Spark 固定 Q2 都是各自的实现预算。公平比较需要同时展示耗时和质量；只有名字相同，没有可比的输入与指标，无法得出谁更高效。<a href="benchmarks/ASTC_GPU_Quality_Performance_Standard.md">E01</a> <a href="../Build/AndroidDevice-20261202-a40d005/GPU-ITERATION-197.md">E02</a></p>
+<p>精确重建时，PSNR 为正无穷。把它与有限 PSNR 直接取算术平均，均值也会变成无穷，无法反映其他图的损失。报告应保留逐图结果、有限值数量与 MSE，并按明确口径计算类别指标；不能用一个被无穷值主导的均值概括画质。本文的“聚合项通过”保留原审计口径，并不替代逐项诊断。</p>
+<h3 id="detail-03">03．把四种时间分开记录</h3>
+<div class="table-wrap" role="region" aria-label="实验数据表" tabindex="0"><table>
+<thead>
+<tr>
+<th>时间</th>
+<th>起止边界</th>
+<th>可以回答的问题</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>核内或计算阶段</td>
+<td>指定 Compute 派发前后</td>
+<td>某个拟合、分类或打包改动是否有效</td>
+</tr>
+<tr>
+<td>GPU 交付时间</td>
+<td>编码与必要的 GPU 拷贝、上传全部完成</td>
+<td>得到可采样 ASTC 纹理的 GPU 成本</td>
+</tr>
+<tr>
+<td>CPU 数据交付时间</td>
+<td>提交至压缩块进入 CPU 内存</td>
+<td>文件导出、缓存写入多久能开始</td>
+</tr>
+<tr>
+<td>完整调用时间</td>
+<td>约定的公开 API 调用范围</td>
+<td>业务实际承担的创建、提交、等待等成本</td>
+</tr>
+</tbody>
+</table></div>
+<p>早期 GLES 部分实验使用渲染线程上含 <code>glFinish</code> 的墙钟，后期使用 <code>GL_EXT_disjoint_timer_query</code>。Vulkan 使用 GPU 时间戳。它们的数字不能直接放在同一条趋势线上。</p>
+<p>一个典型现象是早期 R187：Color RGBA 的 Vulkan GPU 编码从约 <code>0.277</code> 降至 <code>0.179 ms</code>，同步调用却几乎没变。编码变快，未必意味着等待回读的调用等比例变快。<code>Stopwatch</code> 也不能仅凭包围一次提交就代表 GPU 完成时间。计时扩展的设计正是为了区分 CPU 提交与 GPU 执行。<a href="../Build/AndroidDevice-20261202-a40d005/GPU-ITERATION-187.md">E03</a> <a href="../Native/Android/AstcGpuTimestamp.cpp">S02</a> <a href="https://registry.khronos.org/OpenGL/extensions/EXT/EXT_disjoint_timer_query.txt">EXT</a></p>
+<h3 id="detail-04">04．配对差值，比跨轮次相减更有解释力</h3>
+<p>移动设备会变频，同一批数据中的 Spark 也会波动。后期实验在同一 APK 中轮换执行 Stock、候选与 Spark，保留预热次数、有效样本数、顺序和原始样本。标准实验常用五次预热、21 次采样；部分生产核验使用 60 对样本。不能把不同协议混为一组。</p>
+<p>尤其要分清：</p>
+<pre><code class="language-text">两条序列中位数的差 = median(T_stock) - median(T_new)
+配对节省的中位数   = median(T_stock[i] - T_new[i])
+</code></pre>
+<p>两者一般不相等。R378 的法线后缀融合中，Weave 的两组 P50 从 <code>1.527</code> 变为 <code>1.591 ms</code>，但逐对节省的中位数约为 <code>0.059 ms</code>。这不是计算矛盾，而是分布变化造成的结果。看到这种情况，应连同 P95 和配对数据报告，不能只选其中一个数字宣传收益。<a href="../Build/Standard4x4-r378-normal-fast-gles-joined-suffix-phone/ab-summary.json">E04</a></p>
+<h3 id="detail-05">05．时间戳本身也可能改变被测程序</h3>
+<p>增加中间标记能定位阶段，却也可能影响队列推进、刷新和工作重叠。一个阶段看似缩短，有时只是工作跨过了标记位置。</p>
+<p>因此后期 HDR 分段实验同时运行“只有首尾标记”和“附加中间标记”的配对序列。完整链是否达标，以没有附加分段标记的完整区间为准；分段用来定位问题。R377 还记录了标记干扰的分布，而不是假设测量开销为常数。<a href="../Build/Standard4x4-r377-hdr-fast-gles-current-atlas-phases-phone/ab-summary.json">E05</a></p>
+<p>同一条原则适用于统计运算。各阶段独立取出的 P50 不能简单相加；分别测得的两次调用 P50 也不能相减后充当第三个阶段的实测时间。只有同一采样里、相同时间边界上的差值，才适合用于分段分析。</p>
+<h3 id="detail-06">06．码流一致、软解正确、纹理交付正确，是三项检查</h3>
+<p>块长正确，只能证明输出占了预期空间。Arm 能软解且没有非法块，说明位流合法。真实 ASTC 纹理逐级采样正确，才说明拷贝、上传、Mip 定位和颜色解释也正确。</p>
+<p>后期验证逐步形成了完整闭环：重复编码核对原始 ASTC；用独立 Arm 解码器检查合法性与质量；从最终纹理显式采样各级 Mip；把捕获的原始块重新上传到另一张纹理，再采样比较。必要时先用明显不同的颜色覆盖目标，排除误读旧内容。</p>
+<p>R338 还暴露了测试工具自身的状态污染：Stock 的小范围采样用了 Bilinear，完整分辨率采样把过滤模式改为 Point，随后 Atlas 沿用了 Point。解决方法包括恢复状态、统一采样设置，并独立从 Arm 解码结果核验已有捕获。测试代码也需要明确资源和状态所有权。<a href="../Build/HdrMediumAtlasRelease/Report.md">E06</a></p>
+<h2 id="part-02">二、优化算法之前，先把解码规则变成编码器的一部分</h2>
+<h3 id="detail-07">07．128 bit 是一个互相争用的预算</h3>
+<p>ASTC 每块固定 16 字节。<code>4×4</code> 下 1024² 的 Mip 0 有 65,536 块，正好 1 MiB；<code>12×12</code> 下块数更少，但每个块要描述更多纹素。提高权重精度、增加权重节点、使用双平面或增加分区，都在消耗同一块里的比特。<a href="https://registry.khronos.org/DataFormat/specs/1.4/dataformat.1.4.html">SPEC</a></p>
+<p>以项目中的一个 4×4 RGBA 候选为例：单分区、CEM12 直接 RGBA 端点、4×4 单平面 Q12 权重。头字段占 17 bit，16 个权重占 58 bit，剩余 53 bit 放八个端点分量，采用 Q96。</p>
+<p>这里 Q96 表示 96 个量化值，并非 96 bit。<code>96 = 3 × 2^5</code>，每个分量具有五个普通二进制位和一个三进制符号。八个分量的二进制部分占 40 bit，三进制部分经过 BISE 占 13 bit，合计 53 bit。这解释了为什么“权重再精一点”可能迫使端点变粗，最终质量反而下降。<a href="../Assets/ASTC%20Encoder/Runtime/Gpu/Shaders/AstcGpuFitTiers4x4.hlsl">S03</a></p>
+<figure class="bit-figure" aria-labelledby="bits-caption">
+<svg viewBox="0 0 800 116" role="img" aria-label="一个4乘4 RGBA候选的128位预算：头字段17位，端点53位，权重58位">
+<rect x="0" y="20" width="106.25" height="48" fill="#263f50"/><rect x="106.25" y="20" width="331.25" height="48" fill="#ad543b"/><rect x="437.5" y="20" width="362.5" height="48" fill="#547d76"/>
+<g fill="#fff" font-size="16" text-anchor="middle" font-family="Microsoft YaHei, sans-serif"><text x="53" y="50">17 bit</text><text x="272" y="50">端点 · 53 bit</text><text x="618" y="50">权重 · 58 bit</text></g>
+<g fill="#51616c" font-size="14" text-anchor="middle" font-family="Microsoft YaHei, sans-serif"><text x="53" y="98">头字段</text><text x="272" y="98">8 个 Q96 分量</text><text x="618" y="98">16 个 Q12 权重</text></g></svg>
+<figcaption id="bits-caption">位预算示意 · 单分区、CEM12、4×4 单平面 Q12 权重的一个候选；对应正文第 07 项。</figcaption></figure>
+<h3 id="detail-08">08．打分必须使用真正会被解码的值</h3>
+<p>连续空间里拟合出的端点很好，不代表量化后仍好。可靠的候选评估顺序是：端点量化，端点反量化，权重量化，权重反量化，按目标 profile 的整数规则还原像素，再计算误差。</p>
+<p>项目 4×4 实现把加权端点和记为 <code>s = e0*(64-w) + e1*w</code>。在该实现的 8 位比较口径下：</p>
+<pre><code class="language-text">线性 LDR 重建字节： (s*257 + 32)   &gt;&gt; 14
+sRGB profile 重建： (s*256 + 8224) &gt;&gt; 14
+</code></pre>
+<p>这两条是对应实现的解码计分公式，不是把 sRGB 与线性颜色互相转换的公式。源图采样、Mip 滤波和 PSNR 比较空间仍须分别处理。省略端点扩展、偏置或整数取整，会让评分认为某个候选更好，实际打包出来却更差。<a href="../Assets/ASTC%20Encoder/Runtime/Gpu/Shaders/AstcGpuFit4x4.hlsl">S04</a></p>
+<p>Q12 的 12 个解量化权重是 <code>0, 5, 11, 17, 23, 28, 36, 41, 47, 53, 59, 64</code>，不能简单当成连续均分再随意取整。低跨度块尤其敏感，因为一两个码值就可能决定最佳权重。</p>
+<h3 id="detail-09">09．端点交换要和打包语义一起处理</h3>
+<p>ASTC 的端点解码包含模式相关的规则。交换低、高端点时，如果权重方向、端点字段或模式语义没有同步规范化，压缩器内部打分与最终码流就会脱节。</p>
+<p>项目曾修复过量化后端点排序与权重翻转问题；后续 4×4 RGB 双平面实现又明确按即将打包的 Q160 端点计算评分。早期 R217 的 Vulkan 错误，还能通过只替换端点字段来重现 GLES 的正确质量，说明差异确实落在该字段，而非整个搜索过程。<a href="../Build/AndroidDevice-20261202-a40d005/GPU-ITERATION-217.md">E07</a> <a href="../Assets/ASTC%20Encoder/Runtime/Gpu/Shaders/AstcGpuFitTiers4x4.hlsl">S03</a></p>
+<p>这种问题适合按字段定位：先固定块模式、分区和平面选择，再分别比端点位与权重位。只比较整图 PSNR，会丢掉最有价值的结构信息。</p>
+<h3 id="detail-10">10．最小二乘重拟合应使用已经量化的权重</h3>
+<p>先做连续投影，再用连续投影结果重拟合端点，很容易反复优化一个无法存入位流的理想模型。项目的试拟合使用最终可表示的权重，累计 <code>Σt</code>、<code>Σt²</code>、<code>Σp</code> 与 <code>Σ(tp)</code>，再求直线端点：</p>
+<pre><code class="language-text">D  = N*Σ(t²) - (Σt)²
+d  = (N*Σ(tp) - Σt*Σp) / D
+e0 = (Σp - d*Σt) / N
+e1 = e0 + d
+</code></pre>
+<p>其中 <code>t</code> 是归一化到 <code>[0,1]</code> 的解量化权重；双平面要分别累计相应通道的权重矩。<code>D</code> 接近零时要处理退化情形，避免除零或不稳定的端点。</p>
+<p>重拟合后还须再量化、再打分，收益才成立。非整块边缘还要区分拟合所用的扩展纹素和质量统计中的有效纹素，不能让填充区域支配最终评分。项目试拟合中的块误差累计显式检查有效范围。<a href="../Assets/ASTC%20Encoder/Runtime/Gpu/Shaders/AstcGpuFitTiers4x4.hlsl">S03</a></p>
+<h3 id="detail-11">11．高档位继承低档位的当前最优解</h3>
+<p>增加搜索预算，如果同时换了候选集合、评分目标或端点规范化方式，Thorough 完全可能比 Medium 差。早期混合纹理确实出现过这种情况：花更多时间，但整图 RGBA PSNR 更低。</p>
+<p>改进方式是保留 Fast 的优胜块，Medium 从它继续，Thorough 再继承 Medium 的有效候选。新增尝试只有通过接受规则才能覆盖当前结果。项目一个通用试拟合分支要求 RGB 和 Alpha 两份平方误差都不增加，且至少一份下降；这提供了清晰的局部保护。<a href="../Assets/ASTC%20Encoder/Runtime/Gpu/Shaders/AstcGpuFitTiers4x4.hlsl">S03</a></p>
+<p>但是整图单调、逐块单调、各通道单调和“按实际耗时排序后单调”是不同要求。历史 R217 已观察到整图通过而个别块回退。后期标准允许相邻档位 <code>0.05 dB</code> 的小容差，也不等价于所有纹素严格改善。<a href="../Build/AndroidDevice-20261202-a40d005/GPU-ITERATION-217.md">E07</a></p>
+<h3 id="detail-12">12．RGB 与 Alpha 的优化目标必须明确</h3>
+<p>如果把每个候选限制为 RGB 绝不退步、Alpha 也绝不退步，就可能排除整体更合适的双平面表示；若只看 RGBA 总误差，又可能牺牲颜色细节。</p>
+<p>早期 R197 的 512² 混合纹理中，Thorough 的 14,942 个中跨度块贡献了相对 Arm 净增误差的约 98.5%。其中仍用单平面 CEM13 的 2,879 块贡献突出，主要问题在 Alpha。把双平面候选允许的单块 RGB 平方误差增量设为 32，同时要求 RGBA 收益至少是 RGB 代价的四倍后，RGBA 相对 Arm 的差距由 <code>-1.4915</code> 收窄到 <code>-0.7765 dB</code>。</p>
+<p>这次经验的重点在于先定位误差归属，再调整明确的多目标接受规则。它不是一个可以复制到所有 profile、纹理语义和档位的神奇常数。该轮另一个用例的差值为 <code>-0.999943 dB</code>，几乎贴着旧门槛，不能将“通过”理解为余量充分。<a href="../Build/AndroidDevice-20261202-a40d005/GPU-ITERATION-197.md">E08</a></p>
+<h2 id="part-03">三、GPU 优化的单位是完整内核，而不只是一条表达式</h2>
+<h3 id="detail-13">13．按实际精度保存像素，缩短活跃数据的生命周期</h3>
+<p>一个 4×4 块缓存成 16 个 <code>float4</code>，在源程序层面需要 64 个标量分量；如果输入最终只按 RGBA8 使用，保存成 16 个 <code>uint</code> 就能保留同样的字节信息。后续按需拆出通道，避免四个全精度分量跨越整个搜索循环。</p>
+<p>项目较早就采用 LDR 紧凑像素缓存，HDR 也尝试成对打包缓存与缩小临时网格。这里的收益机制是降低活跃状态与动态索引成本，而不能仅凭源代码变量数断言硬件寄存器减少了多少。实际分配仍取决于编译器、控制流和存活区间。<a href="../Assets/ASTC%20Encoder/Runtime/Gpu/Shaders/AstcGpuFitTiers4x4.hlsl">S03</a> <a href="../Assets/ASTC%20Encoder/Runtime/Gpu/Shaders/AstcGpuCore.hlsl">S05</a></p>
+<p>同理，缓存不总比重读更好。HDR 的 scalar-cache/reload 对照中，重新读取源纹素的方案在桌面主要阶段反而显著变慢，有的近似缓存还越过画质边界。应比较真实计算图，而不是假设访存次数越少越快。<a href="../Build/HdrFastScalarCache/Report.md">E09</a></p>
+<p>把变量改写为 <code>half</code> 或 <code>min16float</code> 也不能直接推出物理寄存器减半、吞吐翻倍。要核对目标编译产物是否用了期望的精度、端点与误差累计是否仍有足够数值范围，再用同输出或明确质量约束的实验测量收益。</p>
+<h3 id="detail-14">14．让编译器看到固定块尺寸、固定档位与固定模式</h3>
+<p>通用函数把块尺寸、LDR/HDR、质量档位都作为运行时分支，容易留下动态数组和复杂控制流。编译期拆分能让无关搜索消失，让数组上限与循环边界固定。</p>
+<p>早期 6×6 实验把 Fast、Medium、Thorough 编译为独立内核，在 1024² 中频输入上，Vulkan 同步 P50 分别从 <code>172.77 / 267.42 / 349.46 ms</code> 降至 <code>50.90 / 96.99 / 146.71 ms</code>。36 组码流与同包通用实现逐字节一致。它证明的是该历史版本的分档收益，时间包含同步调用，不能与后期亚毫秒 GPU 核的数字横比。<a href="../Build/AndroidDevice-20261202-a40d005/GPU-ITERATION-39-41.md">E10</a></p>
+<p>特化也有成本：编译产物、构建时间与维护组合会增长。项目因此同时使用按块尺寸和 LDR/HDR 拆分资源、按档位识别内核以及构建裁剪。运行时选择和裁剪规则必须同步，否则编辑器可用的核可能在 Player 中缺失。<a href="../Assets/ASTC%20Encoder/Runtime/Gpu/Shaders/AstcGpuCore.hlsl">S05</a> <a href="../Assets/ASTC%20Encoder/Editor/AstcComputeShaderStripper.cs">S06</a></p>
+<h3 id="detail-15">15．固定布局的 BISE 打包，适合在热点上逐项验证</h3>
+<p>通用 128 bit 写入器很适合保证功能覆盖；对固定数量、固定量化阶的权重，直接写确定的字和位段，可能省掉循环、临时数组和整块位反转。</p>
+<p>早期 R93 在同一 APK 里，把单派发方案进一步改为固定权重打包，1024² RGBA 编码加拷贝 P50 在 Vulkan 从 <code>0.652</code> 降至 <code>0.395 ms</code>，GLES 从 <code>2.289</code> 降至 <code>1.993 ms</code>。但是当时质量矩阵只有 24/36 项满足旧 Arm ±1 dB，不能把提速与全面合格合并成一句话。<a href="../Build/AndroidDevice-20261202-a40d005/GPU-ITERATION-91-93.md">E11</a></p>
+<p>反例来自 R141：另一组 Q10 固定字段打包与 quint 查表保持码流一致，却把 Vulkan 从 <code>1.184</code> 变为 <code>1.209 ms</code>，GLES 也变慢。优化位置、调用频率和生成代码决定收益。BISE 可以采用算术、查表或固定布局，选择应来自同输出配对测试。<a href="../Build/AndroidDevice-20261202-a40d005/GPU-ITERATION-141-142.md">E12</a></p>
+<h3 id="detail-16">16．改变线程组形状，要看内核的资源与工作分布</h3>
+<p>8×8、8×4 或 4×8 都有成功案例，也都有不明显甚至退步的实验。线程组更小可能减轻每组资源约束，也可能损失调度、共享计算和访存协作，不能预设最优形状。</p>
+<p>例如 ORM 的 Prebiased 网格评分在桌面保持逐字节输出时，8×8 候选约为对照的 <code>0.917×</code>，改为 8×4 后却约为 <code>0.963×</code>。而后期法线 Gather 实验选择了 4×8。它们处理的计算与数据共享不同，不存在一个通吃所有 ASTC 核的组大小。<a href="../Build/StandardLdr4x4WeatheredPrebiasedAb/summary.md">E13</a> <a href="../Build/NormalFusedLoadsR341/Report.md">E14</a></p>
+<p>每次调整都需要同时记录处理块数、尾部空线程、寄存器与共享内存需求、输出一致性和完整区间耗时。只比较编译器报告中的指令槽数，不足以确认性能变化。</p>
+<p>大块还增加了纹素与稀疏权重网格之间的重建成本。早期 R250B 的 12×12 方案按四个 6×6 区域复用权重节点，以整数算术求实际解码误差差值，32 对 Thorough 码流保持一致。Vulkan 混合图 Medium 的两种执行顺序分别降到原时间的 <code>0.857× / 0.828×</code>；Thorough 仍约为同图 4×4 Fast 的 30 倍，远高于该实验 9 倍上限。局部精确复用有收益，但没有解决大块搜索的整体复杂度。<a href="../Build/AndroidDevice-20261202-a40d005/GPU-ITERATION-250B.md">E47</a></p>
+<h3 id="detail-17">17．Gather 优化必须保持分量、纹素顺序和 Alpha 语义</h3>
+<p>Gather 一次返回一个通道的邻近纹素。它不天然等价于四次完整 RGBA Load：必须恢复 2×2 纹素的实际顺序，逐通道取数，保持边缘与源 Mip 的语义。项目后来抽出可复用 Gather loader，并让 RGB 与 RGBA 入口分别读取三个或四个分量。<a href="../Build/FastGatherRgba/Report.md">E15</a></p>
+<p>R372 很能说明专用测试与公开 API 的距离。GLES UI 的 DirectRGB 对照在 Icons、Glyphs 上约为 Spark 的 <code>1.001× / 0.980×</code>；但保留通用 RGBA 语义的候选并未获益，部分还变慢。文件内容“恰好不透明”不等于 RGBA API 已承诺可以忽略 Alpha。生产特化需要格式、调用约定，或充分的运行时验证提供依据。<a href="../Build/Standard4x4-r372-fast-ui-gather-owned-phone/ab-summary.json">E16</a></p>
+<p>桌面两个 shader 宏下输出一致，只能作为迁移前的检查。手机实际 sRGB 采样、驱动指令选择和交付成本仍须单独测量。</p>
+<h3 id="detail-18">18．把昂贵分支合进首遍，可能让所有块一起变慢</h3>
+<p>早期 R158 将中跨度拟合失败块分到专用覆盖核，首遍保存已舍入端点，专用核固定使用 Q192 端点与 Q8 权重。1024² 混合 RGBA 的 Vulkan 编码加拷贝从约 <code>1.15</code> 降至 <code>0.83 ms</code>，重复测试方向一致。</p>
+<p>R159 尝试再把窄跨度编码塞回首遍，结果同输入 P50 从 <code>0.830</code> 升至 <code>2.810 ms</code>。首遍自身从约 <code>0.425</code> 升至 <code>2.480 ms</code>，后续覆盖只省了约 <code>0.07 ms</code>。静态指令由 4,910 增至 11,315；编译统计中的内存读写指令也明显增加。<a href="../Build/AndroidDevice-20261202-a40d005/GPU-ITERATION-159.md">E17</a></p>
+<p>这个对照支持“合并后首遍生成代码膨胀，实测成本显著上升”的结论。它不直接证明真实 occupancy、DRAM 事务或动态指令量，后者需要硬件计数器。可迁移的做法是保持首遍足够小，再让少量异常块承担专用成本。</p>
+<h2 id="part-04">四、选择哪些块做昂贵工作，比微调算式更有影响</h2>
+<h3 id="detail-19">19．分类器与零工作派发也有固定开销</h3>
+<p>GPU 分类器避免了 CPU 回读决策，但分类本身、间接参数准备与后续调度都需要时间。工作组数量为零，也不代表整个调度结构没有成本。</p>
+<p>R333 对 GLES Natural Fast 做了三路同包比较：生产图、分类后只执行 Natural、直接执行 Natural。Wood 的 P50 分别为 <code>1.0253 / 0.9898 / 0.9358 ms</code>；跳过无效派发的配对节省约 <code>0.0319 ms</code>，分类阶段约 <code>0.092–0.094 ms</code>。在已经很短的 Fast 核中，这些成本足以决定是否通过 Spark 倍率线。<a href="../Build/NaturalFastExactSaving/Report.md">E18</a></p>
+<p>先测分类与交付占比，能避免花数天把拟合算术优化 1%，而完整调用只改善一个难以分辨的小数。</p>
+<h3 id="detail-20">20．稀疏队列只在命中分布合适时划算</h3>
+<p>把昂贵工作压缩到连续列表后，成本可以近似理解为：</p>
+<pre><code class="language-text">T_sparse ≈ T_classify + T_append + T_launch + p*N*C_expensive + T_delivery
+T_dense  ≈ N*C_dense + T_delivery
+</code></pre>
+<p><code>p</code> 是实际需要重计算的比例，近似式只用于理解，真实 GPU 执行还受分支和资源限制。早期同一种矩形候选，在混合图上约 11.7% 块入选，中频程序图却约 96.1%。前者适合稀疏化，后者几乎把全图工作做了一遍，又支付了一遍队列成本。<a href="../Build/AndroidDevice-20261202-a40d005/GPU-ITERATION-112-113.md">E19</a></p>
+<p>早期 Q10 专用路径也有类似结果：Color 图 65,536 块全部命中时，Vulkan 直出约 <code>0.201 ms</code>，略低于同轮 Spark 的 <code>0.211 ms</code>；Normal 命中为零，新增分类却让其 Fast 编码从约 <code>0.233</code> 增至 <code>0.309 ms</code>。一张高命中图上的胜利不能代表通用路径胜利。<a href="../Build/AndroidDevice-20261202-a40d005/GPU-ITERATION-187.md">E03</a></p>
+<h3 id="detail-21">21．批量预留队列空间，比逐块全局原子更节省竞争</h3>
+<p>在需要压缩列表时，工作组先统计本组有效项，通过一次全局原子加预留连续区域，再按组内偏移写入，可以减少对单一计数器的争用。</p>
+<p>早期 R112 的 Vulkan 混合图，逐块收集总时间约 <code>1.157 ms</code>，工作组批量收集约 <code>0.995 ms</code>。但是这两种融合收集都改变了高频输入的端点位，质量未完全过线。后续 R113 将扫描独立出来，恢复了基准码流，混合图仍比全图覆盖快约 26%。<a href="../Build/AndroidDevice-20261202-a40d005/GPU-ITERATION-112-113.md">E19</a></p>
+<p>这个案例不能只留下“工作组原子更快”一句结论。正确的工程顺序是先验证融合没有改变编码语义，再评价它的调度收益。初期多一个扫描派发，可能比一个未经核实的高度融合内核更容易建立可重复结果。</p>
+<h3 id="detail-22">22．工作包按消费者真正使用的精度存储</h3>
+<p>早期队列以浮点端点传递数据，但消费者一开始就把端点舍入到 UNorm8。既然更高精度已经不会影响消费者，就没有必要跨派发保存它。</p>
+<p>R142 将每组端点压入一个 32 位字，记录由 48 缩至 24 字节。65,536 项容量下，队列从 3 MiB 减到 1.5 MiB。1024² GLES 编码加覆盖与拷贝 P50 从 <code>3.858</code> 降至 <code>3.544 ms</code>，Vulkan 从 <code>1.180</code> 降至 <code>1.164 ms</code>；512² GLES 则小幅退步。输出逐字节一致。<a href="../Build/AndroidDevice-20261202-a40d005/GPU-ITERATION-141-142.md">E12</a></p>
+<p>压缩工作包有实在的带宽和容量收益，但仍要处理字段精度、对齐、地址计算与消费者拆包成本。每条记录更短，并不保证每个规模都更快。</p>
+<h3 id="detail-23">23．大多数块都要处理时，二维栅格比 Append 更合适</h3>
+<p>ORM Weathered 的一次捕获中，65,536 块里有 64,575 块进入 Weighted 拟合，只有 934 块进入后续 incumbent continuation，另有 27 块直接输出。</p>
+<p>这种分布下，给 Weighted 工作做全局 Append 几乎没有稀疏收益。候选改为按原块坐标存储工作包，直接二维派发；只有少数 continuation 项进入紧凑索引列表。桌面配对计算时间在 Weathered 上降为 Vulkan 宏 <code>0.832×</code>、GLES 宏 <code>0.858×</code>，输出一致。该报告属于桌面筛选，不能当作对应手机端到端收益。<a href="../Build/WeatheredWeightedRaster/summary.md">E20</a></p>
+<p>由此可以建立更合理的混合结构：高覆盖工作走栅格，低覆盖异常走列表，而不是把所有阶段都改成队列。</p>
+<h3 id="detail-24">24．跨阶段工作包必须保留稳定的块身份</h3>
+<p>HDR Medium Atlas 曾出现重复编码不同的现象。R326 的 Arboretum 在 Mip 1–4 分别有 66、30、6、1 个重复差异；差异集中在 <code>0x242 / 0x243</code> 两种块模式之间。部分替换还让局部误差显著增大。</p>
+<p>后续方案取消 Bright 阶段的独立 Append 顺序，Opaque 生产者按源块在图集中的 ordinal 写入唯一位置；未入选也明确写零头。Bright 沿用只读 Opaque 列表，再以稳定 ordinal 访问工作包。R330 最终在六组真机用例中恢复了全部 11 级的码流和采样一致性。<a href="../Build/HdrMediumAtlasBrightReview/Report.md">E21</a> <a href="../Build/HdrMediumAtlasRelease/Report.md">E06</a></p>
+<p>核心经验是把“列表中的第几个工作项”和“它对应原图哪一块”分开。多级队列、复用缓冲和并发生产时，不能依靠偶然相同的 Append 顺序建立关联。</p>
+<h2 id="part-05">五、同一套 ASTC 格式，需要不同纹理语义的编码策略</h2>
+<h3 id="detail-25">25．方向、跨度与协方差，适合剪枝，不天然适合替代最终评分</h3>
+<p>横纵梯度可提示矩形权重网格，通道相关性可提示双平面，但这些特征只是候选价值的代理。</p>
+<p>早期 R106 在方向满足条件时直接选矩形网格，两个尺寸的中频 Fast 共四项超出旧 Arm ±1 dB。R108 恢复真实解码误差择优，并把矩形候选移到独立派发，36 项重新与同逻辑基准逐字节一致并进入该轮容差。<a href="../Build/AndroidDevice-20261202-a40d005/GPU-ITERATION-105-108.md">E22</a></p>
+<p>实践上可以采用两级决策：用廉价特征决定“是否值得试”，再用目标解码误差决定“是否接受”。如果 Fast 必须完全解析选模，就要接受它是另一条质量—时间曲线，并重新验证完整语料，不能宣称保持原搜索质量。</p>
+<h3 id="detail-26">26．纯色、双色和可分离 Alpha，是值得建立精确快路的结构</h3>
+<p>有些块不需要通用搜索。纯色可以直接编码；严格双色可选固定表示；某些 RGB 通道与 Alpha 呈独立轴向变化时，可以用经过验证的双平面权重模式精确表达。</p>
+<p>但“像一条斜坡”不等于“可精确打包”。Alpha separable 试验最终检查全部 16 个纹素、常量通道、端点跨度及每个中间步长，防止较大步长或过冲误入两位模式。对抗性桌面用例里，40,960 个有效块精确重建，24,576 个拒绝块保留 Stock 字节。</p>
+<p>小米 R288 的 Rings、Leaves 确实获益，但仍未达到 1.30× Spark；没有精确块的 Glass 支付了分类和队列成本。精确快路的价值来自可证明的适用条件、低成本拒绝和安全回退，而不只是命中时的速度。<a href="../Build/AlphaFastSeparablePacked/Report.md">E23</a></p>
+<h3 id="detail-27">27．自然图的 Thorough 需要选择性双平面，不能一刀切</h3>
+<p>自然图中 RGB 相关性通常较高，但织物、细密纹理和局部色差可能仍需独立通道。Natural Thorough 的消融实验发现，Fabric 移除全部双平面候选会损失约 <code>0.417 dB</code>，P99 坏块 RMSE 增约 11.4%；只留一个通道的一次双平面尝试，也没有消除主要损失。</p>
+<p>后续保留单平面基础拟合，再只把高误差块交给双平面。R311 的 Fabric 有 8,800 个稀疏 dual 工作项，Moss 与 Wood 不需要它。Vulkan 真机的三张自然图约为 <code>5.951 / 5.829 / 6.957 ms</code>，通过该轮对应的时间门槛。<a href="../Build/NaturalThoroughProduction/Report.md">E24</a> <a href="../Build/NaturalThoroughPruning/Report.md">E44</a></p>
+<p>分类器只抽样了部分块，所以非不透明块仍须在块级检查并走原拟合。专门把透明异常放在分类采样网格之外，才能检验这条回退是否真的存在。整图分类负责选择算法族，不能替代逐块正确性条件。</p>
+<h3 id="detail-28">28．法线压缩要检查方向误差，Mip 也必须尊重向量含义</h3>
+<p>法线的 RGB PSNR 不直接等于着色方向误差。项目用 GGGR 布局保存两分量：A 存 X，RGB 存 Y；解码后重建并归一化法线，用平均夹角与 P99 夹角评价。</p>
+<p>Fast 中的 Q5 简化能减少端点重拟合和 Q5/Q6 决策，但必须检查不同频率与方向分布。Medium 的另一组试验先尝试便宜候选，只有块内解码 XY SSE 超出门槛时再执行完整网格。无门槛版本在压力图中越过角度容差，恢复门槛与回退后才合格。<a href="../Build/Standard4x4NormalMediumSparseAb/summary.md">E25</a></p>
+<p>法线 Mip 也不能当颜色逐分量平均。下采样要按向量语义处理，再经过实际存储量化。只比较最终压缩块、忽略源 Mip 已经生成错了，会把错误归给编码器。</p>
+<h3 id="detail-29">29．ORM 的每个通道是独立数据，不能沿用透明图的权重</h3>
+<p>ORM 或 MaskMap 的 R、G、B、A 可能分别代表不同材质参数。不能因为 A 接近零，就把其他通道的误差视为不重要。颜色透明图中的 Alpha 加权策略，在这里可能直接丢失粗糙度或金属度细节。</p>
+<p>因此这类测试使用最差通道 PSNR 与 P99 坏块指标。五节点权重细化的一次离线消融中，所有固定四节点子集都未过最差通道门槛；最好的结果为 <code>-0.4052 dB</code>，刚低于 <code>-0.4 dB</code> 线。少一个节点也许能省工作，但必须用这类独立数据指标决定是否允许。<a href="../Build/StandardLdr4x4WeatheredPrebiasedAb/summary.md">E13</a></p>
+<p>保持算法的算术优化更容易验证：把线性解码的端点偏置和斜率提前计算，每个纹素用一次乘加和移位重建；两个节点影响不重叠时，复用各自区域的误差。它们需要保持原来的取整与同误差择优顺序，而不是只保持近似公式。<a href="../Build/WeatheredTwoNodeScores/summary.md">E26</a></p>
+<h3 id="detail-30">30．HDR 必须单独处理表示、非有限值与 Alpha</h3>
+<p>HDR 的亮度范围、端点转换和误差分布与 LDR 不同。项目使用 HDR 端点模式与 LNS 相关表示；输入中的负值、NaN、Inf 以及 Alpha 超过一等情况也需要明确策略与验证。</p>
+<p>早期标准 R19→R22 的复核显示，Medium 的 Lightmap 相对 Arm 差值从约 <code>-19.932</code> 收窄到 <code>-0.330 dB</code>，其中关键差异落在 Q12 模式的端点位，另有双平面字段修复。这种数量级的问题首先属于位流正确性，不应靠扩大搜索预算掩盖。<a href="../Build/HdrCaptureReview/summary.md">E27</a></p>
+<p>后期混合 Alpha 压力测试故意在分类器未采样的位置放置低于一、常量半透明和高于一的 Alpha。分别检查 CEM14、CEM15 等实际输出、Arm 解码与硬件采样，才能发现“分类看起来全不透明，块内却有异常”的漏洞。<a href="../Build/HdrOwnedStress/summary.md">E28</a></p>
+<h3 id="detail-31">31．HDR 的误差目标要与曝光范围一致，阈值要有余量</h3>
+<p>直接最小化线性 HDR RGB 平方误差，会让特别亮的值主导拟合；标准中的 mPSNR 使用多档曝光 <code>[-4,+4] EV</code> 的 tone mapping 误差。P99 Block RMSE 又提供另一条局部约束。因此候选筛选和最终验收必须知道自己优化哪一种目标。<a href="benchmarks/ASTC_GPU_Quality_Performance_Standard.md">E01</a></p>
+<p>HDR Medium 的四角 SSE 筛选实验很直观：把门槛由 <code>0.0625</code> 提到 <code>0.095</code>，Arboretum 的重拟合项从 2,361 减到 1,587，离线回放的 HDR 平均差值变为 <code>-0.99925 dB</code>；继续提到 <code>0.105</code> 就变为 <code>-1.00180 dB</code>，越过 <code>-1.0 dB</code> 线。减少工作量几乎把质量余量耗尽。<a href="../Build/HdrMediumGlesLean/summary.md">E29</a></p>
+<p>而按已知的真实解码收益挑出最有效的一千块，只是 oracle 上界。没有实现对应运行时分类器之前，不能把离线理想选择当成可部署方案。</p>
+<h3 id="detail-32">32．局部权重重标记，能修复平均 PSNR 难发现的尾部问题</h3>
+<p>Thorough 的质量缺口有时集中在少量块。对已知单平面、CEM12、Q16 的合法块，保持端点位不变，只尝试邻近权重 rank，再按整数解码误差接受替换，可以建立一个范围很小的修正阶段。</p>
+<p>项目实验要求每个替换同时不增加该纹素的 RGB 和 Alpha 平方误差，并严格降低总误差。桌面 Rings 改善了 2,400 块，Leaves 改善了 634 块；代入当时 21 图矩阵，P99 平均倍率从 <code>1.103212×</code> 收窄到 <code>1.099926×</code>，刚过 <code>1.10×</code> 线。<a href="../Build/ThoroughP99/Report.md">E30</a></p>
+<p>这个结果提供了定位价值，也暴露出余量只有 <code>0.000074×</code>。它需要实际手机、组合版本和更多语料继续核验。不能仅凭一次离线代入，就宣布产品的全局质量稳定过线。</p>
+<h2 id="part-06">六、完整 Mip 链往往把瓶颈从计算变成调度与交付</h2>
+<h3 id="detail-33">33．纹素数接近 4/3，耗时却不一定接近 4/3</h3>
+<p>1024² 的理想二维完整 Mip 链，纹素总量接近 Mip 0 的 4/3。但实现若每级都下采样、压缩、分配中间资源、派发、复制，成本更接近：</p>
+<pre><code class="language-text">T_chain = Σ(生成 + 编码 + 交付 + 资源/调度固定成本)
+</code></pre>
+<p>4×4 下，Mip 5–10 合计只有 87 个 ASTC 块；Mip 7–10 更只有七个块。它们在整体数据量中几乎可以忽略，却可能分摊多次派发与尾级上传成本。按纹素比例推算完整链时间，会漏掉这些固定成本。<a href="../Build/HdrTerminalProduction/Report.md">E31</a></p>
+<p>因此后期优化逐渐从“把每个块再算快一点”，转向“让多级共用一套调度与中间表示”。</p>
+<h3 id="detail-34">34．融合 Mip 时，每一级的量化都属于算法</h3>
+<p>逐级写 RGBA8 或 FP16，再从下一层读取，与一直在全精度寄存器中累加、最后才量化，一般不是同一算法。法线每级归一化、透明颜色的 Alpha 加权、sRGB 在线性空间滤波，也都不能被随意合并掉。</p>
+<p>项目的 HDR 与 LDR Mip Atlas 显式复现每级 FP16 转换，部分生产路径还限制到经过验证的设备与驱动，以保持原来 UAV 写入的朝零舍入行为。法线后缀每一级重新应用 RGBA8 量化；ORM 则按其实际整数盒滤波链复现。<a href="../Assets/ASTC%20Encoder/Runtime/Gpu/AstcGpuLdrFastMipAtlas.cs">S07</a> <a href="../Build/Standard4x4-r378-normal-fast-gles-joined-suffix-phone/ab-summary.json">E04</a> <a href="../Build/OrmFastJoinedAtlas/Report.md">E32</a></p>
+<p>这是数值一致性的边界，不是单凭“支持 FP16 LoadStore”就能判定的能力。跨 GPU 浮点实现、累加顺序和取整差异都可能改变权重选择，所以桌面重放时也必须说明与手机原始字节是否一致。</p>
+<h3 id="detail-35">35．融合下采样与编码，先让已有像素读取服务两个阶段</h3>
+<p>法线 Fast 的 FusedLoads 把相同源像素用于下采样与 ASTC 拟合，减少重复读取与中间工作。R341 在小米 GLES 完整链中，Bevel 从 <code>2.181</code> 降到 <code>1.925 ms</code>，Weave 从 <code>2.529</code> 到 <code>2.228 ms</code>，Organic 从 <code>2.494</code> 到 <code>2.286 ms</code>，六组 API 用例的 66 个 Mip 均保持原始块与采样一致。<a href="../Build/NormalFusedLoadsProduction/Report.md">E33</a></p>
+<p>其中只有 Bevel 越过了该轮 <code>2.175 ms</code> 的完整链线，另两张仍有缺口。优化达成逐字节等价，并不自动达成性能标准。后续才继续研究 Gather 与小 Mip 后缀，而不是重复扩大同一轮测试来寻找更好数字。</p>
+<h3 id="detail-36">36．Mip Atlas 的核心是共享调度，不只是把图拼在一起</h3>
+<p>HDR Medium Atlas 将生成级 Mip 1–4 的工作合并到图集上，并共享分类、seed 与稀疏消费者。每块保留所属 Mip、坐标和稳定 ordinal，结果再按级交付到目标纹理。</p>
+<p>R330 的小米完整链对照如下，均为同轮 P50，包含实际交付：</p>
+<div class="table-wrap" role="region" aria-label="实验数据表" tabindex="0"><table>
+<thead>
+<tr>
+<th>API / 图</th>
+<th style="text-align:right">Stock</th>
+<th style="text-align:right">Atlas</th>
+<th>输出检查</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Vulkan Arboretum</td>
+<td style="text-align:right">12.747 ms</td>
+<td style="text-align:right">9.942 ms</td>
+<td>11 级原始块、重复与采样一致</td>
+</tr>
+<tr>
+<td>Vulkan Evening</td>
+<td style="text-align:right">12.022 ms</td>
+<td style="text-align:right">9.008 ms</td>
+<td>同上</td>
+</tr>
+<tr>
+<td>Vulkan Lightmap</td>
+<td style="text-align:right">7.492 ms</td>
+<td style="text-align:right">6.756 ms</td>
+<td>同上</td>
+</tr>
+<tr>
+<td>GLES Arboretum</td>
+<td style="text-align:right">15.106 ms</td>
+<td style="text-align:right">12.410 ms</td>
+<td>同上</td>
+</tr>
+<tr>
+<td>GLES Evening</td>
+<td style="text-align:right">14.302 ms</td>
+<td style="text-align:right">11.449 ms</td>
+<td>同上</td>
+</tr>
+<tr>
+<td>GLES Lightmap</td>
+<td style="text-align:right">10.026 ms</td>
+<td style="text-align:right">9.487 ms</td>
+<td>同上</td>
+</tr>
+</tbody>
+</table></div>
+<p>Vulkan Lightmap 过了 <code>7.25 ms</code> 完整链线，其他五组仍未过。图集解决了一部分重复调度，剩余 Mip 与交付仍有成本。不能把它概括为“完整链问题已经解决”。<a href="../Build/HdrMediumAtlasRelease/Report.md">E06</a></p>
+<h3 id="detail-37">37．把极小尾级收进一个工作组，减少固定派发成本</h3>
+<p>HDR terminal 方案从现有 16×16 的 Mip 6 开始，在共享内存中生成 Mip 7–10，并在每次缩小后执行原来的 sanitization 和 FP16 量化。Fast 一次派发编码七个 ASTC 块，Medium 保留两次派发以维持有界拟合及变 Alpha 回退。</p>
+<p>R340 在小米六组用例中保持全部 11 级块与采样一致，环境图 Fast 节省约 <code>0.20–0.25 ms</code>，Medium 在测量集合里节省约 <code>0.50–1.16 ms</code>。Vulkan 仍走对应纹理拷贝，GLES 仍复用两个尾块的原生上传。<a href="../Build/HdrTerminalProduction/Report.md">E31</a> <a href="../Build/HdrTerminal/Report.md">E45</a></p>
+<p>这种融合依赖工作组内同步和明确的数据依赖。不能用一次普通跨组派发，假设前一组已经为后一组生成了父级数据。</p>
+<h3 id="detail-38">38．自然图生成级的 Medium，要独立优化，不能只看 Mip 0</h3>
+<p>生成级的内容与精度不同，适合的执行计划也可能变化。后期自然图 Medium 对 Mip 1–3 复用分类结果并选择专用执行路径，保持编码数学与完整链字节不变。</p>
+<p>R375 小米 GLES 中，Moss 完整链从 <code>8.599</code> 降至 <code>6.785 ms</code>，Wood 从 <code>8.982</code> 降至 <code>6.804 ms</code>，Fabric 从 <code>8.814</code> 降至 <code>6.969 ms</code>，三张均过 <code>7.25 ms</code> 线，全部 11 级原始块与采样一致。与此同时，Alpha Leaves 控制项仍慢，并未获得自然图收益。<a href="../Build/Standard4x4-r375-gles-natural-generated-medium-shared-selector-phone/ab-summary.json">E34</a></p>
+<p>这个结果说明，Mip 0 的成功路线不必原样复制到所有生成级；也说明按内容优化后仍需要控制图，检查分类成本与回退有没有伤及其他路径。</p>
+<h3 id="detail-39">39．减少生成级候选预算，可以有效，但必须承认质量变化</h3>
+<p>Alpha Thorough 后期将特定 separable 路线的生成级 Mip 1–3 限为前四个端点试探，并保留独立端点修正。它不是逐字节等价优化，而是有边界的搜索预算调整。</p>
+<p>R368 小米 GLES 中，Rings 完整链从 <code>24.195</code> 降至 <code>19.178 ms</code>，Leaves 从 <code>30.907</code> 降至 <code>28.025 ms</code>。Mip 0 和其余级保持原样；改变的级别用独立 Arm 解码核验。Rings 的 RGBA PSNR 最大下降约 <code>0.137 dB</code>，Leaves 约 <code>0.147 dB</code>；这些级别相对存档 Medium 的 RGBA PSNR 仍高出约 <code>0.018–0.075 dB</code>。<a href="../Build/Standard4x4-r368-alpha-thorough-generated-four-trials-production-phone/ab-summary.json">E35</a></p>
+<p>因此正确表述是：在所测生成级与实验质量约束下，以小幅质量下降换取完整链时间。不能写成“无损提速”，也不能用 Mip 0 的标准质量通过，代替生成级质量检查。</p>
+<h3 id="detail-40">40．按纹理语义定制融合链，能够继续减少中间资源</h3>
+<p>R380 的 ORM Fast JoinedAtlas 在两个派发中生成并编码全部生成级。第一遍按 64×64 源区域生成 Mip 1–4，共享内存每像素用一个 32 位值保存 RGBA8；只留下 Mip 4 供第二遍使用。第二遍处理 Mip 5–10，并直接写出原 GLES 尾级上传缓冲。</p>
+<p>小米 GLES 三图共 33 个 Mip 通过原始块与采样一致性检查：Plates 完整链从 <code>3.188</code> 降至 <code>2.948 ms</code>，Weathered 从 <code>3.053</code> 降至 <code>2.674 ms</code>，MaskMap 从 <code>1.838</code> 降至 <code>1.722 ms</code>。前两张仍高于 <code>2.175 ms</code>。<a href="../Build/OrmFastJoinedAtlas/Report.md">E32</a></p>
+<p>桌面回放曾发现 Plates、Weathered 部分双平面权重与手机不同，端点与平面选择一致。这提醒我们，跨硬件字节差异与同设备 A/B 等价是两条证据；最终的手机结论必须来自手机本身。</p>
+<h2 id="part-07">七、把压缩块交给硬件，也是编码器的一部分</h2>
+<h3 id="detail-41">41．零 CPU 回读依赖整个 Mip 的拷贝条件</h3>
+<p>Compute 用一个 <code>uint4</code> 承接一个 ASTC 块，即一个 RGBA32UI 纹素对应 16 字节压缩块。GPU 直拷需要整数输出格式可用、目标 ASTC 可采样，以及图形 API 支持相应拷贝。</p>
+<p>压缩纹理的区域拷贝还受块对齐限制。对 4×4 的 <code>2×2</code> 和 <code>1×1</code> 尾级，逻辑尺寸小于一个块，但物理上仍各占 16 字节，不能把它们当普通 4×4 区域写入。<a href="https://docs.unity3d.com/2022.3/Documentation/ScriptReference/Graphics.CopyTexture.html">COPY</a></p>
+<p>这也解释了为什么 5×5、6×6 等块尺寸会引入额外边界工作：编码成功、能导出 ASTC，与能把本次结果直接交给目标纹理，是两项能力。必须逐 Mip 规划交付，不能只检查 Mip 0。<a href="../Assets/ASTC%20Encoder/Runtime/Gpu/AstcGpuBackend.cs">S08</a></p>
+<h3 id="detail-42">42．32 字节的尾级，也可能触发毫秒级固定成本</h3>
+<p>为了交付两个小尾块，项目在 GLES 使用 GPU 写出的 pixel-unpack buffer，再由原生渲染回调执行压缩上传。数据留在 GPU 上，但回调、同步、状态切换与驱动行为仍可能有成本。</p>
+<p>R282 比较了逐级 Stock、EngineAtlas、混合原生拷贝和把全部十级都从 PBO 上传的 PackedNative。它们输出一致，但 Gradient Sky 的完整链分别约 <code>2.608 / 2.552 / 2.583 / 3.112 ms</code>。将更多工作放到原生回调，并没有变得更快。<a href="../Build/LdrGlesMipDelivery/Report.md">E36</a></p>
+<p>原生资源名也不是免费获得的。该工程中 <code>GetNative*Ptr</code> 会同步图形工作线程，应在资源建立后缓存，不能每级都调用，更不能把这部分成本不加说明地移出业务测量。</p>
+<h3 id="detail-43">43．失败的替代传输实验，能帮助停止错误方向</h3>
+<p>一个专门的 GLES 原生探针尝试把整数纹理的单个纹素，直接拷到 ASTC 的 2×2、1×1 尾级。小米 Adreno 驱动上，正常 4×4 对照和 shader→PBO 对照成功，尾级直接图像拷贝返回 <code>GL_INVALID_VALUE</code>。这条路线在该设备与驱动上不成立。</p>
+<p>后续探针又比较压缩 staging、直接 PBO，以及把 32 字节同步 map 到 CPU 再上传。2,268 个有效 GPU 样本中，带标记和不带标记的节省方向不稳定，没有建立可重复的 <code>0.3–0.7 ms</code> 收益。map 方案还引入同步 CPU 回读。<a href="../Build/GlesTinyTailNative/Report.md">E37</a></p>
+<p>实验的价值是排除路径，并确认正对照有效。不能在一个未交付新结果的“跳过上传”控制组上计时，再把省下的时间全部视为可实现优化。</p>
+<h2 id="part-08">八、异步、重放与跨帧预算决定优化能否进入公开 API</h2>
+<h3 id="detail-44">44．库自管提交与调用者录制命令，需要不同的资源方案</h3>
+<p>库自己提交命令时，可以持有工作区，插入完成 fence，等 GPU 执行后归还。公开 <code>Encoder.Encode(CommandBuffer, …)</code> 则允许调用者延迟执行、穿插其他任务，甚至重放。临时借来的间接参数缓冲若在录制后就归还，稍后执行的命令可能读到另一张图的计数。</p>
+<p>因此有些高效 owned 路线不能直接套到 caller 路线。项目为 caller 使用命令内管理的整数纹理、计数与有界派发，明确录制及重放语义。R379 的验证还故意在执行保存命令前提交另一张变 Alpha 图、清缓存，再重复保存命令，核对原始块和硬件采样。<a href="../Build/UiPaletteCallerLocal/Report.md">E38</a> <a href="../Assets/ASTC%20Encoder/Runtime/Gpu/AstcGpuHdrCommandLocal.cs">S09</a></p>
+<p>性能也必须分别验收。R371 的 HDR Medium caller Lightmap 在 Vulkan 从约 <code>9.348</code> 降至 <code>3.246 ms</code>，GLES 从 <code>10.924</code> 降至 <code>4.145 ms</code>，环境控制图则仍慢。这条收益属于对应公开 caller 路线，不能替代所有 owned 或 HDR 路线的结论。<a href="../Build/Standard4x4-r371-hdr-medium-caller-lightmap-production-phone/ab-summary.json">E39</a></p>
+<h3 id="detail-45">45．资源池的正确性边界是 GPU 完成，而非 C# 方法返回</h3>
+<p>间接参数、块缓冲、目标纹理与原生请求，都可能在 C# 函数返回后继续被 GPU 使用。取消任务通常只能停止后续交付，已经提交的资源仍需保留到完成。</p>
+<p>GLES 路线在最终回调后放入 <code>glFenceSync</code>，通过后续渲染线程回调以零超时轮询，完成后归还工作区。清缓存需要区分可立即清理的 shader 引用，与仍在执行的批次资源。原生请求采用稳定 ID 和设备 generation，避免旧回调访问已释放状态。<a href="../Build/StandardGlesAstcPboBuild/Production-Lifetime.md">E40</a> <a href="../Assets/ASTC%20Encoder/Runtime/Gpu/AstcGlesFenceTicket.cs">S10</a></p>
+<p>压力测试覆盖同一帧四次提交、提交间清缓存、不同目标、取消前后，以及奇数尺寸的 Mip 链。池暂时拿不到租约时，走已验证回退属于正常行为；不能把未获得快路自动判成编码失败，也不能释放仍被旧命令引用的缓冲来“腾位置”。</p>
+<h3 id="detail-46">46．条带跨帧优化的是单帧峰值，并会增加交付延迟</h3>
+<p>只限制每帧任务总纹素数，仍可能遇到一个超大任务把整帧压满。项目增加块对齐条带，每帧提交部分源行，把完整 Mip 0 的重工作拆开；整图分类结果可保留，但每条带的计数器与工作头必须正确重置。</p>
+<p>R374 的同一组合包覆盖 21 图、三档、两 API。显式启用 32 行条带后，每种 API 的 63 项都完成核验；最大单帧 GPU P95 为 GLES <code>1.488 ms</code>、Vulkan <code>1.560 ms</code>，低于 <code>2.5 ms</code> 预算。输出与整图路径的完整 Mip 0 原始块一致，相关完整链另行核验。<a href="../Build/Standard4x4-r374-standard-streaming-combined-phone/tiled-summary.json">E41</a></p>
+<p>这项结果不代表完整 Mip 链跨帧已全部解决，也不代表总压缩工作减少。1024 行按 32 行、每帧一条提交，需要 32 个提交帧；任务完成延迟、源图保持不变的时间和取消资源退役，都成为业务必须考虑的成本。<a href="../Assets/ASTC%20Encoder/Runtime/AstcCompressionQueue.Strips.cs">S11</a></p>
+<h3 id="detail-47">47．CPU 后端同样需要复用上下文，并维护父上下文寿命</h3>
+<p>GPU 不可用或需要 CPU 原始像素时，原生 Arm 后端仍是必要路径。每次调用都建立配置、查找表与工作内存，会引入与有效像素工作无关的成本。</p>
+<p>项目按格式、纹理语义、块尺寸、质量档、线程数、Alpha 权重和感知选项等组成键，复用 <code>AstcContext</code>，并通过 <code>parentContext</code> 共享只读表。共享意味着父对象不能早于子对象释放；缓存清理必须支持延后销毁。同步 RawPixelsInto 使用调用方输出缓冲，异步路径则先保存紧凑输入快照，避免后台线程在 await 后重新访问 Unity 纹理。<a href="../Assets/ASTC%20Encoder/Runtime/Cpu/AstcContextPool.cs">S12</a></p>
+<p>这里没有用单张桌面 CPU 数字推导移动端收益。可迁移的经验是把配置建立、内存分配和像素传输从压缩主循环中拆出来，同时验证池清理、并发和输入快照的所有权。</p>
+<h2 id="part-09">九、最后一道优化：让错误的好成绩无法混进结论</h2>
+<h3 id="detail-48">48．检查实际执行路径、构建身份与组合版本</h3>
+<p>最危险的“提速”是没有执行应有工作。早期 R197 高频 Medium 诊断中，Vulkan 原核把 64,512 个超出跨度条件的块标为已处理，跳过了正确回退，GPU 编码 P50 看起来只有 <code>23.643 ms</code>；强制正确回退后是 <code>75.560 ms</code>。前者不能作为有效性能基线。<a href="../Build/AndroidDevice-20261202-a40d005/GPU-ITERATION-197.md">E08</a></p>
+<p>另一种假象是没有运行新代码。早期 R217 的 APK 复用了旧计算着色器资产，直到解包核对资源 SHA-256 才发现。后续保留源码、包含文件、目标 shader、APK、输入和计时插件身份，并在设备上确认实际安装包。<a href="../Build/AndroidDevice-20261202-a40d005/GPU-ITERATION-217.md">E07</a></p>
+<p>跨平台验证也必须深入到实际产物。项目遇到过 HLSLcc 将 GLSL <code>bitCount</code> 的有符号结果赋给无符号变量，或对 <code>rgba32ui</code> 产生不合适读写声明的问题。主机 FXC 成功并不能证明 GLES 驱动可用；需要检查生成的 ESSL/SPIR-V，并由目标设备链接、执行和交付。固定格式 HDR 试拟合的后期 R376，在 GLES Arboretum 保持 11 级输出一致时，完整链从 <code>26.370</code> 降至 <code>22.757 ms</code>；同包混合 Alpha 压力图仍约需 <code>385.5 ms</code>，再次说明成功范围必须写清。<a href="../Build/NaturalThoroughGles311/Report.md">E42</a> <a href="../Build/Standard4x4-r376-hdr-thorough-gles-fixed-trials-production-phone/ab-summary.json">E43</a> <a href="../Build/HdrMediumCornersGlesSrv/summary.md">E46</a></p>
+<p>最后，多个单项优化分别通过，也不等于合入后的组合通过。工作区资源别名、路由优先级、裁剪、缓存清理和 generated-mip 分支都可能发生交互。正式结论应回到完整组合包，而非将历次最佳数字拼成一张“最终成绩表”。</p>
+<h2 id="part-10">十、目前这些证据支持什么结论</h2>
+<p>选用 R374 作为<strong>完整组合包的历史截面</strong>，能够避免把后续局部 A/B 与旧矩阵混在一起。它覆盖 21 张图、三档、两 API，共 126 个项目配置，另有 36 个 LDR Spark 对照。<a href="../Build/Standard4x4-r374-standard-streaming-combined-phone/tiled-summary.json">E41</a></p>
+<div class="table-wrap" role="region" aria-label="实验数据表" tabindex="0"><table>
+<thead>
+<tr>
+<th>R374 项目</th>
+<th>观测结果</th>
+<th>应如何理解</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Arm 质量聚合项</td>
+<td>两 API、三档、七类指标，42/42 项通过</td>
+<td>按该标准的聚合规则；不代表每张图每项都过线</td>
+</tr>
+<tr>
+<td>非法块与档位逆序</td>
+<td>两 API 汇总均为零</td>
+<td>属于该包已采集范围</td>
+</tr>
+<tr>
+<td>Mip 0 绝对时间/吞吐标记</td>
+<td>116/126 项通过</td>
+<td>调用入口按审计定义，HDR caller 与 owned 另列</td>
+</tr>
+<tr>
+<td>完整链时间标记</td>
+<td>84/126 项通过</td>
+<td>完整链仍有明确性能缺口</td>
+</tr>
+<tr>
+<td>32 行条带帧预算</td>
+<td>126/126 项通过，最大 P95 约 1.56 ms</td>
+<td>显式启用，解决峰值成本，交付需跨帧</td>
+</tr>
+<tr>
+<td>整套标准状态</td>
+<td><code>fail</code></td>
+<td>质量进展与性能缺口同时存在</td>
+</tr>
+</tbody>
+</table></div>
+<p>R375–R380 后续局部实验又改善了生成级 Medium、HDR 静态试拟合、法线后缀和 ORM 图集，但它们不是对 R374 全矩阵的一次完整替代。4×4 的成果也不能代表 5×5 至 12×12；大块的节点插值、每块工作量与合法模式集合都不同，必须用各自矩阵验收。</p>
+<p>这几百轮测试形成了一条稳定的优化顺序：先确认输入和实际执行；再把最终解码误差纳入选择；然后压缩活跃状态、缩小候选集合、组织稀疏与栅格工作；接着消除 Mip 和交付的固定成本；最后把改动放回公开 API 的生命周期和完整组合包中检验。</p>
+<p>真正有复用价值的结果，应同时说明五件事：<strong>省掉了什么工作，新增了什么成本，输出是否改变，收益在哪种分布上成立，什么情况下仍然失败。</strong> 当这些问题都能回答时，一次变快才会成为可维护的工程能力。</p>
+<h2 id="part-11">实验与实现索引</h2>
+<p>下表中的“早期 R”属于 <code>AndroidDevice-20261202-a40d005</code> 系列；“标准 R”属于 <code>Standard4x4</code> 系列。两者编号独立。</p>
+<div class="table-wrap" role="region" aria-label="实验数据表" tabindex="0"><table>
+<thead>
+<tr>
+<th>标记</th>
+<th>原始证据及用途</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><a href="benchmarks/ASTC_GPU_Quality_Performance_Standard.md">E01</a></td>
+<td>质量、性能、语料与计时规程</td>
+</tr>
+<tr>
+<td><a href="../Build/AndroidDevice-20261202-a40d005/GPU-ITERATION-197.md">E02</a></td>
+<td>早期与同档 Arm 比较的规则与结果示例</td>
+</tr>
+<tr>
+<td><a href="../Build/AndroidDevice-20261202-a40d005/GPU-ITERATION-187.md">E03</a></td>
+<td>早期 R187，高命中 Q10、零命中回退与多种计时</td>
+</tr>
+<tr>
+<td><a href="../Build/Standard4x4-r378-normal-fast-gles-joined-suffix-phone/ab-summary.json">E04</a></td>
+<td>标准 R378，法线生成级后缀及配对统计</td>
+</tr>
+<tr>
+<td><a href="../Build/Standard4x4-r377-hdr-fast-gles-current-atlas-phases-phone/ab-summary.json">E05</a></td>
+<td>标准 R377，完整 HDR 链与中间标记干扰</td>
+</tr>
+<tr>
+<td><a href="../Build/HdrMediumAtlasRelease/Report.md">E06</a></td>
+<td>标准 R330/R338，HDR Medium Atlas、量化与采样设置</td>
+</tr>
+<tr>
+<td><a href="../Build/AndroidDevice-20261202-a40d005/GPU-ITERATION-217.md">E07</a></td>
+<td>早期 R217，公开入口、端点字段及旧 shader 缓存</td>
+</tr>
+<tr>
+<td><a href="../Build/AndroidDevice-20261202-a40d005/GPU-ITERATION-197.md">E08</a></td>
+<td>早期 R197，Alpha 预算与错误跳过回退</td>
+</tr>
+<tr>
+<td><a href="../Build/HdrFastScalarCache/Report.md">E09</a></td>
+<td>HDR scalar-cache/reload 桌面对照</td>
+</tr>
+<tr>
+<td><a href="../Build/AndroidDevice-20261202-a40d005/GPU-ITERATION-39-41.md">E10</a></td>
+<td>早期 R39–41，静态分档、紧凑调度与误差缓存</td>
+</tr>
+<tr>
+<td><a href="../Build/AndroidDevice-20261202-a40d005/GPU-ITERATION-91-93.md">E11</a></td>
+<td>早期 R91–93，单次派发与固定打包</td>
+</tr>
+<tr>
+<td><a href="../Build/AndroidDevice-20261202-a40d005/GPU-ITERATION-141-142.md">E12</a></td>
+<td>早期 R141–142，打包反例与工作包压缩</td>
+</tr>
+<tr>
+<td><a href="../Build/StandardLdr4x4WeatheredPrebiasedAb/summary.md">E13</a></td>
+<td>ORM 五节点、预偏置解码与线程组对照</td>
+</tr>
+<tr>
+<td><a href="../Build/NormalFusedLoadsR341/Report.md">E14</a></td>
+<td>法线 Gather 和 FusedLoads 的桌面筛选</td>
+</tr>
+<tr>
+<td><a href="../Build/FastGatherRgba/Report.md">E15</a></td>
+<td>Gather 的通道与 2×2 顺序恢复</td>
+</tr>
+<tr>
+<td><a href="../Build/Standard4x4-r372-fast-ui-gather-owned-phone/ab-summary.json">E16</a></td>
+<td>标准 R372，RGB 诊断入口与 RGBA owned 对照</td>
+</tr>
+<tr>
+<td><a href="../Build/AndroidDevice-20261202-a40d005/GPU-ITERATION-159.md">E17</a></td>
+<td>早期 R159，首遍内联合并退化及同包 R158 控制</td>
+</tr>
+<tr>
+<td><a href="../Build/NaturalFastExactSaving/Report.md">E18</a></td>
+<td>标准 R333，分类、空派发与 Direct 控制</td>
+</tr>
+<tr>
+<td><a href="../Build/AndroidDevice-20261202-a40d005/GPU-ITERATION-112-113.md">E19</a></td>
+<td>早期 R112–113，工作组批量收集与独立扫描</td>
+</tr>
+<tr>
+<td><a href="../Build/WeatheredWeightedRaster/summary.md">E20</a></td>
+<td>ORM 栅格 Weighted 与稀疏 continuation</td>
+</tr>
+<tr>
+<td><a href="../Build/HdrMediumAtlasBrightReview/Report.md">E21</a></td>
+<td>标准 R326，HDR Bright 工作包身份与重复错误</td>
+</tr>
+<tr>
+<td><a href="../Build/AndroidDevice-20261202-a40d005/GPU-ITERATION-105-108.md">E22</a></td>
+<td>早期 R105–108，启发式直接选模与解码择优</td>
+</tr>
+<tr>
+<td><a href="../Build/AlphaFastSeparablePacked/Report.md">E23</a></td>
+<td>精确 separable Alpha、拒绝规则及压力图</td>
+</tr>
+<tr>
+<td><a href="../Build/NaturalThoroughProduction/Report.md">E24</a></td>
+<td>Natural Thorough 消融与标准 R311 生产接入记录</td>
+</tr>
+<tr>
+<td><a href="../Build/Standard4x4NormalMediumSparseAb/summary.md">E25</a></td>
+<td>Normal Medium 代理误差门槛与角度压力测试</td>
+</tr>
+<tr>
+<td><a href="../Build/WeatheredTwoNodeScores/summary.md">E26</a></td>
+<td>ORM 两节点误差与静态插值算术复用</td>
+</tr>
+<tr>
+<td><a href="../Build/HdrCaptureReview/summary.md">E27</a></td>
+<td>标准 R19–22，HDR 位流字段与独立解码复核</td>
+</tr>
+<tr>
+<td><a href="../Build/HdrOwnedStress/summary.md">E28</a></td>
+<td>HDR 混合 Alpha、奇数尺寸与同帧资源压力</td>
+</tr>
+<tr>
+<td><a href="../Build/HdrMediumGlesLean/summary.md">E29</a></td>
+<td>HDR Medium 筛选阈值和 oracle 的边界</td>
+</tr>
+<tr>
+<td><a href="../Build/ThoroughP99/Report.md">E30</a></td>
+<td>Alpha 局部权重重标记与 P99 修正</td>
+</tr>
+<tr>
+<td><a href="../Build/HdrTerminalProduction/Report.md">E31</a></td>
+<td>HDR terminal 原理及标准 R340 真机结果</td>
+</tr>
+<tr>
+<td><a href="../Build/OrmFastJoinedAtlas/Report.md">E32</a></td>
+<td>标准 R380，ORM JoinedAtlas 与完整链实测</td>
+</tr>
+<tr>
+<td><a href="../Build/NormalFusedLoadsProduction/Report.md">E33</a></td>
+<td>标准 R341，法线 FusedLoads 完整链</td>
+</tr>
+<tr>
+<td><a href="../Build/Standard4x4-r375-gles-natural-generated-medium-shared-selector-phone/ab-summary.json">E34</a></td>
+<td>标准 R375，自然图生成级 Medium</td>
+</tr>
+<tr>
+<td><a href="../Build/Standard4x4-r368-alpha-thorough-generated-four-trials-production-phone/ab-summary.json">E35</a></td>
+<td>标准 R368，生成级 Alpha 四试探与质量变化</td>
+</tr>
+<tr>
+<td><a href="../Build/LdrGlesMipDelivery/Report.md">E36</a></td>
+<td>标准 R282，Atlas 与多种原生交付</td>
+</tr>
+<tr>
+<td><a href="../Build/GlesTinyTailNative/Report.md">E37</a></td>
+<td>GLES 小尾级直拷失败、PBO/map 对照</td>
+</tr>
+<tr>
+<td><a href="../Build/UiPaletteCallerLocal/Report.md">E38</a></td>
+<td>caller-local UI 的延迟执行与重放设计</td>
+</tr>
+<tr>
+<td><a href="../Build/Standard4x4-r371-hdr-medium-caller-lightmap-production-phone/ab-summary.json">E39</a></td>
+<td>标准 R371，caller Lightmap 与环境控制</td>
+</tr>
+<tr>
+<td><a href="../Build/StandardGlesAstcPboBuild/Production-Lifetime.md">E40</a></td>
+<td>原生 GLES 请求、资源池与完成生命周期</td>
+</tr>
+<tr>
+<td><a href="../Build/Standard4x4-r374-standard-streaming-combined-phone/tiled-summary.json">E41</a></td>
+<td>标准 R374，全组合矩阵及条带审计</td>
+</tr>
+<tr>
+<td><a href="../Build/NaturalThoroughGles311/Report.md">E42</a></td>
+<td>GLES 生成着色器的移植与资源声明</td>
+</tr>
+<tr>
+<td><a href="../Build/Standard4x4-r376-hdr-thorough-gles-fixed-trials-production-phone/ab-summary.json">E43</a></td>
+<td>标准 R376，HDR 固定试拟合与混合 Alpha 控制</td>
+</tr>
+<tr>
+<td><a href="../Build/NaturalThoroughPruning/Report.md">E44</a></td>
+<td>Natural Thorough 双平面与位移端点的消融</td>
+</tr>
+<tr>
+<td><a href="../Build/HdrTerminal/Report.md">E45</a></td>
+<td>HDR terminal 的逐级量化、共享内存与派发细节</td>
+</tr>
+<tr>
+<td><a href="../Build/HdrMediumCornersGlesSrv/summary.md">E46</a></td>
+<td>GLES HDR 的读写资源声明与 seed/final 分离</td>
+</tr>
+<tr>
+<td><a href="../Build/AndroidDevice-20261202-a40d005/GPU-ITERATION-250B.md">E47</a></td>
+<td>早期 R250B，12×12 共享权重节点与精确误差复用</td>
+</tr>
+</tbody>
+</table></div>
+<p>实现入口：<a href="benchmarks/astc-standard-corpus-v1.json">语料清单</a> · <a href="../Native/Android/AstcGpuTimestamp.cpp">GPU 计时</a> · <a href="../Assets/ASTC%20Encoder/Runtime/Gpu/Shaders/AstcGpuFitTiers4x4.hlsl">4×4 试拟合</a> · <a href="../Assets/ASTC%20Encoder/Runtime/Gpu/Shaders/AstcGpuFit4x4.hlsl">解码计分</a> · <a href="../Assets/ASTC%20Encoder/Runtime/Gpu/Shaders/AstcGpuCore.hlsl">通用编码核</a> · <a href="../Assets/ASTC%20Encoder/Editor/AstcComputeShaderStripper.cs">构建裁剪</a> · <a href="../Assets/ASTC%20Encoder/Runtime/Gpu/AstcGpuLdrFastMipAtlas.cs">Mip Atlas 适用条件</a> · <a href="../Assets/ASTC%20Encoder/Runtime/Gpu/AstcGpuBackend.cs">GPU 后端</a> · <a href="../Assets/ASTC%20Encoder/Runtime/Gpu/AstcGpuHdrCommandLocal.cs">caller HDR</a> · <a href="../Assets/ASTC%20Encoder/Runtime/Gpu/AstcGlesFenceTicket.cs">GLES 完成轮询</a> · <a href="../Assets/ASTC%20Encoder/Runtime/AstcCompressionQueue.Strips.cs">条带队列</a> · <a href="../Assets/ASTC%20Encoder/Runtime/Cpu/AstcContextPool.cs">CPU 上下文池</a>。</p>
+<p>规范核对：<a href="https://registry.khronos.org/DataFormat/specs/1.4/dataformat.1.4.html">Khronos ASTC 数据格式</a> · <a href="https://docs.unity3d.com/2022.3/Documentation/ScriptReference/Graphics.CopyTexture.html">Unity 2022.3 CopyTexture</a> · <a href="https://registry.khronos.org/OpenGL/extensions/EXT/EXT_disjoint_timer_query.txt">EXT_disjoint_timer_query</a>。规范说明通用规则，正文中的性能与适用条件以项目捕获为依据。</p>
+
+<footer class="endnote"><p>本篇是历史实验复盘。性能数字保留原设备、入口和计时边界；各轮最佳值不代表一个统一发布版本。</p><a href="Runtime-ASTC-Optimization-Retrospective-CN.md">阅读 Markdown 原稿</a><a href="benchmarks/Runtime-ASTC-Optimization-Evidence-2026-12-10.json">查看数据快照</a><a href="#article-title">回到开头 ↑</a></footer></main></div>
+<script>
+document.querySelector('#print').addEventListener('click',()=>window.print());
+const bar=document.querySelector('.progress');
+const update=()=>{const n=document.documentElement.scrollHeight-innerHeight;bar.style.width=(n>0?100*scrollY/n:0)+'%';};
+addEventListener('scroll',update,{passive:true});addEventListener('resize',update);update();
+const links=[...document.querySelectorAll('.sidebar nav a')];
+if('IntersectionObserver' in window){const observer=new IntersectionObserver(entries=>{for(const e of entries){if(e.isIntersecting){for(const a of links)a.classList.toggle('active',a.hash==='#'+e.target.id);}}},{rootMargin:'-8% 0px -70% 0px'});for(const h of document.querySelectorAll('h2[id]'))observer.observe(h);}
+</script></body></html>

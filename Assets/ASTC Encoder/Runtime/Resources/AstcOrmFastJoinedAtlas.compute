@@ -1,0 +1,152 @@
+#pragma only_renderers gles3
+#pragma kernel EncodeLargeMips
+#pragma kernel EncodeSmallMips
+
+#define BLOCK_X 4
+#define BLOCK_Y 4
+#define ASTC_FIT_SRGB_SOURCE
+#define ASTC_FIT_STATIC_LINEAR
+
+Texture2D<float4> _AstcSourceTex;
+Texture2D<uint> _Mip4Input;
+RWTexture2D<uint> _Mip4Output;
+RWTexture2D<uint4> _BlockAtlas;
+RWStructuredBuffer<uint4> _TailBlocks;
+groupshared uint colors[1365];
+static uint mipSide;
+static uint mipOffset;
+
+uint PackBytes(uint4 color)
+{
+    return color.r | (color.g << 8u) | (color.b << 16u) | (color.a << 24u);
+}
+
+uint ReducePacked(uint a, uint b, uint c, uint d)
+{
+    // Two independent unsigned 16-bit sums keep all four byte channels isolated.
+    const uint mask = 0x00ff00ffu;
+    uint even = (((a & mask) + (b & mask) + (c & mask) + (d & mask) + 0x00020002u) >> 2u) & mask;
+    uint odd = ((((a >> 8u) & mask) + ((b >> 8u) & mask) + ((c >> 8u) & mask) +
+                 ((d >> 8u) & mask) + 0x00020002u) >> 2u) & mask;
+    return even | (odd << 8u);
+}
+
+uint SourceMip1(uint2 output)
+{
+    uint2 origin = output * 2u;
+    uint4 a = (uint4)(_AstcSourceTex.Load(int3(origin, 0)) * 255.0 + 0.5);
+    uint4 b = (uint4)(_AstcSourceTex.Load(int3(origin + uint2(1u, 0u), 0)) * 255.0 + 0.5);
+    uint4 c = (uint4)(_AstcSourceTex.Load(int3(origin + uint2(0u, 1u), 0)) * 255.0 + 0.5);
+    uint4 d = (uint4)(_AstcSourceTex.Load(int3(origin + uint2(1u, 1u), 0)) * 255.0 + 0.5);
+    return PackBytes((a + b + c + d + 2u) >> 2u);
+}
+
+uint DownsampleShared(uint2 next, uint side, uint offset)
+{
+    uint i = offset + 2u * (next.y * side + next.x);
+    return ReducePacked(colors[i], colors[i + 1u], colors[i + side], colors[i + side + 1u]);
+}
+
+uint SourceMip5(uint2 output)
+{
+    uint2 origin = output * 2u;
+    uint a = _Mip4Input.Load(int3(origin, 0));
+    uint b = _Mip4Input.Load(int3(origin + uint2(1u, 0u), 0));
+    uint c = _Mip4Input.Load(int3(origin + uint2(0u, 1u), 0));
+    uint d = _Mip4Input.Load(int3(origin + uint2(1u, 1u), 0));
+    return ReducePacked(a, b, c, d);
+}
+
+float4 LoadAtlasTexel(uint2 texel)
+{
+    uint packed = colors[mipOffset + texel.x + mipSide * texel.y];
+    return float4((packed >> uint4(0u, 8u, 16u, 24u)) & 255u) * (1.0 / 255.0);
+}
+
+#define _AstcSrcWidth mipSide
+#define _AstcSrcHeight mipSide
+#define ASTC_FIT_ATLAS_SOURCE
+#include "../Gpu/Shaders/AstcGpuFit4x4.hlsl"
+
+uint4 EncodeBlock(uint2 tile)
+{
+    float4 pixels[16], low, high, sum;
+    uint4 block;
+    if (!AstcLoadFit4x4(tile, true, pixels, low, high, sum, block))
+    {
+        uint2 error;
+        block = AstcFitFast4x4(pixels, low, high, sum, min(mipSide, 4u), error);
+    }
+    return block;
+}
+
+void GenerateLaterLevels(bool small, uint2 group, uint lane)
+{
+    uint offset = 0u;
+    [unroll] for (uint side = 16u; side >= 1u; side >>= 1u)
+    {
+        if (!small && side < 4u)
+            break;
+        uint nextOffset = offset + 4u * side * side;
+        for (uint index = lane; index < side * side; index += 128u)
+        {
+            uint2 xy = uint2(index % side, index / side);
+            uint value = DownsampleShared(xy, 2u * side, offset);
+            colors[nextOffset + index] = value;
+            if (!small && side == 4u)
+                _Mip4Output[group * 4u + xy] = value;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        offset = nextOffset;
+    }
+}
+
+void EncodeLevels(bool small, uint2 group, uint lane)
+{
+    if (lane >= (small ? 87u : 85u))
+        return;
+    // The first three levels own 64, 16 and 4 blocks. Each smaller level has one.
+    uint level = (uint)(lane >= 64u) + (uint)(lane >= 80u) + (uint)(lane >= 84u);
+    if (small)
+        level += (uint)(lane >= 85u) + (uint)(lane >= 86u);
+    mipSide = 32u >> level;
+    mipOffset = (4096u - 4u * mipSide * mipSide) / 3u;
+    uint columns = max(1u, mipSide >> 2u);
+    uint previousBlocks = level < 4u ? (256u - 4u * columns * columns) / 3u : 81u + level;
+    uint index = lane - previousBlocks;
+    uint2 tile = uint2(index % columns, index / columns);
+    uint4 block = EncodeBlock(tile);
+    uint packedRow = 16u - (16u >> level);
+    if (small && level >= 4u)
+        _TailBlocks[level - 4u] = block;
+    else
+        _BlockAtlas[group * columns + tile + uint2(0u, small ? 240u + packedRow : 16u * packedRow)] = block;
+}
+
+[numthreads(128, 1, 1)]
+void EncodeLargeMips(uint2 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    [unroll] for (uint i = 0u; i < 8u; ++i)
+    {
+        uint index = 128u * i + lane;
+        uint2 texel = uint2(index & 31u, index >> 5u);
+        colors[index] = SourceMip1(group * 32u + texel);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    GenerateLaterLevels(false, group, lane);
+    EncodeLevels(false, group, lane);
+}
+
+[numthreads(128, 1, 1)]
+void EncodeSmallMips(uint lane : SV_GroupIndex)
+{
+    [unroll] for (uint i = 0u; i < 8u; ++i)
+    {
+        uint index = 128u * i + lane;
+        uint2 texel = uint2(index & 31u, index >> 5u);
+        colors[index] = SourceMip5(texel);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    GenerateLaterLevels(true, 0u, lane);
+    EncodeLevels(true, 0u, lane);
+}

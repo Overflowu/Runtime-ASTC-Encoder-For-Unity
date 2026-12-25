@@ -1,0 +1,445 @@
+#pragma only_renderers vulkan gles3
+#pragma use_dxc
+#pragma kernel Med6Hdr_Smooth1P_Med  M6H_SMOOTH_MED=1 ASTC6H_USE_ERR_META=1 ASTC6H_USE_CHECKER18=1
+#pragma kernel Med6Hdr_Smooth1P_Tho  M6H_SMOOTH_THO=1 ASTC6H_USE_ERR_META=1
+#pragma kernel Med6Hdr_TexCem7_Med   M6H_TEXC7_MED=1  ASTC6H_USE_ERR_META=1 ASTC6H_USE_QUAD_LNS=1
+#pragma kernel Med6Hdr_TexCem11_Med  M6H_TEXC11_MED=1 ASTC6H_USE_ERR_META=1 ASTC6H_USE_QUAD_LNS=1
+#pragma kernel Med6Hdr_TexCem7   M6H_TEXC7=1  ASTC6H_USE_ERR_META=1 ASTC6H_ALLOW_ITER2=1 ASTC6H_USE_QUAD_LNS=1
+#pragma kernel Med6Hdr_TexCem11  M6H_TEXC11=1 ASTC6H_USE_ERR_META=1 ASTC6H_USE_Q10=1 ASTC6H_USE_QUAD_LNS=1
+#pragma kernel Med6Hdr_DP        M6H_DP=1     ASTC6H_USE_ERR_META=1 ASTC6H_USE_DP=1
+#pragma kernel Med6Hdr_P2        M6H_P2=1     ASTC6H_USE_ERR_META=1 ASTC6H_USE_P2=1
+
+#include "../Gpu/Shaders/AstcGpuSixHdrTile.hlsl"
+
+ByteAddressBuffer _AstcQueueRead;
+
+#if defined(M6H_SMOOTH_MED)
+[numthreads(64, 1, 1)]
+void Med6Hdr_Smooth1P_Med(uint3 id : SV_DispatchThreadID)
+{
+    if (_AstcQueueRead.Load(16u) == 0u) return;
+    uint count = _AstcQueueRead.Load(12u);
+    if (id.x >= count) return;
+    uint packed = _AstcQueueRead.Load(32u + id.x * 4u);
+    uint2 tile = uint2(packed & 0xFFFFu, packed >> 16u);
+
+    uint4 meta = _AstcBlockMeta[tile];
+    float3 e0, e1, meanL; uint ccs, flags; float minCcs, maxCcs;
+    UnpackHdrMeta6(meta, e0, e1, meanL, ccs, flags, minCcs, maxCcs);
+    if ((flags & 1u) != 0u || ((flags & 2u) == 0u)) return;
+
+    uint prevErr = _AstcErrorTex[tile];
+    uint2 origin = tile * 6u;
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+    uint anisoX = (flags >> 3u) & 1u;
+
+    uint bestErr = prevErr;
+    uint4 bestBlk = 0u;
+    uint improved = 0u;
+
+    [loop] for (uint ci = 0u; ci < 3u; ++ci)
+    {
+        if (ci == 2u && bestErr < 36u) break;
+        uint bm, gx, gy, wq, bpr;
+        if (ci == 0u)      { bm = (anisoX != 0u) ? 0x21fu : 0x313u; gx = (anisoX != 0u) ? 2u : 6u; gy = (anisoX != 0u) ? 6u : 2u; wq = ASTC_QUANT_32; bpr = 5u; }
+        else if (ci == 1u) { bm = (anisoX != 0u) ? 0x0d3u : 0x073u; gx = (anisoX != 0u) ? 5u : 4u; gy = (anisoX != 0u) ? 4u : 5u; wq = ASTC_QUANT_8;  bpr = 3u; }
+        else               { bm = (anisoX != 0u) ? 0x3eeu : 0x2a2u; gx = (anisoX != 0u) ? 3u : 5u; gy = (anisoX != 0u) ? 5u : 3u; wq = ASTC_QUANT_16; bpr = 4u; }
+
+        uint4 candBlk;
+        uint candErr = EncodeGrid1P_HdrCem11_Checker18(origin, last, e0, e1, bm, gx, gy, wq, bpr, 0u, candBlk);
+        if (candErr < bestErr) { bestErr = candErr; bestBlk = candBlk; improved = 1u; }
+        if (bestErr < 20u) break;
+    }
+
+    if (improved != 0u)
+    {
+        _AstcDestTex[tile] = bestBlk;
+        _AstcErrorTex[tile] = bestErr;
+    }
+}
+#endif
+
+#if defined(M6H_SMOOTH_THO)
+[numthreads(64, 1, 1)]
+void Med6Hdr_Smooth1P_Tho(uint3 id : SV_DispatchThreadID)
+{
+    uint count = _AstcQueueRead.Load(12u);
+    if (id.x >= count) return;
+    uint packed = _AstcQueueRead.Load(32u + id.x * 4u);
+    uint2 tile = uint2(packed & 0xFFFFu, packed >> 16u);
+
+    uint4 meta = _AstcBlockMeta[tile];
+    float3 e0, e1, meanL; uint ccs, flags; float minCcs, maxCcs;
+    UnpackHdrMeta6(meta, e0, e1, meanL, ccs, flags, minCcs, maxCcs);
+    if ((flags & 1u) != 0u || ((flags & 2u) == 0u)) return;
+
+    uint prevErr = _AstcErrorTex[tile];
+    uint2 origin = tile * 6u;
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+    uint anisoX = (flags >> 3u) & 1u;
+
+    uint bestErr = prevErr;
+    uint4 bestBlk = 0u;
+    uint improved = 0u;
+
+    [loop] for (uint ci = 0u; ci < 4u; ++ci)
+    {
+        uint bm, gx, gy, wq, bpr;
+        if (ci == 0u)      { bm = (anisoX != 0u) ? 0x0d3u : 0x073u; gx = (anisoX != 0u) ? 5u : 4u; gy = (anisoX != 0u) ? 4u : 5u; wq = ASTC_QUANT_8;  bpr = 3u; }
+        else if (ci == 1u) { bm = (anisoX != 0u) ? 0x3eeu : 0x2a2u; gx = (anisoX != 0u) ? 3u : 5u; gy = (anisoX != 0u) ? 5u : 3u; wq = ASTC_QUANT_16; bpr = 4u; }
+        else if (ci == 2u) { bm = (anisoX != 0u) ? 0x21fu : 0x313u; gx = (anisoX != 0u) ? 2u : 6u; gy = (anisoX != 0u) ? 6u : 2u; wq = ASTC_QUANT_32; bpr = 5u; }
+        else               { bm = (anisoX != 0u) ? 0x073u : 0x0d3u; gx = (anisoX != 0u) ? 4u : 5u; gy = (anisoX != 0u) ? 5u : 4u; wq = ASTC_QUANT_8;  bpr = 3u; }
+
+        uint4 candBlk;
+        uint candErr = EncodeGrid1P_HdrCem11(origin, last, e0, e1, bm, gx, gy, wq, bpr, 0u, candBlk);
+        if (candErr < bestErr) { bestErr = candErr; bestBlk = candBlk; improved = 1u; }
+    }
+
+    if (improved != 0u)
+    {
+        _AstcDestTex[tile] = bestBlk;
+        _AstcErrorTex[tile] = bestErr;
+    }
+}
+#endif
+
+#if defined(M6H_TEXC7_MED)
+[numthreads(64, 1, 1)]
+void Med6Hdr_TexCem7_Med(uint3 id : SV_DispatchThreadID)
+{
+    if (_AstcQueueRead.Load(20u) == 0u) return;
+    uint count = _AstcQueueRead.Load(12u);
+    if (id.x >= count) return;
+    uint packed = _AstcQueueRead.Load(32u + id.x * 4u);
+    uint2 tile = uint2(packed & 0xFFFFu, packed >> 16u);
+
+    uint4 meta = _AstcBlockMeta[tile];
+    float3 e0, e1, meanL; uint ccs, flags; float minCcs, maxCcs;
+    UnpackHdrMeta6(meta, e0, e1, meanL, ccs, flags, minCcs, maxCcs);
+    if ((flags & 3u) != 0u || ((flags >> 2u) & 1u) != 0u) return;
+
+    uint prevErr = _AstcErrorTex[tile];
+    uint2 origin = tile * 6u;
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+
+    float3 c7E0 = e0, c7E1 = e1;
+    uint4 candBlk;
+    uint candErr = Encode6x6Q5_HdrCem7(origin, last, c7E0, c7E1, 1u, candBlk);
+    if (candErr < prevErr)
+    {
+        _AstcDestTex[tile] = candBlk;
+        _AstcErrorTex[tile] = candErr;
+    }
+}
+#endif
+
+#if defined(M6H_TEXC11_MED)
+[numthreads(64, 1, 1)]
+void Med6Hdr_TexCem11_Med(uint3 id : SV_DispatchThreadID)
+{
+    if (_AstcQueueRead.Load(20u) == 0u) return;
+    uint count = _AstcQueueRead.Load(12u);
+    if (id.x >= count) return;
+    uint packed = _AstcQueueRead.Load(32u + id.x * 4u);
+    uint2 tile = uint2(packed & 0xFFFFu, packed >> 16u);
+
+    uint4 meta = _AstcBlockMeta[tile];
+    float3 e0, e1, meanL; uint ccs, flags; float minCcs, maxCcs;
+    UnpackHdrMeta6(meta, e0, e1, meanL, ccs, flags, minCcs, maxCcs);
+    if ((flags & 3u) != 0u) return;
+
+    uint usedCem7 = (flags >> 2u) & 1u;
+    uint anisoX   = (flags >> 3u) & 1u;
+    uint highSpan = (flags >> 4u) & 1u;
+    uint prevErr  = _AstcErrorTex[tile];
+    uint medGate  = (highSpan != 0u) ? 82000u : 75000u;
+    if (usedCem7 == 0u || prevErr < medGate) return;
+
+    uint2 origin = tile * 6u;
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+
+    uint4 candBlk;
+    uint candErr = EncodeGrid1P_HdrCem11(origin, last, e0, e1,
+        (anisoX != 0u) ? 0x143u : 0x04fu, (anisoX != 0u) ? 6u : 4u, (anisoX != 0u) ? 4u : 6u,
+        ASTC_QUANT_6, 3u, 2u, candBlk);
+    if (candErr < prevErr)
+    {
+        _AstcDestTex[tile] = candBlk;
+        _AstcErrorTex[tile] = candErr;
+    }
+}
+#endif
+
+#if defined(M6H_TEXC7)
+[numthreads(64, 1, 1)]
+void Med6Hdr_TexCem7(uint3 id : SV_DispatchThreadID)
+{
+    uint count = _AstcQueueRead.Load(12u);
+    if (id.x >= count) return;
+    uint packed = _AstcQueueRead.Load(32u + id.x * 4u);
+    uint2 tile = uint2(packed & 0xFFFFu, packed >> 16u);
+
+    uint4 meta = _AstcBlockMeta[tile];
+    float3 e0, e1, meanL; uint ccs, flags; float minCcs, maxCcs;
+    UnpackHdrMeta6(meta, e0, e1, meanL, ccs, flags, minCcs, maxCcs);
+    if ((flags & 3u) != 0u) return;
+
+    uint prevErr = _AstcErrorTex[tile];
+    uint usedCem7 = (flags >> 2u) & 1u;
+    uint anisoX   = (flags >> 3u) & 1u;
+    uint highSpan = (flags >> 4u) & 1u;
+    uint isTho    = (_AstcQuality >= 2u) ? 1u : 0u;
+    uint isBright = (max(max(e0.r, max(e0.g, e0.b)), max(e1.r, max(e1.g, e1.b))) >= 34500.0) ? 1u : 0u;
+
+    uint run118 = ((usedCem7 == 0u) || (isTho != 0u && prevErr >= ((highSpan != 0u) ? ((isBright != 0u) ? 18000u : 78000u) : 18000u))) ? 1u : 0u;
+    uint numQ6  = (isTho != 0u)
+        ? ((highSpan != 0u) ? ((isBright != 0u) ? ((prevErr >= 75000u) ? 2u : ((prevErr >= 24000u) ? 1u : 0u))
+                                                : ((prevErr >= 105000u) ? 1u : 0u))
+                            : ((prevErr >= 45000u) ? 2u : 1u))
+        : 0u;
+    uint numQ8  = (isTho != 0u)
+        ? ((highSpan != 0u) ? ((isBright != 0u) ? ((prevErr >= 65000u) ? 2u : ((prevErr >= 26000u) ? 1u : 0u))
+                                                : ((prevErr >= 120000u) ? 1u : 0u))
+                            : ((prevErr >= 65000u) ? 1u : 0u))
+        : 0u;
+    if (run118 == 0u && numQ6 == 0u && numQ8 == 0u) return;
+
+    uint2 origin = tile * 6u;
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+
+    uint bestErr = prevErr;
+    uint4 bestBlk = 0u;
+    uint improved = 0u;
+
+    uint it118 = (usedCem7 == 0u && isTho != 0u && prevErr >= ((highSpan != 0u) ? ((isBright != 0u) ? 18000u : 78000u) : 18000u)) ? 2u : 1u;
+    if (run118 != 0u)
+    {
+        float3 c7E0 = e0, c7E1 = e1;
+        uint4 candBlk;
+        uint candErr = Encode6x6Q5_HdrCem7(origin, last, c7E0, c7E1, it118, candBlk);
+        if (candErr < bestErr) { bestErr = candErr; bestBlk = candBlk; improved = 1u; }
+    }
+
+    [loop] for (uint c6 = 0u; c6 < numQ6; ++c6)
+    {
+        uint ax = (c6 == 0u) ? anisoX : (1u - anisoX);
+        uint4 candBlk;
+        uint candErr = EncodeGrid1P_HdrCem7(origin, last, e0, e1,
+            (ax != 0u) ? 0x163u : 0x06fu, (ax != 0u) ? 6u : 5u, (ax != 0u) ? 5u : 6u,
+            ASTC_QUANT_6, 3u, 2u, candBlk);
+        if (candErr < bestErr) { bestErr = candErr; bestBlk = candBlk; improved = 1u; }
+    }
+
+    [loop] for (uint c8 = 0u; c8 < numQ8; ++c8)
+    {
+        uint ax = (c8 == 0u) ? anisoX : (1u - anisoX);
+        uint4 candBlk;
+        uint candErr = Encode5x6Q8_HdrCem7(origin, last, e0, e1,
+            (ax != 0u) ? 0x173u : 0x07fu, (ax != 0u) ? 6u : 5u, (ax != 0u) ? 5u : 6u,
+            candBlk);
+        if (candErr < bestErr) { bestErr = candErr; bestBlk = candBlk; improved = 1u; }
+    }
+
+    if (improved != 0u)
+    {
+        _AstcDestTex[tile] = bestBlk;
+        _AstcErrorTex[tile] = bestErr;
+    }
+}
+#endif
+
+#if defined(M6H_TEXC11)
+[numthreads(64, 1, 1)]
+void Med6Hdr_TexCem11(uint3 id : SV_DispatchThreadID)
+{
+    uint count = _AstcQueueRead.Load(12u);
+    if (id.x >= count) return;
+    uint packed = _AstcQueueRead.Load(32u + id.x * 4u);
+    uint2 tile = uint2(packed & 0xFFFFu, packed >> 16u);
+
+    uint4 meta = _AstcBlockMeta[tile];
+    float3 e0, e1, meanL; uint ccs, flags; float minCcs, maxCcs;
+    UnpackHdrMeta6(meta, e0, e1, meanL, ccs, flags, minCcs, maxCcs);
+    if ((flags & 3u) != 0u) return;
+
+    uint usedCem7 = (flags >> 2u) & 1u;
+    uint anisoX   = (flags >> 3u) & 1u;
+    uint highSpan = (flags >> 4u) & 1u;
+    uint isTho    = (_AstcQuality >= 2u) ? 1u : 0u;
+    uint isBright = (max(max(e0.r, max(e0.g, e0.b)), max(e1.r, max(e1.g, e1.b))) >= 34500.0) ? 1u : 0u;
+    uint prevErr  = _AstcErrorTex[tile];
+    uint medGate  = (highSpan != 0u) ? 82000u : 75000u;
+    if (isTho == 0u && (usedCem7 == 0u || prevErr < medGate)) return;
+
+    uint2 origin = tile * 6u;
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+
+    uint bestErr = prevErr;
+    uint4 bestBlk = 0u;
+    uint improved = 0u;
+
+    uint numCands = (isTho != 0u)
+        ? ((usedCem7 != 0u)
+            ? ((highSpan != 0u) ? (((isBright != 0u && prevErr >= 45000u) || prevErr >= 180000u) ? 2u : 1u)
+                                : ((prevErr >= 55000u) ? 3u : ((prevErr >= 20000u) ? 2u : 1u)))
+            : ((highSpan != 0u) ? (((isBright != 0u && prevErr >= 30000u) || prevErr >= 90000u) ? 2u : 1u) : 3u))
+        : 1u;
+    [loop] for (uint ci = 0u; ci < numCands; ++ci)
+    {
+        uint bm, gx, gy, wq, bpr, pk;
+        uint modeIdx = (usedCem7 != 0u) ? ci : (ci + 1u);
+        if (modeIdx == 0u)
+        {
+            bm = (anisoX != 0u) ? 0x143u : 0x04fu; gx = (anisoX != 0u) ? 6u : 4u; gy = (anisoX != 0u) ? 4u : 6u; wq = ASTC_QUANT_6; bpr = 3u; pk = 2u;
+        }
+        else if (modeIdx == 1u)
+        {
+            bm = (anisoX != 0u) ? 0x321u : 0x22du; gx = (anisoX != 0u) ? 6u : 3u; gy = (anisoX != 0u) ? 3u : 6u; wq = ASTC_QUANT_10; bpr = 4u; pk = 3u;
+        }
+        else if (modeIdx == 2u)
+        {
+            bm = (anisoX != 0u) ? 0x0d3u : 0x073u; gx = (anisoX != 0u) ? 5u : 4u; gy = (anisoX != 0u) ? 4u : 5u; wq = ASTC_QUANT_8; bpr = 3u; pk = 0u;
+        }
+        else
+        {
+            bm = (anisoX != 0u) ? 0x04fu : 0x143u; gx = (anisoX != 0u) ? 4u : 6u; gy = (anisoX != 0u) ? 6u : 4u; wq = ASTC_QUANT_6; bpr = 3u; pk = 2u;
+        }
+
+        uint4 candBlk;
+        uint candErr = EncodeGrid1P_HdrCem11(origin, last, e0, e1, bm, gx, gy, wq, bpr, pk, candBlk);
+        if (candErr < bestErr) { bestErr = candErr; bestBlk = candBlk; improved = 1u; }
+    }
+
+    if (improved != 0u)
+    {
+        _AstcDestTex[tile] = bestBlk;
+        _AstcErrorTex[tile] = bestErr;
+    }
+}
+#endif
+
+#if defined(M6H_DP)
+[numthreads(64, 1, 1)]
+void Med6Hdr_DP(uint3 id : SV_DispatchThreadID)
+{
+    uint count = _AstcQueueRead.Load(12u);
+    if (id.x >= count) return;
+    uint packed = _AstcQueueRead.Load(32u + id.x * 4u);
+    uint2 tile = uint2(packed & 0xFFFFu, packed >> 16u);
+
+    uint4 meta = _AstcBlockMeta[tile];
+    float3 e0, e1, meanL; uint ccs, flags; float minCcs, maxCcs;
+    UnpackHdrMeta6(meta, e0, e1, meanL, ccs, flags, minCcs, maxCcs);
+    if ((flags & 3u) != 0u) return;
+
+    uint highSpan = (flags >> 4u) & 1u;
+    uint dpLikely = (flags >> 5u) & 1u;
+    float maxE = max(max(e0.r, max(e0.g, e0.b)), max(e1.r, max(e1.g, e1.b)));
+    if (highSpan != 0u || dpLikely == 0u || maxE < 29000.0 || maxE >= 34000.0) return;
+    uint prevErr = _AstcErrorTex[tile];
+    if (prevErr < 5500u) return;
+    uint2 origin = tile * 6u;
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+    uint isTho = (_AstcQuality >= 2u) ? 1u : 0u;
+    uint iters = (isTho != 0u) ? 2u : 1u;
+
+    float3 dpE0 = e0, dpE1 = e1;
+    if (ccs == 0u)      { dpE0.r = minCcs; dpE1.r = maxCcs; }
+    else if (ccs == 1u) { dpE0.g = minCcs; dpE1.g = maxCcs; }
+    else                { dpE0.b = minCcs; dpE1.b = maxCcs; }
+
+    uint bestErr = prevErr;
+    uint4 bestBlk = 0u;
+    uint improved = 0u;
+
+    {
+        float3 cur0 = dpE0, cur1 = dpE1;
+        [loop] for (uint iter = 0u; iter < iters; ++iter)
+        {
+            uint4 v03; uint2 v45; float3 u0, u1; uint flip;
+            EncodeHdrCem11_8Bit(cur0, cur1, v03, v45, u0, u1, flip);
+            uint3 pr0, pr1;
+            ProjectDpGridHdr(origin, last, u0, u1, ccs, 3u, ASTC_QUANT_8, 3u, pr0, pr1);
+            float3 ref0, ref1;
+            uint err = EvalLsSseDpHdr(origin, last, pr0, pr1, 3u, 3u, ASTC_QUANT_8, ccs, u0, u1, ref0, ref1);
+            if (err < bestErr)
+            {
+                bestErr = err;
+                bestBlk = Finalize1P_Dp_HdrCem11(0x5bfu, 54u, ccs, v03, v45, PackW_DualPow2_H(pr0, pr1, 3u, 9u, flip, flip));
+                improved = 1u;
+            }
+            cur0 = ref0; cur1 = ref1;
+        }
+    }
+
+    if (isTho != 0u)
+    {
+        uint4 codes; float3 u0, u1; uint flip;
+        EncodeHdrCem7_8Bit(dpE0, dpE1, codes, u0, u1, flip);
+        uint3 pr0, pr1;
+        ProjectDpGridHdr(origin, last, u0, u1, ccs, 4u, ASTC_QUANT_4, 2u, pr0, pr1);
+        float3 ref0, ref1;
+        uint err = EvalLsSseDpHdr(origin, last, pr0, pr1, 2u, 4u, ASTC_QUANT_4, ccs, u0, u1, ref0, ref1);
+        if (err < bestErr)
+        {
+            bestErr = err;
+            bestBlk = Finalize1P_Dp_HdrCem7(0x442u, 64u, ccs, codes, PackW_DualPow2_H(pr0, pr1, 2u, 16u, flip, flip));
+            improved = 1u;
+        }
+    }
+
+    if (improved != 0u)
+    {
+        _AstcDestTex[tile] = bestBlk;
+        _AstcErrorTex[tile] = bestErr;
+    }
+}
+#endif
+
+#if defined(M6H_P2)
+[numthreads(64, 1, 1)]
+void Med6Hdr_P2(uint3 id : SV_DispatchThreadID)
+{
+    uint count = _AstcQueueRead.Load(12u);
+    if (id.x >= count) return;
+    uint packed = _AstcQueueRead.Load(32u + id.x * 4u);
+    uint2 tile = uint2(packed & 0xFFFFu, packed >> 16u);
+
+    uint4 meta = _AstcBlockMeta[tile];
+    float3 e0, e1, meanL; uint ccs, flags; float minCcs, maxCcs;
+    UnpackHdrMeta6(meta, e0, e1, meanL, ccs, flags, minCcs, maxCcs);
+    if ((flags & 3u) != 0u) return;
+
+    uint prevErr = _AstcErrorTex[tile];
+    uint2 origin = tile * 6u;
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+    uint highSpan = (flags >> 4u) & 1u;
+    uint isTho = (_AstcQuality >= 2u) ? 1u : 0u;
+
+    uint2 signMask = ComputePcaSignMaskHdrTile6(origin, last, meanL, e1 - e0);
+    uint2 topSeeds = ScreenPart2HdrTop2(signMask, (isTho != 0u && highSpan == 0u) ? 40u : 20u);
+    uint numSeeds  = (isTho != 0u && prevErr >= ((highSpan != 0u) ? 200000u : 50000u)) ? 2u : 1u;
+
+    uint bestErr = prevErr;
+    uint4 bestBlk = 0u;
+    uint improved = 0u;
+
+    [loop] for (uint si = 0u; si < numSeeds; ++si)
+    {
+        uint idx = (si == 0u) ? topSeeds.x : topSeeds.y;
+        uint3 p2e = kPart2Table6H[idx];
+
+        float3 initA0, initA1, initB0, initB1;
+        Init2PHdr_Lum1Pass(origin, last, p2e, initA0, initA1, initB0, initB1);
+
+        // Arm's #1 2-partition mode: P2_0x114_C7 (6x6 Q3 CEM 7 Q32, loop-free 1-iter + centered closed-form post-refit!)
+        Encode2P_6x6Q3_HdrCem7_Q32(origin, last, p2e, initA0, initA1, initB0, initB1, bestErr, bestBlk, improved);
+    }
+
+    if (improved != 0u)
+    {
+        _AstcDestTex[tile] = bestBlk;
+        _AstcErrorTex[tile] = bestErr;
+    }
+}
+#endif

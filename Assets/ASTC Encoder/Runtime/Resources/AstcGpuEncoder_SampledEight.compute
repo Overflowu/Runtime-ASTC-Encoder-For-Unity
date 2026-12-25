@@ -1,0 +1,210 @@
+#pragma kernel EncodeFast
+
+// The physical weight grid is 4x4. The encoded texture uses 8x8 footprints.
+#define BLOCK_X 4
+#define BLOCK_Y 4
+
+Texture2D<float4> _AstcSourceTex;
+RWTexture2D<uint4> _AstcDestTex;
+uint _AstcSrcWidth, _AstcSrcHeight, _AstcMipLevel;
+uint _AstcBlockCountX, _AstcBlockCountY, _AstcMode;
+
+#include "../Gpu/Shaders/AstcGpuFit4x4.hlsl"
+
+uint4 ReadPixel(uint2 coord)
+{
+    coord=min(coord,uint2(_AstcSrcWidth-1u,_AstcSrcHeight-1u));
+    uint4 c=(uint4)floor(saturate(_AstcSourceTex.Load(int3(coord,_AstcMipLevel)))*255.0+0.5);
+    if(_AstcMode==0u) c.a=255u;
+    return c;
+}
+
+uint Axis(uint4 span)
+{
+    uint a=span.g>span.r?1u:0u;
+    if(span.b>span[a]) a=2u;
+    if(span.a>span[a]) a=3u;
+    return a;
+}
+
+void QuantizeBinaryEndpoints(float4 center, bool alpha, out uint4 code, out uint4 value)
+{
+    uint4 rounded = (uint4)floor(clamp(center, 0.0, 255.0) + 0.5);
+    uint4 upper = rounded >> 7u;
+    uint4 lower = rounded ^ (255u * upper);
+    if (alpha)
+    {
+        uint4 rank = min((lower * 23u + 62u) / 124u, 23u);
+        uint4 group = rank / 3u;
+        uint4 trit = rank - group * 3u;
+        code = (trit << 4u) | (group << 1u) | upper;
+        value = (((group << 6u) + group + 22u * trit) >> 2u) ^ (255u * upper);
+    }
+    else
+    {
+        uint4 group = lower >> 2u;
+        uint4 trit = min(lower & 3u, 2u);
+        code = (trit << 6u) | (group << 1u) | upper;
+        value = ((group << 2u) | trit) ^ (255u * upper);
+        code.a = 0u;
+        value.a = 255u;
+    }
+}
+
+uint4 PackBinaryBlock(uint4 code0, uint4 code1, uint2 weights, bool alpha)
+{
+    uint bits = alpha ? 4u : 6u;
+    uint mask = (1u << bits) - 1u;
+    uint t = AstcPack5Trits(code0.r >> bits, code1.r >> bits, code0.g >> bits, code1.g >> bits, code0.b >> bits);
+    uint u = AstcPack5Trits(code1.b >> bits, code0.a >> bits, code1.a >> bits, 0u, 0u);
+    uint4 block = uint4(0x544u | ((alpha ? 12u : 8u) << 13u), 0u,
+                       AstcReverseBits32(weights.y), AstcReverseBits32(weights.x));
+    uint offset = 17u;
+    AstcWriteBits128(block, offset, bits + 2u, (code0.r & mask) | ((t & 3u) << bits));
+    offset += bits + 2u;
+    AstcWriteBits128(block, offset, bits + 2u, (code1.r & mask) | (((t >> 2u) & 3u) << bits));
+    offset += bits + 2u;
+    AstcWriteBits128(block, offset, bits + 1u, (code0.g & mask) | (((t >> 4u) & 1u) << bits));
+    offset += bits + 1u;
+    AstcWriteBits128(block, offset, bits + 2u, (code1.g & mask) | (((t >> 5u) & 3u) << bits));
+    offset += bits + 2u;
+    AstcWriteBits128(block, offset, bits + 1u, (code0.b & mask) | ((t >> 7u) << bits));
+    offset += bits + 1u;
+    AstcWriteBits128(block, offset, bits + 2u, (code1.b & mask) | ((u & 3u) << bits));
+    if (alpha)
+    {
+        offset += bits + 2u;
+        AstcWriteBits128(block, offset, bits + 2u, (code0.a & mask) | (((u >> 2u) & 3u) << bits));
+        offset += bits + 2u;
+        AstcWriteBits128(block, offset, bits + 1u, (code1.a & mask) | (((u >> 4u) & 1u) << bits));
+    }
+    return block;
+}
+
+
+uint4 CheckerStrength(uint4 a, uint4 b, uint4 c, uint4 d)
+{
+    int4 top = int4(b) - int4(a);
+    int4 bottom = int4(d) - int4(c);
+    int4 left = int4(c) - int4(a);
+    int4 right = int4(d) - int4(b);
+    uint4 horizontal = uint4(min(abs(top), abs(bottom))) & (0u - uint4((top ^ bottom) < 0));
+    uint4 vertical = uint4(min(abs(left), abs(right))) & (0u - uint4((left ^ right) < 0));
+    return max(horizontal, vertical);
+}
+
+uint2 PackPairs(uint4 c)
+{
+    return uint2(c.r | (c.b << 16u), c.g | (c.a << 16u));
+}
+
+uint4 UnpackPairs(uint2 pairs)
+{
+    return uint4(pairs & 65535u, pairs >> 16u);
+}
+
+uint4 EncodeFullBinary(uint2 origin, uint axis, uint threshold)
+{
+    // Packed per-channel totals fit because each component is at most 64*255.
+    uint2 packedTotal = 0u, packedUpperTotal = 0u, weights = 0u;
+    uint upperCount = 0u;
+    [loop] for (uint y = 0u; y < 8u; ++y)
+    {
+        uint row = 0u;
+        [unroll] for (uint x = 0u; x < 8u; ++x)
+        {
+            uint4 pixel = ReadPixel(origin + uint2(x, y));
+            uint upper = uint(pixel[axis]*2u > threshold);
+            uint2 packed = PackPairs(pixel);
+            packedTotal += packed;
+            packedUpperTotal += packed & (0u - upper);
+            upperCount += upper;
+            row |= upper << x;
+        }
+        uint packedRow = row << ((y & 3u) * 8u);
+        weights.x |= y < 4u ? packedRow : 0u;
+        weights.y |= y >= 4u ? packedRow : 0u;
+    }
+    uint4 total = UnpackPairs(packedTotal), upperTotal = UnpackPairs(packedUpperTotal);
+    bool alpha = total.a < 64u * 255u;
+    float4 mean = float4(total) / 64.0;
+    float4 lower = upperCount == 64u ? mean : float4(total - upperTotal) / max(1u, 64u - upperCount);
+    float4 upper = upperCount == 0u ? mean : float4(upperTotal) / max(1u, upperCount);
+    uint4 a, b, ca, cb;
+    QuantizeBinaryEndpoints(lower, alpha, ca, a);
+    QuantizeBinaryEndpoints(upper, alpha, cb, b);
+    if (a.r + a.g + a.b > b.r + b.g + b.b)
+    {
+        uint4 tmp = ca;
+        ca = cb;
+        cb = tmp;
+        weights = ~weights;
+    }
+    return PackBinaryBlock(ca, cb, weights, alpha);
+}
+
+
+bool TryEncodeFullBinary(uint2 origin, out uint4 binary)
+{
+    binary = 0u;
+    uint4 centerA = ReadPixel(origin + uint2(3u, 3u));
+    uint4 centerB = ReadPixel(origin + uint2(4u, 3u));
+    uint4 centerC = ReadPixel(origin + uint2(3u, 4u));
+    uint4 centerD = ReadPixel(origin + uint2(4u, 4u));
+    uint4 checker = CheckerStrength(centerA, centerB, centerC, centerD);
+    [branch] if (!any(checker >= 16u))
+        return false;
+
+    uint4 lo = centerD, hi = centerD;
+    const uint2 perimeter[8] = {
+        uint2(0u, 0u), uint2(4u, 0u), uint2(7u, 0u), uint2(0u, 4u),
+        uint2(7u, 4u), uint2(0u, 7u), uint2(4u, 7u), uint2(7u, 7u)
+    };
+    [unroll] for (uint k = 0u; k < 8u; ++k)
+    {
+        uint4 color = ReadPixel(origin + perimeter[k]);
+        lo = min(lo, color);
+        hi = max(hi, color);
+    }
+    [branch] if (!any((checker >= 16u) & (checker * 4u >= hi - lo)))
+        return false;
+
+    lo = min(lo, min(centerA, min(centerB, centerC)));
+    hi = max(hi, max(centerA, max(centerB, centerC)));
+    uint axis = Axis(hi - lo);
+    binary = EncodeFullBinary(origin, axis, hi[axis] + lo[axis]);
+    return true;
+}
+
+[numthreads(8, 4, 1)]
+void EncodeFast(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= uint2(_AstcBlockCountX, _AstcBlockCountY)))
+        return;
+
+    // Nearest texels to the upsampled ASTC grid nodes at 0, 7/3, 14/3, 7.
+    static const uint coordinates[4] = { 0u, 2u, 5u, 7u };
+    uint2 last = uint2(_AstcSrcWidth, _AstcSrcHeight) - 1u;
+    uint2 origin = id.xy * 8u;
+    uint4 binary;
+    [branch] if (TryEncodeFullBinary(origin, binary))
+    {
+        _AstcDestTex[id.xy] = binary;
+        return;
+    }
+    float4 pixels[16];
+    float4 low = 255.0, high = 0.0, sum = 0.0;
+    [unroll] for (uint k = 0u; k < 16u; k++)
+    {
+        uint2 pos = min(origin + uint2(coordinates[k & 3u], coordinates[k >> 2u]), last);
+        float4 color = floor(saturate(_AstcSourceTex.Load(int3(pos, _AstcMipLevel))) * 255.0 + 0.5);
+        color.a = _AstcMode == 0u ? 255.0 : color.a;
+        pixels[k] = color;
+        low = min(low, color);
+        high = max(high, color);
+        sum += color;
+    }
+
+    uint2 unusedError;
+    _AstcDestTex[id.xy] = AstcFitFast4x4(pixels, low, high, sum, uint2(4u, 4u), unusedError);
+}

@@ -1,0 +1,12 @@
+#pragma only_renderers vulkan gles3
+#pragma kernel Reset
+
+RWTexture2D<uint> _FastCommandRepairWrite;
+RWTexture2D<uint> _FastCommandDualWrite;
+
+[numthreads(1, 1, 1)]
+void Reset(uint3 id : SV_DispatchThreadID)
+{
+    _FastCommandRepairWrite[uint2(0, 0)] = 0u;
+    _FastCommandDualWrite[uint2(0, 0)] = 0u;
+}

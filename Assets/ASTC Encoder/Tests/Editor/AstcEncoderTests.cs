@@ -504,6 +504,13 @@ namespace Aperture.Astcenc.Tests
             };
             Assert.IsFalse(Aperture.Astcenc.Editor.AstcComputeShaderStripper.ShouldStrip("AstcGpuBufferCopy", "CopyTexToBuf", allDefines));
             Assert.IsFalse(Aperture.Astcenc.Editor.AstcComputeShaderStripper.ShouldStrip("AstcGpuMipGenerator", "DownsampleColor", allDefines));
+            Assert.IsTrue(Aperture.Astcenc.Editor.AstcComputeShaderStripper.ShouldStrip("AstcGpuEncoder_4x4Normal", "EncodeFastQ5", allDefines));
+            Assert.IsTrue(Aperture.Astcenc.Editor.AstcComputeShaderStripper.ShouldStrip("AstcGpuEncoder_4x4Normal", "EncodeFastQ5",
+                new System.Collections.Generic.HashSet<string> { AstcStripConfig.DefineStripFast }));
+            Assert.IsTrue(Aperture.Astcenc.Editor.AstcComputeShaderStripper.ShouldStrip("AstcGpuEncoder_4x4Normal", "EncodeMedAligned",
+                new System.Collections.Generic.HashSet<string> { AstcStripConfig.DefineStripMed }));
+            Assert.IsTrue(Aperture.Astcenc.Editor.AstcComputeShaderStripper.ShouldStrip("AstcGpuEncoder_4x4Normal", "EncodeFullAligned",
+                new System.Collections.Generic.HashSet<string> { AstcStripConfig.DefineStripFull }));
             Assert.AreEqual(0, CountKept(allDefines));
 
             // No defines: all 36 variants kept
@@ -522,6 +529,7 @@ namespace Aperture.Astcenc.Tests
                 AstcStripConfig.DefineStripHdr, AstcStripConfig.DefineStripFull
             };
             Assert.AreEqual(6, CountKept(mobileCommon));
+            Assert.IsFalse(Aperture.Astcenc.Editor.AstcComputeShaderStripper.ShouldStrip("AstcGpuEncoder_4x4Normal", "EncodeFastQ5", mobileCommon));
 
             // 6x6 LDR Fast Only: 1 variant kept
             var only6x6Fast = new System.Collections.Generic.HashSet<string>
@@ -534,6 +542,12 @@ namespace Aperture.Astcenc.Tests
             Assert.IsFalse(Aperture.Astcenc.Editor.AstcComputeShaderStripper.ShouldStrip("AstcGpuEncoder_6x6", "EncodeFast", only6x6Fast));
             Assert.IsTrue(Aperture.Astcenc.Editor.AstcComputeShaderStripper.ShouldStrip("AstcGpuEncoder_6x6", "EncodeMed", only6x6Fast));
             Assert.IsTrue(Aperture.Astcenc.Editor.AstcComputeShaderStripper.ShouldStrip("AstcGpuEncoder_6x6_Hdr", "EncodeFast", only6x6Fast));
+            Assert.IsFalse(Aperture.Astcenc.Editor.AstcComputeShaderStripper.ShouldStrip("AstcGpuEncoder_ShortFullGrid", "EncodeFixedRefit6", only6x6Fast));
+            Assert.IsTrue(Aperture.Astcenc.Editor.AstcComputeShaderStripper.ShouldStrip("AstcGpuEncoder_ShortFullGrid", "EncodeFixedRefit5", only6x6Fast));
+            Assert.IsTrue(Aperture.Astcenc.Editor.AstcComputeShaderStripper.ShouldStrip("AstcGpuEncoder_SampledEight", "EncodeFast", only6x6Fast));
+            Assert.IsTrue(Aperture.Astcenc.Editor.AstcComputeShaderStripper.ShouldStrip("AstcGpuEncoder_Trial10packed", "EncodeLargeGrid", only6x6Fast));
+            Assert.IsTrue(Aperture.Astcenc.Editor.AstcComputeShaderStripper.ShouldStrip("AstcGpuEncoder_Trial12packed", "EncodeLargeGrid", only6x6Fast));
+            Assert.IsTrue(Aperture.Astcenc.Editor.AstcComputeShaderStripper.ShouldStrip("AstcGpuEncoder_ShortFullGrid", "EncodeFixedRefit6", allDefines));
         }
     }
 }

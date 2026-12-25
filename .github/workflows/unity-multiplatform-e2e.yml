@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       unity_version:
-        description: "Unity Editor version on GameCI (international equivalent of 2021.3.6f1c1)"
+        description: "Unity Editor version on GameCI (international equivalent of 2022.3.61t4)"
         required: false
-        default: "2021.3.6f1"
+        default: "2022.3.61f1"
         type: string
       run_android_emulator:
         description: "Run Android ARM64 emulator E2E test on macOS runner"
@@ -23,7 +23,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  UNITY_VERSION: ${{ inputs.unity_version || '2021.3.6f1' }}
+  UNITY_VERSION: ${{ inputs.unity_version || '2022.3.61f1' }}
 
 jobs:
   native-abi-check:

@@ -1,0 +1,35 @@
+#pragma only_renderers gles3
+#pragma kernel EncodeOpaqueFast ASTC_HDR_FAST_OPAQUE_ONLY
+#pragma kernel ResolveAlphaFast ASTC_HDR_FAST_ALPHA_RESOLVE
+
+#define BLOCK_X 4
+#define BLOCK_Y 4
+#define ASTC_THREADS_Y 8
+#define ASTC_HDR_VARIANT
+#define ASTC_FAST_ONLY
+#define ASTC_CUSTOM_FAST_ENTRY
+#include "../Gpu/Shaders/AstcGpuEntry.hlsl"
+#include "../Gpu/Shaders/AstcGpuHdrFast4x4.hlsl"
+
+#if defined(ASTC_HDR_FAST_ALPHA_RESOLVE)
+Texture2D<uint4> _AstcPrimaryBlocks;
+
+[numthreads(8, ASTC_THREADS_Y, 1)]
+void ResolveAlphaFast(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _AstcBlockCountX || id.y >= _AstcBlockCountY)
+        return;
+
+    uint4 block = _AstcPrimaryBlocks.Load(int3(id.xy, 0));
+    if (block.x == 0u)
+        block = AstcEncodeHdrFast4x4(id.xy * 4u);
+    _AstcDestTex[id.xy] = block;
+}
+#else
+[numthreads(8, ASTC_THREADS_Y, 1)]
+void EncodeOpaqueFast(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x < _AstcBlockCountX && id.y < _AstcBlockCountY)
+        _AstcDestTex[id.xy] = AstcEncodeHdrFast4x4(id.xy * 4u);
+}
+#endif

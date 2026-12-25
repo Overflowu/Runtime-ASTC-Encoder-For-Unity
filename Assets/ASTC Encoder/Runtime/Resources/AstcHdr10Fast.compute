@@ -1,0 +1,341 @@
+#pragma only_renderers vulkan gles3
+#pragma use_dxc
+#pragma kernel Ten10HdrResetQueues   F10H_RESET=1
+#pragma kernel Ten10HdrCompactQueue  F10H_COMPACT=1 ASTC10H_USE_ERR_META=1
+#pragma kernel Fast10Hdr_Rgb         F10H_MED=1 ASTC10H_USE_ERR_META=1
+#pragma kernel Fast10Hdr_Rgba        F10H_MED=1 F10H_RGBA=1 ASTC10H_USE_ERR_META=1
+#pragma kernel Fast10Hdr_Med_Rgb     F10H_MED=1 ASTC10H_USE_ERR_META=1 ASTC10H_USE_CHECKER50=1
+#pragma kernel Fast10Hdr_Med_Rgba    F10H_MED=1 F10H_RGBA=1 ASTC10H_USE_ERR_META=1 ASTC10H_USE_CHECKER50=1
+
+#include "../Gpu/Shaders/AstcGpuTenHdrTile.hlsl"
+
+#if defined(F10H_RESET)
+RWByteAddressBuffer _AstcQueueA;
+RWByteAddressBuffer _AstcQueueB;
+groupshared uint gsSmoothVotes;
+
+[numthreads(8, 8, 1)]
+void Ten10HdrResetQueues(uint3 tid : SV_GroupThreadID, uint groupIdx : SV_GroupIndex)
+{
+    if (_AstcPassParam == 0u)
+    {
+        if (groupIdx == 0u) gsSmoothVotes = 0u;
+        GroupMemoryBarrierWithGroupSync();
+
+        uint maxBx = (_AstcBlockCountX > 0u) ? (_AstcBlockCountX - 1u) : 0u;
+        uint maxBy = (_AstcBlockCountY > 0u) ? (_AstcBlockCountY - 1u) : 0u;
+        uint bx = (tid.x * maxBx + 4u) >> 3u;
+        uint by = (tid.y * maxBy + 4u) >> 3u;
+        uint2 origin = uint2(bx, by) * 10u;
+        uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+
+        float3 c0 = FloatToLns3_10(_AstcSourceTex.Load(int3(min(origin + uint2(0u, 0u), last), (int)_AstcMipLevel)).rgb);
+        float3 c1 = FloatToLns3_10(_AstcSourceTex.Load(int3(min(origin + uint2(9u, 9u), last), (int)_AstcMipLevel)).rgb);
+        float3 c2 = FloatToLns3_10(_AstcSourceTex.Load(int3(min(origin + uint2(4u, 4u), last), (int)_AstcMipLevel)).rgb);
+        float3 c3 = FloatToLns3_10(_AstcSourceTex.Load(int3(min(origin + uint2(0u, 9u), last), (int)_AstcMipLevel)).rgb);
+        float3 c4 = FloatToLns3_10(_AstcSourceTex.Load(int3(min(origin + uint2(9u, 0u), last), (int)_AstcMipLevel)).rgb);
+
+        float3 mn = min(min(min(c0, c1), min(c2, c3)), c4);
+        float3 mx = max(max(max(c0, c1), max(c2, c3)), c4);
+        float3 sp = mx - mn;
+        float maxSpan = max(sp.r, max(sp.g, sp.b));
+        if (maxSpan <= 700.0)
+            InterlockedAdd(gsSmoothVotes, 1u);
+
+        GroupMemoryBarrierWithGroupSync();
+        if (groupIdx == 0u)
+        {
+            uint isSmoothImg = (gsSmoothVotes >= 48u) ? 1u : 0u;
+            _AstcQueueA.Store4(0u, uint4(0u, 1u, 1u, 0u));
+            _AstcQueueB.Store4(0u, uint4(0u, 1u, 1u, 0u));
+            _AstcQueueB.Store(16u, isSmoothImg);
+            _AstcQueueB.Store(20u, 0u);
+        }
+        return;
+    }
+    if (groupIdx == 0u)
+    {
+        if (_AstcPassParam == 1u)
+            _AstcQueueA.Store4(0u, uint4(0u, 1u, 1u, 0u));
+        else if (_AstcPassParam == 2u)
+            _AstcQueueB.Store4(0u, uint4(0u, 1u, 1u, 0u));
+    }
+}
+#endif
+
+#if defined(F10H_COMPACT)
+ByteAddressBuffer _AstcQueueRead;
+RWByteAddressBuffer _AstcQueueA;
+
+[numthreads(64, 1, 1)]
+void Ten10HdrCompactQueue(uint3 id : SV_DispatchThreadID)
+{
+    uint count = _AstcQueueRead.Load(12u);
+    if (id.x >= count) return;
+    uint packed = _AstcQueueRead.Load(32u + id.x * 4u);
+    uint2 tile = uint2(packed & 0xFFFFu, packed >> 16u);
+    uint needDp = _AstcPassParam >> 31u;
+    uint thresh = _AstcPassParam & 0x7FFFFFFFu;
+    uint err = _AstcErrorTex[tile];
+    float3 e0, e1, meanL; uint ccs, flags; float minCcs, maxCcs;
+    UnpackHdrMeta10(_AstcBlockMeta[tile], e0, e1, meanL, ccs, flags, minCcs, maxCcs);
+    uint highSpan = (flags >> 4u) & 1u;
+    float maxE = max(max(e0.r, max(e0.g, e0.b)), max(e1.r, max(e1.g, e1.b)));
+    uint isHotP2 = ((highSpan != 0u && maxE >= 31500.0) || (highSpan == 0u && maxE >= 29500.0)) ? 1u : 0u;
+    uint p2Gate = (isHotP2 != 0u)
+        ? ((highSpan != 0u) ? 580000u : 85000u)
+        : ((highSpan != 0u) ? 1900000u : 240000u);
+    uint effThresh = (needDp != 0u) ? thresh : p2Gate;
+    uint keep = (err >= effThresh) ? 1u : 0u;
+    if (keep != 0u && needDp != 0u)
+    {
+        keep = ((flags & 32u) != 0u) ? 1u : 0u;
+    }
+    if (keep != 0u)
+    {
+        uint slot;
+        _AstcQueueA.InterlockedAdd(12u, 1u, slot);
+        _AstcQueueA.Store(32u + slot * 4u, packed);
+        if ((slot & 63u) == 0u)
+            _AstcQueueA.InterlockedMax(0u, (slot >> 6u) + 1u);
+    }
+}
+#endif
+
+#if defined(F10H_MED)
+RWByteAddressBuffer _AstcQueueB;
+
+void Fast10Hdr_Impl(uint3 id)
+{
+    if (id.x >= _AstcBlockCountX || id.y >= _AstcBlockCountY) return;
+
+    uint2 origin = id.xy * 10u;
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+
+    float3 minL = float3(65535.0, 65535.0, 65535.0);
+    float3 maxL = 0.0;
+    float3 baseL = 0.0;
+    float3 sumD = 0.0, covDiag = 0.0, covOff = 0.0;
+    float3 sumLin = 0.0;
+#if defined(F10H_RGBA)
+    float minA = 1.0, maxA = 0.0;
+#endif
+    float gradX = 0.0, gradY = 0.0;
+    float4 rowLum03 = 0.0;
+
+#if defined(ASTC10H_USE_CHECKER50)
+    uint isTho = 0u;
+#else
+    uint isTho = (_AstcQuality >= 2u) ? 1u : 0u;
+#endif
+    const float invN = 1.0 / 16.0;
+
+    [loop] for (uint y = 0u; y < 4u; ++y)
+    {
+        uint sy = (y == 0u) ? 0u : ((y == 1u) ? 3u : ((y == 2u) ? 6u : 9u));
+        uint py = min(origin.y + sy, last.y);
+        float prevLum = 0.0;
+        [loop] for (uint x = 0u; x < 4u; ++x)
+        {
+            uint sx = (x == 0u) ? 0u : ((x == 1u) ? 3u : ((x == 2u) ? 6u : 9u));
+            uint px = min(origin.x + sx, last.x);
+            float4 rw = _AstcSourceTex.Load(int3(px, py, (int)_AstcMipLevel));
+            float3 lns = FloatToLns3_10(rw.rgb);
+            float lum = lns.r + lns.g + lns.b;
+            if (x == 0u && y == 0u) baseL = lns;
+            float3 d = lns - baseL;
+            sumD += d;
+            covDiag += d * d;
+            covOff += float3(d.x * d.y, d.x * d.z, d.y * d.z);
+
+            minL = min(minL, lns);
+            maxL = max(maxL, lns);
+            sumLin += max(rw.rgb, 0.0);
+#if defined(F10H_RGBA)
+            minA = min(minA, rw.a);
+            maxA = max(maxA, rw.a);
+#endif
+            if (x > 0u) gradX += abs(lum - prevLum);
+            prevLum = lum;
+            if (y > 0u)
+            {
+                float upLum = (x == 0u) ? rowLum03.x : ((x == 1u) ? rowLum03.y : ((x == 2u) ? rowLum03.z : rowLum03.w));
+                gradY += abs(lum - upLum);
+            }
+            if (x == 0u) rowLum03.x = lum;
+            else if (x == 1u) rowLum03.y = lum;
+            else if (x == 2u) rowLum03.z = lum;
+            else rowLum03.w = lum;
+        }
+    }
+
+    float3 meanL = baseL + sumD * invN;
+    float3 span = maxL - minL;
+    float maxSpan = max(span.r, max(span.g, span.b));
+
+#if defined(F10H_RGBA)
+    if (maxSpan < 4.0 && minA >= 0.999)
+#else
+    if (maxSpan < 4.0)
+#endif
+    {
+        float3 avgLin = sumLin * invN;
+        _AstcDestTex[id.xy] = AstcEncodeVoidExtentHDR(uint4(
+            FloatToHalfU16_10(avgLin.r), FloatToHalfU16_10(avgLin.g), FloatToHalfU16_10(avgLin.b), 0x3C00u));
+        _AstcErrorTex[id.xy] = 0u;
+        _AstcBlockMeta[id.xy] = 0u;
+        return;
+    }
+
+#if defined(F10H_RGBA)
+    if (minA < 0.999)
+    {
+        uint4 v03, v47; float4 u0, u1; uint flip;
+        EncodeHdrCem14_8Bit_10(minL, maxL, minA * 255.0, maxA * 255.0, v03, v47, u0, u1, flip);
+        float4 d = u1 - u0; d.rgb *= (1.0 / 256.0);
+        float dd = dot(d, d);
+        float invDd = (dd > 1e-4) ? (64.0 / dd) : 0.0;
+        uint4 pr = 0u;
+        [loop] for (uint gyi = 0u; gyi < 4u; ++gyi)
+        {
+            uint sy = (gyi == 0u) ? 0u : ((gyi == 1u) ? 3u : ((gyi == 2u) ? 6u : 9u));
+            uint py = min(origin.y + sy, last.y);
+            [loop] for (uint gxi = 0u; gxi < 4u; ++gxi)
+            {
+                uint sx = (gxi == 0u) ? 0u : ((gxi == 1u) ? 3u : ((gxi == 2u) ? 6u : 9u));
+                uint px = min(origin.x + sx, last.x);
+                float4 rw = _AstcSourceTex.Load(int3(px, py, (int)_AstcMipLevel));
+                float4 df = float4(FloatToLns3_10(rw.rgb), rw.a * 255.0) - u0;
+                df.rgb *= (1.0 / 256.0);
+                StoreBits4H10(pr, (gyi * 4u + gxi) * 2u, FastQuantH10(clamp(dot(df, d) * invDd, 0.0, 64.0), ASTC_QUANT_4));
+            }
+        }
+        _AstcDestTex[id.xy] = Finalize1P_HdrCem14_10(0x042u, v03, v47, PackW_Pow2_H10(pr, 2u, 16u, flip));
+        _AstcErrorTex[id.xy] = 0u;
+        _AstcBlockMeta[id.xy] = PackHdrMeta10(minL, maxL, meanL, 0u, 1u, minL.r, maxL.r);
+        return;
+    }
+#endif
+
+    float3 axis, varDiag; float lambda;
+    ComputePcaAxisHdr3_10(sumD, covDiag, covOff, invN, axis, lambda, varDiag);
+    float3 e0, e1;
+    if (axis.r + axis.g + axis.b > 1.55)
+    {
+        e0 = minL;
+        e1 = maxL;
+    }
+    else
+    {
+        float halfExt = sqrt(max(lambda, 0.0)) * 1.85;
+        e0 = clamp(meanL - axis * halfExt, minL, maxL);
+        e1 = clamp(meanL + axis * halfExt, minL, maxL);
+    }
+
+    float3 resVar = max(varDiag - lambda * (axis * axis), 0.0);
+    uint ccs = (resVar.g >= resVar.r && resVar.g >= resVar.b) ? 1u : ((resVar.b > resVar.r) ? 2u : 0u);
+    float minCcs = (ccs == 0u) ? minL.r : ((ccs == 1u) ? minL.g : minL.b);
+    float maxCcs = (ccs == 0u) ? maxL.r : ((ccs == 1u) ? maxL.g : maxL.b);
+
+    uint isSmooth = (maxSpan <= 700.0) ? 1u : 0u;
+    uint anisoX   = (gradX >= gradY) ? 1u : 0u;
+    float3 dir = e1 - e0;
+    float3 perp = dir - dot(dir, 1.0 / 3.0);
+#if defined(ASTC10H_USE_CHECKER50)
+    uint useCem7 = (isSmooth == 0u && dot(perp, perp) <= 0.175 * dot(dir, dir)) ? 1u : 0u;
+#else
+    uint useCem7 = (isSmooth == 0u && dot(perp, perp) <= 0.14 * dot(dir, dir)) ? 1u : 0u;
+#endif
+
+    float traceVar = varDiag.x + varDiag.y + varDiag.z;
+    float maxResVar = max(resVar.x, max(resVar.y, resVar.z));
+    uint dpLikely = (isSmooth == 0u && maxResVar > 0.07 * traceVar && maxSpan > 700.0) ? 1u : 0u;
+
+    uint highSpan = (maxSpan >= 2500.0) ? 1u : 0u;
+    float maxE = max(max(e0.r, max(e0.g, e0.b)), max(e1.r, max(e1.g, e1.b)));
+    uint isHotP99 = ((highSpan != 0u && maxE >= 34500.0) || (highSpan == 0u && maxE >= 29500.0)) ? 1u : 0u;
+    uint flags = (isSmooth << 1u)
+               | (useCem7 << 2u)
+               | (anisoX << 3u)
+               | (highSpan << 4u)
+               | (dpLikely << 5u);
+    _AstcBlockMeta[id.xy] = PackHdrMeta10(e0, e1, meanL, ccs, flags, minCcs, maxCcs);
+
+    uint isSmoothImg = _AstcQueueB.Load(16u);
+    uint enqueueGate = (isSmooth != 0u)
+        ? ((isTho != 0u) ? 70u : ((isSmoothImg != 0u) ? 600u : 0xFFFFFFFFu))
+        : ((isTho != 0u)
+            ? ((isHotP99 != 0u)
+                ? ((highSpan != 0u) ? 280000u : 28000u)
+                : ((highSpan != 0u) ? 1050000u : ((dpLikely != 0u) ? 65000u : 95000u)))
+            : ((isHotP99 != 0u) ? 280000u : ((highSpan != 0u) ? 700000u : 375000u)));
+
+    uint4 blk;
+    uint err;
+    if (useCem7 != 0u)
+    {
+        float3 c7E0 = e0, c7E1 = e1;
+        err = Encode6x6Q5_HdrCem7_10(origin, last, c7E0, c7E1, 1u, blk);
+    }
+    else
+    {
+        uint bm, gx, gy, wq, bpr, pk;
+        if (isSmooth != 0u)
+        {
+            pk = 0u;
+            const float anisoThr = 1.25;
+            if (gradX > gradY * anisoThr)      { bm = 0x313u; gx = 6u; gy = 2u; wq = ASTC_QUANT_32; bpr = 5u; }
+            else if (gradY > gradX * anisoThr) { bm = 0x21fu; gx = 2u; gy = 6u; wq = ASTC_QUANT_32; bpr = 5u; }
+            else if (anisoX != 0u)             { bm = 0x2a2u; gx = 5u; gy = 3u; wq = ASTC_QUANT_16; bpr = 4u; }
+            else                               { bm = 0x3eeu; gx = 3u; gy = 5u; wq = ASTC_QUANT_16; bpr = 4u; }
+        }
+        else if (maxSpan <= 1300.0)
+        {
+            if (gradX > gradY * 1.35)      { bm = 0x1b3u; gx = 7u; gy = 3u; wq = ASTC_QUANT_8; bpr = 3u; pk = 0u; }
+            else if (gradY > gradX * 1.35) { bm = 0x0bfu; gx = 3u; gy = 7u; wq = ASTC_QUANT_8; bpr = 3u; pk = 0u; }
+            else                           { bm = (anisoX != 0u) ? 0x0d3u : 0x073u; gx = (anisoX != 0u) ? 5u : 4u; gy = (anisoX != 0u) ? 4u : 5u; wq = ASTC_QUANT_8; bpr = 3u; pk = 0u; }
+        }
+        else
+        {
+            bm = (anisoX != 0u) ? 0x143u : 0x04fu; gx = (anisoX != 0u) ? 6u : 4u; gy = (anisoX != 0u) ? 4u : 6u;
+            wq = ASTC_QUANT_6; bpr = 3u; pk = 2u;
+        }
+#if defined(ASTC10H_USE_CHECKER50)
+        err = EncodeGrid1P_HdrCem11_Checker50(origin, last, e0, e1, bm, gx, gy, wq, bpr, pk, (isSmooth != 0u) ? 2u : 1u, blk);
+#else
+        err = EncodeGrid1P_HdrCem11_10(origin, last, e0, e1, bm, gx, gy, wq, bpr, pk, blk);
+#endif
+    }
+
+    _AstcDestTex[id.xy] = blk;
+    _AstcErrorTex[id.xy] = err;
+
+    if (err >= enqueueGate)
+    {
+        if (isSmooth == 0u) _AstcQueueB.Store(20u, 1u);
+        uint slot;
+        _AstcQueueB.InterlockedAdd(12u, 1u, slot);
+        _AstcQueueB.Store(32u + slot * 4u, (id.x & 0xFFFFu) | (id.y << 16u));
+        if ((slot & 63u) == 0u)
+            _AstcQueueB.InterlockedMax(0u, (slot >> 6u) + 1u);
+    }
+}
+
+#if defined(ASTC10H_USE_CHECKER50)
+#if defined(F10H_RGBA)
+[numthreads(8, 8, 1)]
+void Fast10Hdr_Med_Rgba(uint3 id : SV_DispatchThreadID) { Fast10Hdr_Impl(id); }
+#else
+[numthreads(8, 8, 1)]
+void Fast10Hdr_Med_Rgb(uint3 id : SV_DispatchThreadID)  { Fast10Hdr_Impl(id); }
+#endif
+#else
+#if defined(F10H_RGBA)
+[numthreads(8, 8, 1)]
+void Fast10Hdr_Rgba(uint3 id : SV_DispatchThreadID) { Fast10Hdr_Impl(id); }
+#else
+[numthreads(8, 8, 1)]
+void Fast10Hdr_Rgb(uint3 id : SV_DispatchThreadID)  { Fast10Hdr_Impl(id); }
+#endif
+#endif
+#endif

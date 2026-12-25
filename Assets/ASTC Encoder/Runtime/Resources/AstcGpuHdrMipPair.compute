@@ -1,0 +1,54 @@
+#pragma only_renderers vulkan gles3
+#pragma kernel DownsampleHdrMipPair
+
+Texture2D<float4> _MipSrcTex;
+RWTexture2D<float4> _MipDstTex;
+RWTexture2D<float4> _MipSecondDstTex;
+
+groupshared float4 g_FirstMip[64];
+
+float4 SanitizeHdr(float4 value)
+{
+    return float4(
+        value.r > 0.0 ? min(value.r, 65504.0) : 0.0,
+        value.g > 0.0 ? min(value.g, 65504.0) : 0.0,
+        value.b > 0.0 ? min(value.b, 65504.0) : 0.0,
+        value.a > 0.0 ? min(value.a, 65504.0) : 0.0);
+}
+
+uint4 PositiveHalfBits(float4 value)
+{
+    uint4 bits = asuint(value);
+    uint4 normal = (bits - 0x38000000u) >> 13u;
+    // Clamp the unused normal lanes before converting them to unsigned integers.
+    uint4 subnormal = (uint4)(min(value, 1.0 / 16384.0) * 16777216.0);
+    return (bits >= 0x38800000u) ? normal : subnormal;
+}
+
+// Each group generates an 8x8 tile in the first level and its 4x4 child tile.
+[numthreads(8, 8, 1)]
+void DownsampleHdrMipPair(uint3 global : SV_DispatchThreadID, uint3 local : SV_GroupThreadID,
+    uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    uint2 start = global.xy * 2u;
+    precise float4 first = SanitizeHdr(_MipSrcTex.Load(int3(start, 0)));
+    first += SanitizeHdr(_MipSrcTex.Load(int3(start + uint2(1, 0), 0)));
+    first += SanitizeHdr(_MipSrcTex.Load(int3(start + uint2(0, 1), 0)));
+    first += SanitizeHdr(_MipSrcTex.Load(int3(start + uint2(1, 1), 0)));
+    first *= 0.25;
+    _MipDstTex[global.xy] = first;
+
+    // Reproduce the first UAV store's round-toward-zero conversion before averaging again.
+    g_FirstMip[lane] = f16tof32(PositiveHalfBits(first));
+    GroupMemoryBarrierWithGroupSync();
+
+    if (local.x < 4u && local.y < 4u)
+    {
+        uint topLeft = 2u * local.x + 16u * local.y;
+        precise float4 second = g_FirstMip[topLeft];
+        second += g_FirstMip[topLeft + 1u];
+        second += g_FirstMip[topLeft + 8u];
+        second += g_FirstMip[topLeft + 9u];
+        _MipSecondDstTex[group.xy * 4u + local.xy] = second * 0.25;
+    }
+}

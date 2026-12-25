@@ -1,0 +1,124 @@
+#pragma only_renderers gles3
+#pragma kernel EncodeFourGenerated ASTC_FIT_TIERS ASTC_FIT_NARROW_PLANES ASTC_FIT_COMPACT_PREFIX ASTC_FIT_GENERATED_FOUR_ALPHA_TRIALS
+
+
+#define BLOCK_X 4
+#define BLOCK_Y 4
+#define ASTC_FIT_SRGB_SOURCE
+
+Texture2D<float4> _AstcSourceTex;
+RWTexture2D<uint4> _AstcDestTex;
+uint _AstcSrcWidth;
+uint _AstcSrcHeight;
+uint _AstcMipLevel;
+uint _AstcBlockCountX;
+uint _AstcBlockCountY;
+uint _AstcMode;
+uint _AstcIsSRGB;
+#if defined(ASTC_FIT_STRIP)
+uint _AstcSrcYOffset;
+#endif
+
+#include "../Gpu/Shaders/AstcGpuFit4x4.hlsl"
+
+#if defined(ASTC_FIT_TIERS)
+#include "../Gpu/Shaders/AstcGpuFitTiers4x4.hlsl"
+#endif
+
+#if defined(ASTC_FIT_GRADIENT_RESOLVE)
+#include "../Gpu/Shaders/AstcGpuGradientGate4x4.hlsl"
+Texture2D<uint4> _GradientLeanBlocks;
+#endif
+
+void AstcFitDispatch4x4(uint2 blockIndex, bool thorough)
+{
+    if (blockIndex.x >= _AstcBlockCountX || blockIndex.y >= _AstcBlockCountY)
+        return;
+#if defined(ASTC_FIT_GRADIENT_RESOLVE)
+    if (GradientGateOn())
+    {
+        uint4 ready = _GradientLeanBlocks.Load(int3(blockIndex, 0));
+        if (ready.x != 0u)
+        {
+            _AstcDestTex[blockIndex] = ready;
+            return;
+        }
+    }
+#endif
+    float4 pixels[16], low, high, sum;
+    uint4 exactBlock;
+    if (AstcLoadFit4x4(blockIndex, _AstcMode != 0u, pixels, low, high, sum, exactBlock))
+    {
+        _AstcDestTex[blockIndex] = exactBlock;
+        return;
+    }
+    uint2 extent = min(4u, uint2(_AstcSrcWidth, _AstcSrcHeight) - blockIndex * 4u);
+#if defined(ASTC_FIT_TIERS)
+    _AstcDestTex[blockIndex] = AstcFitTier4x4(pixels, low, high, sum, extent, thorough);
+#else
+    uint2 unusedError;
+    _AstcDestTex[blockIndex] = AstcFitFast4x4(pixels, low, high, sum, extent, unusedError);
+#endif
+}
+
+[numthreads(8, 8, 1)]
+void EncodeFast(uint3 id : SV_DispatchThreadID)
+{
+    AstcFitDispatch4x4(id.xy, false);
+}
+
+#if defined(ASTC_FIT_ALWAYS_SRGB)
+[numthreads(8, 8, 1)]
+void EncodeFastSrgb(uint3 id : SV_DispatchThreadID)
+{
+    AstcFitDispatch4x4(id.xy, false);
+}
+#endif
+
+#if defined(ASTC_FIT_STATIC_LINEAR)
+[numthreads(8, 8, 1)]
+#if defined(ASTC_WEATHERED_STRIP_ENTRY)
+void EncodeFastLinearStrip(uint3 id : SV_DispatchThreadID)
+#else
+void EncodeFastLinear(uint3 id : SV_DispatchThreadID)
+#endif
+{
+    AstcFitDispatch4x4(id.xy, false);
+}
+#endif
+
+#if defined(ASTC_FIT_TIERS)
+#if defined(ASTC_FIT_GRADIENT_RESOLVE)
+[numthreads(8, 8, 1)]
+#if defined(ASTC_FIT_MEDIUM)
+void EncodeMedGradient(uint3 id : SV_DispatchThreadID)
+{
+    AstcFitDispatch4x4(id.xy, false);
+}
+#else
+void EncodeFullGradient(uint3 id : SV_DispatchThreadID)
+{
+    AstcFitDispatch4x4(id.xy, true);
+}
+#endif
+#else
+[numthreads(8, 8, 1)]
+void EncodeMed(uint3 id : SV_DispatchThreadID)
+{
+    AstcFitDispatch4x4(id.xy, false);
+}
+
+[numthreads(8, 8, 1)]
+void EncodeFourGenerated(uint3 id : SV_DispatchThreadID)
+{
+    AstcFitDispatch4x4(id.xy, true);
+}
+#if defined(ASTC_FIT_STRIP)
+[numthreads(8, 4, 1)]
+void EncodeFullStrip(uint3 id : SV_DispatchThreadID)
+{
+    AstcFitDispatch4x4(id.xy, true);
+}
+#endif
+#endif
+#endif

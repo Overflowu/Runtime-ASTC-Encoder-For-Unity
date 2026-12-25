@@ -1,0 +1,109 @@
+#pragma only_renderers gles3
+#pragma kernel GenerateLargeMips
+#pragma kernel GenerateSmallMips
+
+Texture2D<float4> _MipSource;
+RWTexture2D<float4> _MipAtlas;
+uint _HalfRoundsTowardZero;
+
+groupshared float4 pixels[1024];
+
+float4 StoredHalf(float4 value)
+{
+    if (_HalfRoundsTowardZero == 0u)
+        return f16tof32(f32tof16(value));
+    uint4 bits = asuint(value);
+    uint4 normal = (bits - 0x38000000u) >> 13u;
+    uint4 subnormal = (uint4)(min(value, 1.0 / 16384.0) * 16777216.0);
+    return f16tof32((bits >= 0x38800000u) ? normal : subnormal);
+}
+
+float4 DownsampleSource(uint2 pixel)
+{
+    uint2 origin = pixel * 2u;
+    precise float4 color = _MipSource.Load(int3(origin, 0));
+    color += _MipSource.Load(int3(origin + uint2(1u, 0u), 0));
+    color += _MipSource.Load(int3(origin + uint2(0u, 1u), 0));
+    color += _MipSource.Load(int3(origin + uint2(1u, 1u), 0));
+    return StoredHalf(color * 0.25);
+}
+
+float4 DownsampleTile(uint at, uint stride)
+{
+    precise float4 color = pixels[at];
+    color += pixels[at + 1u];
+    color += pixels[at + stride];
+    color += pixels[at + stride + 1u];
+    return StoredHalf(color * 0.25);
+}
+
+[numthreads(64, 1, 1)]
+void GenerateLargeMips(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    // Each group covers an aligned 16×16 tile of the first generated mip.
+    [unroll] for (uint i = 0u; i < 4u; ++i)
+    {
+        uint index = i * 64u + lane;
+        uint2 local = uint2(index & 15u, index >> 4u);
+        float4 value = DownsampleSource(group.xy * 16u + local);
+        pixels[index] = value;
+        _MipAtlas[group.xy * 16u + local] = value;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint2 point8 = uint2(lane & 7u, lane >> 3u);
+    float4 second = DownsampleTile(32u * point8.y + 2u * point8.x, 16u);
+    pixels[256u + lane] = second;
+    _MipAtlas[group.xy * 8u + point8 + uint2(0u, 512u)] = second;
+    GroupMemoryBarrierWithGroupSync();
+
+    if (lane < 16u)
+    {
+        uint2 point4 = uint2(lane & 3u, lane >> 2u);
+        float4 third = DownsampleTile(256u + 16u * point4.y + 2u * point4.x, 8u);
+        pixels[320u + lane] = third;
+        _MipAtlas[group.xy * 4u + point4 + uint2(0u, 768u)] = third;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (lane < 4u)
+    {
+        uint2 point2 = uint2(lane & 1u, lane >> 1u);
+        float4 fourth = DownsampleTile(320u + 8u * point2.y + 2u * point2.x, 4u);
+        _MipAtlas[group.xy * 2u + point2 + uint2(0u, 896u)] = fourth;
+    }
+}
+
+[numthreads(128, 1, 1)]
+void GenerateSmallMips(uint lane : SV_GroupIndex)
+{
+    // The caller binds a separate SRV on the atlas containing mip 4 and
+    // writes the 32×63 tail to a second target.
+    for (uint i = lane; i < 1024u; i += 128u)
+    {
+        uint2 pixel = uint2(i & 31u, i >> 5u);
+        float4 value = DownsampleSource(pixel + uint2(0u, 448u));
+        pixels[i] = value;
+        _MipAtlas[pixel] = value;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint sourceStride = 32u;
+    uint outputY = 32u;
+    [unroll] for (uint side = 16u; side >= 1u; side >>= 1u)
+    {
+        float4 values[2];
+        for (uint i = lane, j = 0u; i < side * side; i += 128u, ++j)
+        {
+            uint2 pixel = uint2(i % side, i / side);
+            values[j] = DownsampleTile(2u * sourceStride * pixel.y + 2u * pixel.x, sourceStride);
+            _MipAtlas[pixel + uint2(0u, outputY)] = values[j];
+        }
+        GroupMemoryBarrierWithGroupSync();
+        for (uint i = lane, j = 0u; i < side * side; i += 128u, ++j)
+            pixels[i] = values[j];
+        GroupMemoryBarrierWithGroupSync();
+        outputY += side;
+        sourceStride = side;
+    }
+}

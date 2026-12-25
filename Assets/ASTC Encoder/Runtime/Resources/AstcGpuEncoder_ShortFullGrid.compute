@@ -1,0 +1,249 @@
+#pragma kernel EncodeFixedPacked5 FOOTPRINT=5 FIXED_GRID DIRECT_ENDPOINT_PACK
+#pragma kernel EncodeFixedPacked6 FOOTPRINT=6 FIXED_GRID DIRECT_ENDPOINT_PACK
+#pragma kernel EncodeFixedRefit5 FOOTPRINT=5 FIXED_GRID
+#pragma kernel EncodeFixedRefit6 FOOTPRINT=6 FIXED_GRID
+
+#define BLOCK_X FOOTPRINT
+#define BLOCK_Y FOOTPRINT
+#define ASTC_DIRECT_ENDPOINT_RANK
+#include "../Gpu/Shaders/AstcGpuBise.hlsl"
+
+Texture2D<float4> _AstcSourceTex;
+RWTexture2D<uint4> _AstcDestTex;
+uint _AstcSrcWidth, _AstcSrcHeight, _AstcMipLevel;
+uint _AstcBlockCountX, _AstcBlockCountY, _AstcMode;
+
+#ifndef DENSE_PRESELECT_MIN
+#define DENSE_PRESELECT_MIN 16u
+#endif
+#ifndef DENSE_PRESELECT_REL
+#define DENSE_PRESELECT_REL 4u
+#endif
+
+uint4 ReadColor(uint2 coord, uint2 last)
+{
+    uint4 color = (uint4)(saturate(_AstcSourceTex.Load(int3(min(coord,last),_AstcMipLevel))) * 255.0 + 0.5);
+    if (_AstcMode == 0u) color.a = 255u;
+    return color;
+}
+
+uint WidestAxis(uint4 span)
+{
+    uint axis = span.g > span.r ? 1u : 0u;
+    if (span.b > span[axis]) axis = 2u;
+    if (span.a > span[axis]) axis = 3u;
+    return axis;
+}
+
+uint4 CheckerStrength(uint4 a, uint4 b, uint4 c, uint4 d)
+{
+    int4 top = int4(b) - int4(a), bottom = int4(d) - int4(c);
+    int4 left = int4(c) - int4(a), right = int4(d) - int4(b);
+    uint4 horizontal = uint4(min(abs(top),abs(bottom))) & (0u - uint4((top^bottom)<0));
+    uint4 vertical = uint4(min(abs(left),abs(right))) & (0u - uint4((left^right)<0));
+    return max(horizontal,vertical);
+}
+
+uint QuantizedRank(float weight, uint bits, bool ternary)
+{
+    if (ternary) return weight < 16.0 ? 0u : weight < 48.0 ? 1u : 2u;
+    if (bits == 2u) return uint(weight >= 10.5) + uint(weight >= 32.0) + uint(weight >= 53.5);
+    return weight < 32.0 ? min(uint(weight / 9.0 + 0.5),3u) : min(uint((weight-1.0) / 9.0 + 0.5),7u);
+}
+
+uint UnquantWeight(uint rank, uint bits, bool ternary)
+{
+    if (ternary) return rank * 32u;
+    return (bits == 2u ? 21u : 9u) * rank + (rank >> (bits == 2u ? 1u : 2u));
+}
+
+void PackTritWeights(inout uint4 dst, uint bit, uint ranks, uint count)
+{
+    uint packed = AstcPack5Trits(ranks&3u,(ranks>>2u)&3u,(ranks>>4u)&3u,(ranks>>6u)&3u,(ranks>>8u)&3u);
+    if (count == 1u) AstcWriteBits128(dst,bit,2u,packed&3u);
+    else AstcWriteBits128(dst,bit,8u,packed);
+}
+
+#if defined(DIRECT_ENDPOINT_PACK)
+uint4 PackDirectEndpoints(uint mode, bool alpha, uint4 lo, uint4 hi)
+{
+    uint4 block = uint4(mode | ((alpha ? 12u : 8u) << 13u), 0u, 0u, 0u);
+    if (!alpha)
+    {
+        block.x |= (lo.r << 17u) | (hi.r << 25u);
+        block.y = (hi.r >> 7u) | (lo.g << 1u) | (hi.g << 9u) | (lo.b << 17u) | (hi.b << 25u);
+        block.z = hi.b >> 7u;
+        return block;
+    }
+
+    // Q192 for 5x5 Q4 and Q96 for 6x6 Q3. Both use groups of five trits.
+    // Split the sequence as [r0,r1,g0,g1,b0] then [b1,a0,a1].
+    const uint bits = FOOTPRINT == 5 ? 6u : 5u;
+    const uint mask = (1u << bits) - 1u;
+    uint first = AstcPack5Trits(lo.r >> bits, hi.r >> bits, lo.g >> bits, hi.g >> bits, lo.b >> bits);
+    uint second = AstcPack5Trits(hi.b >> bits, lo.a >> bits, hi.a >> bits, 0u, 0u);
+    lo &= mask;
+    hi &= mask;
+    const uint start = 17u;
+    const uint last = start + 5u * bits + 8u;
+    AstcWriteBits128(block, start, bits + 2u, lo.r | ((first & 3u) << bits));
+    AstcWriteBits128(block, start + bits + 2u, bits + 2u, hi.r | (((first >> 2u) & 3u) << bits));
+    AstcWriteBits128(block, start + 2u * bits + 4u, bits + 1u, lo.g | (((first >> 4u) & 1u) << bits));
+    AstcWriteBits128(block, start + 3u * bits + 5u, bits + 2u, hi.g | (((first >> 5u) & 3u) << bits));
+    AstcWriteBits128(block, start + 4u * bits + 7u, bits + 1u, lo.b | ((first >> 7u) << bits));
+    AstcWriteBits128(block, last, bits + 2u, hi.b | ((second & 3u) << bits));
+    AstcWriteBits128(block, last + bits + 2u, bits + 2u, lo.a | (((second >> 2u) & 3u) << bits));
+    AstcWriteBits128(block, last + 2u * bits + 4u, bits + 1u, hi.a | (((second >> 4u) & 1u) << bits));
+    return block;
+}
+#endif
+
+uint4 EncodeFit(uint2 origin, uint2 last, bool high, uint4 probes[8], uint4 minimum, uint4 maximum)
+{
+    const uint texels = FOOTPRINT * FOOTPRINT;
+    bool ternary = FOOTPRINT == 6 && !high;
+    uint bits = FOOTPRINT == 5 && high ? 3u : 2u;
+    uint4 span = maximum-minimum;
+    uint axis = WidestAxis(span);
+    float4 mean = float4(probes[0]+probes[1]+probes[2]+probes[3]+probes[4]+probes[5]+probes[6]+probes[7])/8.0;
+    float4 a = float4(probes[0])-probes[7], b = float4(probes[1])-probes[6];
+    float4 c = float4(probes[2])-probes[5], d = float4(probes[3])-probes[4];
+    float4 covariance = a*a[axis] + b*b[axis] + c*c[axis] + d*d[axis];
+    float4 slope = covariance[axis] > 0.0 ? covariance/max(covariance[axis],1.0) : float4(span)/max(span[axis],1u);
+    float4 first = clamp(mean+slope*(float(minimum[axis])-mean[axis]),0.0,255.0);
+    float4 second = clamp(mean+slope*(float(maximum[axis])-mean[axis]),0.0,255.0);
+    float4 delta = second-first;
+    float4 projection = delta * (64.0/max(dot(delta,delta),1.0));
+    float bias = dot(0.49805 - mean/257.0 - first,projection);
+
+    uint4 sum = 0u, weighted = 0u, packedRanks = 0u;
+    uint sumWeights = 0u, sumWeightSquared = 0u;
+    uint4 blockLow = 255u, blockHigh = 0u;
+    [loop] for (uint y=0u; y<FOOTPRINT; ++y)
+    {
+        uint row = 0u;
+        [unroll] for (uint x=0u; x<FOOTPRINT; ++x)
+        {
+            uint4 color = ReadColor(origin+uint2(x,y),last);
+            uint rank = QuantizedRank(clamp(dot(float4(color),projection)+bias,0.0,64.0),bits,ternary);
+            uint weight = UnquantWeight(rank,bits,ternary);
+            sum += color;
+            weighted += color * weight;
+            sumWeights += weight;
+            sumWeightSquared += weight*weight;
+            blockLow = min(blockLow,color);
+            blockHigh = max(blockHigh,color);
+            row |= rank << (bits*x);
+        }
+        AstcWriteBits128(packedRanks,bits*FOOTPRINT*y,bits*FOOTPRINT,row);
+    }
+    if (all(blockLow == blockHigh)) return AstcEncodeVoidExtentLDR(blockLow*257u);
+
+#if !defined(SEED_ENDPOINTS)
+    uint determinant = texels*sumWeightSquared-sumWeights*sumWeights;
+    float4 endpointDelta = (float4(weighted)*texels-float4(sum)*sumWeights)/max(determinant,1u);
+    first = (float4(sum)-endpointDelta*sumWeights)/texels;
+    second = first+endpointDelta*64.0;
+#endif
+
+    bool alpha = blockLow.a!=255u;
+    uint endpointQuant, mode;
+#if FOOTPRINT == 5
+    mode = high ? 0x0f3u : 0x0e2u;
+    endpointQuant = high ? (alpha?ASTC_QUANT_20:ASTC_QUANT_64) : (alpha?ASTC_QUANT_192:ASTC_QUANT_256);
+#else
+    mode = high ? 0x108u : 0x114u;
+    endpointQuant = high ? (alpha?ASTC_QUANT_24:ASTC_QUANT_80) : (alpha?ASTC_QUANT_96:ASTC_QUANT_256);
+#endif
+    uint4 endpointLow = (uint4)(clamp(first,0.0,255.0)+0.5), endpointHigh = (uint4)(clamp(second,0.0,255.0)+0.5);
+    uint4 codeLow, codeHigh, decodedLow, decodedHigh;
+    [unroll] for (uint channel=0u; channel<4u; ++channel)
+    {
+        codeLow[channel] = AstcQuantizeColor(endpointLow[channel],endpointQuant,decodedLow[channel]);
+        codeHigh[channel] = AstcQuantizeColor(endpointHigh[channel],endpointQuant,decodedHigh[channel]);
+    }
+    bool flip = decodedLow.r+decodedLow.g+decodedLow.b > decodedHigh.r+decodedHigh.g+decodedHigh.b;
+    if (flip) { uint4 swap=codeLow; codeLow=codeHigh; codeHigh=swap; }
+#if defined(DIRECT_ENDPOINT_PACK)
+    uint4 block = PackDirectEndpoints(mode,alpha,codeLow,codeHigh);
+#else
+    [unroll] for (uint channel=0u; channel<4u; ++channel)
+    {
+        AstcSetBiseVal(channel*2u,codeLow[channel]);
+        AstcSetBiseVal(channel*2u+1u,codeHigh[channel]);
+    }
+    uint4 block = uint4(mode|((alpha?12u:8u)<<13u),0u,0u,0u);
+    AstcEncodeBise(block,17u,endpointQuant,alpha?8u:6u);
+#endif
+
+    uint4 weights = 0u;
+    if (ternary)
+    {
+        [unroll] for (uint index=0u; index<8u; ++index)
+        {
+            uint count = index==7u ? 1u : 5u;
+            uint ranks = 0u;
+            [unroll] for (uint lane=0u; lane<5u; ++lane)
+            {
+                if (lane>=count) continue;
+                uint bit = (index*5u+lane)*2u;
+                uint rank = (packedRanks[bit>>5u]>>(bit&31u))&3u;
+                ranks |= (flip?2u-rank:rank)<<(lane*2u);
+            }
+            PackTritWeights(weights,index*8u,ranks,count);
+        }
+    }
+    else
+    {
+        weights=packedRanks;
+        uint bitCount = texels*bits;
+        if (flip)
+        {
+            uint4 bitOffset = uint4(0,32,64,96);
+            uint4 bitLength = min(max(bitCount,bitOffset)-bitOffset,32u);
+            weights ^= ((1u<<(bitLength&31u))-1u) | (0u-uint4(bitLength==32u));
+        }
+    }
+    return block | AstcReverse128(weights);
+}
+
+void EncodeShortGrid(uint3 id)
+{
+    if (any(id.xy>=uint2(_AstcBlockCountX,_AstcBlockCountY))) return;
+    uint2 origin = id.xy*FOOTPRINT;
+    uint2 last = uint2(_AstcSrcWidth-1u,_AstcSrcHeight-1u);
+    const uint edge=FOOTPRINT-1u, center=FOOTPRINT/2u-1u;
+    uint4 probes[8], lo=255u, hi=0u;
+    [unroll] for (uint k=0u; k<8u; ++k)
+    {
+        bool corner = k<4u;
+        uint2 offset = uint2(k&1u,(k>>1u)&1u)*(corner?edge:1u) + (corner?0u:center);
+        probes[k]=ReadColor(origin+offset,last);
+        lo=min(lo,probes[k]);
+        hi=max(hi,probes[k]);
+    }
+    bool high=false;
+#if defined(HIGH_GRID)
+    high=true;
+#elif defined(PRESELECT_GRID)
+    uint4 checker=CheckerStrength(probes[4],probes[5],probes[6],probes[7]);
+    high=any(checker>=DENSE_PRESELECT_MIN & checker*DENSE_PRESELECT_REL>=hi-lo);
+#endif
+    if (high) _AstcDestTex[id.xy]=EncodeFit(origin,last,true,probes,lo,hi);
+    else _AstcDestTex[id.xy]=EncodeFit(origin,last,false,probes,lo,hi);
+}
+
+[numthreads(8,8,1)] void EncodeFixedRefit5(uint3 id:SV_DispatchThreadID) { EncodeShortGrid(id); }
+[numthreads(8,8,1)] void EncodeHighRefit5(uint3 id:SV_DispatchThreadID) { EncodeShortGrid(id); }
+[numthreads(8,8,1)] void EncodePreselect5(uint3 id:SV_DispatchThreadID) { EncodeShortGrid(id); }
+[numthreads(8,4,1)] void EncodeFixedRefit6(uint3 id:SV_DispatchThreadID) { EncodeShortGrid(id); }
+[numthreads(8,4,1)] void EncodeHighRefit6(uint3 id:SV_DispatchThreadID) { EncodeShortGrid(id); }
+[numthreads(8,4,1)] void EncodePreselect6(uint3 id:SV_DispatchThreadID) { EncodeShortGrid(id); }
+
+[numthreads(8,8,1)] void EncodeFixedSeed5(uint3 id:SV_DispatchThreadID) { EncodeShortGrid(id); }
+
+[numthreads(8,4,1)] void EncodeFixedSeed6(uint3 id:SV_DispatchThreadID) { EncodeShortGrid(id); }
+
+[numthreads(8,8,1)] void EncodeFixedPacked5(uint3 id:SV_DispatchThreadID) { EncodeShortGrid(id); }
+
+[numthreads(8,4,1)] void EncodeFixedPacked6(uint3 id:SV_DispatchThreadID) { EncodeShortGrid(id); }

@@ -1,0 +1,107 @@
+#pragma only_renderers vulkan gles3
+#pragma kernel ClassifyHdrFastRoute
+#pragma kernel ClassifyAndResetHdrFastRoute RESET_HDR_FAST_QUEUES
+#pragma kernel ClassifyAnalyticHdrFastRoute RESET_HDR_FAST_QUEUES ASTC_PROFILE_ENVIRONMENT ASTC_PHASE_ALPHA_QUEUE
+
+#if defined(SHADER_API_VULKAN) || defined(SHADER_API_GLES3)
+Texture2D<float4> _AstcSourceTex;
+uint _AstcSrcWidth;
+uint _AstcSrcHeight;
+uint _AstcMipLevel;
+uint _AstcBlockCountX;
+uint _AstcBlockCountY;
+
+RWByteAddressBuffer _HdrRouteArgs;
+groupshared uint counts[64];
+#if defined(RESET_HDR_FAST_QUEUES)
+RWByteAddressBuffer _DualWorkQueue;
+RWByteAddressBuffer _HdrLightmapRejected;
+#if defined(ASTC_PHASE_ALPHA_QUEUE)
+RWByteAddressBuffer _AlphaWorkQueue;
+#endif
+#endif
+
+[numthreads(8, 8, 1)]
+#if defined(ASTC_PROFILE_ENVIRONMENT)
+void ClassifyAnalyticHdrFastRoute(uint3 thread : SV_GroupThreadID, uint index : SV_GroupIndex)
+#elif defined(RESET_HDR_FAST_QUEUES)
+void ClassifyAndResetHdrFastRoute(uint3 thread : SV_GroupThreadID, uint index : SV_GroupIndex)
+#else
+void ClassifyHdrFastRoute(uint3 thread : SV_GroupThreadID, uint index : SV_GroupIndex)
+#endif
+{
+    uint2 edge = uint2(_AstcSrcWidth, _AstcSrcHeight) - 1u;
+    uint hits = 0u;
+#if defined(ASTC_PROFILE_ENVIRONMENT)
+    uint2 blockCount = uint2(_AstcBlockCountX, _AstcBlockCountY);
+    uint2 sampleBlock = min((2u * thread.xy + 1u) * blockCount / 16u, blockCount - 1u);
+    uint3 smallest = 0x7bffu, largest = 0u;
+    [unroll] for (uint corner = 0u; corner < 4u; ++corner)
+    {
+        uint2 offset = uint2(3u * (corner & 1u), 3u * (corner >> 1u));
+        float4 texel = _AstcSourceTex.Load(int3(min(sampleBlock * 4u + offset, edge), _AstcMipLevel));
+        hits += texel.a >= 0.999 && texel.a <= 1.001 && max(texel.r, max(texel.g, texel.b)) >= 8.0 ? 1u : 0u;
+        float3 raw = texel.rgb;
+        uint3 value = f32tof16(raw > 0.0 ? min(raw, 65504.0) : 0.0);
+        smallest = min(smallest, value);
+        largest = max(largest, value);
+    }
+    hits |= (uint)any(largest - smallest > 1200u) << 9u;
+#else
+    [unroll] for (uint part = 0u; part < 4u; ++part)
+    {
+        uint2 sampleIndex = thread.xy + 8u * uint2(part & 1u, part >> 1u);
+        uint2 position = (sampleIndex * edge + edge / 2u) / 16u;
+        float4 texel = _AstcSourceTex.Load(int3(position, _AstcMipLevel));
+        hits += texel.a >= 0.999 && texel.a <= 1.001 && max(texel.r, max(texel.g, texel.b)) >= 8.0 ? 1u : 0u;
+    }
+#endif
+    counts[index] = hits;
+    GroupMemoryBarrierWithGroupSync();
+
+    if (index < 8u)
+    {
+        uint sum = 0u;
+        [unroll] for (uint row = 0u; row < 8u; ++row)
+            sum += counts[index + row * 8u];
+        counts[index] = sum;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (index == 0u)
+    {
+        uint sum = 0u;
+        [unroll] for (uint column = 0u; column < 8u; ++column)
+            sum += counts[column];
+#if defined(ASTC_PROFILE_ENVIRONMENT)
+        bool lightmap = (sum & 511u) >= 32u;
+        bool oneFormat = !lightmap && (sum >> 9u) >= 8u;
+#else
+        bool lightmap = sum >= 32u;
+#endif
+// Stage1B-v40
+        uint2 blockCount = uint2(_AstcBlockCountX, _AstcBlockCountY);
+        uint3 dense = uint3((blockCount + 7u) >> 3u, 1u);
+        uint3 skip = uint3(0u, 1u, 1u);
+        _HdrRouteArgs.Store3(0u, lightmap ? skip : dense);
+#if defined(ASTC_PROFILE_ENVIRONMENT)
+        uint3 dense16 = uint3((blockCount.x + 15u) >> 4u, (blockCount.y + 7u) >> 3u, 1u);
+        _HdrRouteArgs.Store3(12u, lightmap ? dense16 : skip);
+        _HdrRouteArgs.Store3(24u, oneFormat ? dense16 : skip);
+        _HdrRouteArgs.Store3(36u, !lightmap && !oneFormat ? dense16 : skip);
+#else
+        _HdrRouteArgs.Store3(12u, lightmap ? dense : skip);
+#endif
+#if defined(RESET_HDR_FAST_QUEUES)
+        // A subsequent append at slot zero enables the first indirect workgroup.
+        _DualWorkQueue.Store4(0u, uint4(0u, 1u, 1u, 0u));
+        _HdrLightmapRejected.Store4(0u, uint4(0u, 1u, 1u, 0u));
+#if defined(ASTC_PHASE_ALPHA_QUEUE)
+        _AlphaWorkQueue.Store4(0u, uint4(0u, 1u, 1u, 0u));
+#endif
+#endif
+        
+    }
+}
+
+#endif

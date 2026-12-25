@@ -1,0 +1,114 @@
+#pragma only_renderers vulkan gles3
+#pragma use_dxc
+#pragma kernel EncodeOneFormat ASTC_HDR_VARIANT ASTC_FAST_ONLY ASTC_DUAL_QUEUE_PRIMARY ASTC_DUAL_FIXED_PACK ASTC_DUAL_DIRECT_RANK ASTC_HDR_REUSE_RAW_BOUNDS ASTC_HDR_LNS_HINGES ASTC_HDR_INTEGER_MANTISSA ASTC_HDR_PAIRED_SWEEPS HDR_DOMINANT_AXIS HDR_HALF_SOURCE HDR_GLES_THRESHOLD HDR_PACK_MODE_MASK FAST_PAIR_LOAD FAST_Q16_THRESHOLDS FAST_Q16_ARITHMETIC ENV_PACKED_Q192 ENV_DELTA_FIRST ENV_ANALYTIC_LUMA ENV_LUMA_BOUNDS ENV_ANALYTIC_RANK ENV_REGRESSION_APPROX ENV_ALL_Q192 ENV_SINGLE_ENTRY ASTC_HDR_FAST_OPAQUE_ONLY
+#pragma kernel EncodeMixedFormat ASTC_HDR_VARIANT ASTC_FAST_ONLY ASTC_DUAL_QUEUE_PRIMARY ASTC_DUAL_FIXED_PACK ASTC_DUAL_DIRECT_RANK ASTC_HDR_REUSE_RAW_BOUNDS ASTC_HDR_LNS_HINGES ASTC_HDR_INTEGER_MANTISSA ASTC_HDR_PAIRED_SWEEPS HDR_DOMINANT_AXIS HDR_HALF_SOURCE HDR_GLES_THRESHOLD HDR_PACK_MODE_MASK FAST_PAIR_LOAD FAST_Q16_THRESHOLDS FAST_Q16_ARITHMETIC ENV_PACKED_Q192 ENV_DELTA_FIRST ENV_ANALYTIC_LUMA ENV_LUMA_BOUNDS ENV_ANALYTIC_RANK ENV_REGRESSION_APPROX ENV_NO_SPARSE_Q32 ENV_MIXED_ENTRY ASTC_HDR_FAST_OPAQUE_ONLY
+#pragma kernel EncodeOneFast ASTC_HDR_VARIANT ASTC_FAST_ONLY ASTC_DUAL_QUEUE_PRIMARY ASTC_DUAL_FIXED_PACK ASTC_DUAL_DIRECT_RANK ASTC_HDR_REUSE_RAW_BOUNDS ASTC_HDR_LNS_HINGES ASTC_HDR_INTEGER_MANTISSA ASTC_HDR_PAIRED_SWEEPS HDR_DOMINANT_AXIS HDR_HALF_SOURCE HDR_GLES_THRESHOLD HDR_PACK_MODE_MASK FAST_PAIR_LOAD FAST_Q16_THRESHOLDS FAST_Q16_ARITHMETIC ENV_PACKED_Q192 ENV_DELTA_FIRST ENV_ANALYTIC_LUMA ENV_LUMA_BOUNDS ENV_ANALYTIC_RANK ENV_REGRESSION_APPROX ENV_ALL_Q192 ENV_SINGLE_ENTRY ASTC_HDR_FAST_OPAQUE_ONLY FAST_HDR_ULTRA
+#pragma kernel EncodeMixedFast ASTC_HDR_VARIANT ASTC_FAST_ONLY ASTC_DUAL_QUEUE_PRIMARY ASTC_DUAL_FIXED_PACK ASTC_DUAL_DIRECT_RANK ASTC_HDR_REUSE_RAW_BOUNDS ASTC_HDR_LNS_HINGES ASTC_HDR_INTEGER_MANTISSA ASTC_HDR_PAIRED_SWEEPS HDR_DOMINANT_AXIS HDR_HALF_SOURCE HDR_GLES_THRESHOLD HDR_PACK_MODE_MASK FAST_PAIR_LOAD FAST_Q16_THRESHOLDS FAST_Q16_ARITHMETIC ENV_PACKED_Q192 ENV_DELTA_FIRST ENV_ANALYTIC_LUMA ENV_LUMA_BOUNDS ENV_ANALYTIC_RANK ENV_REGRESSION_APPROX ENV_NO_SPARSE_Q32 ENV_MIXED_ENTRY ASTC_HDR_FAST_OPAQUE_ONLY FAST_HDR_ULTRA
+#pragma kernel EncodeOneFastMip ASTC_HDR_VARIANT ASTC_FAST_ONLY ASTC_DUAL_QUEUE_PRIMARY ASTC_DUAL_FIXED_PACK ASTC_DUAL_DIRECT_RANK ASTC_HDR_REUSE_RAW_BOUNDS ASTC_HDR_LNS_HINGES ASTC_HDR_INTEGER_MANTISSA ASTC_HDR_PAIRED_SWEEPS HDR_DOMINANT_AXIS HDR_HALF_SOURCE HDR_GLES_THRESHOLD HDR_PACK_MODE_MASK FAST_PAIR_LOAD FAST_Q16_THRESHOLDS FAST_Q16_ARITHMETIC ENV_PACKED_Q192 ENV_DELTA_FIRST ENV_ANALYTIC_LUMA ENV_LUMA_BOUNDS ENV_ANALYTIC_RANK ENV_REGRESSION_APPROX ENV_ALL_Q192 ENV_SINGLE_ENTRY ASTC_HDR_FAST_OPAQUE_ONLY FAST_HDR_ULTRA ASTC_FUSE_MIP1
+#pragma kernel EncodeMixedFastMip ASTC_HDR_VARIANT ASTC_FAST_ONLY ASTC_DUAL_QUEUE_PRIMARY ASTC_DUAL_FIXED_PACK ASTC_DUAL_DIRECT_RANK ASTC_HDR_REUSE_RAW_BOUNDS ASTC_HDR_LNS_HINGES ASTC_HDR_INTEGER_MANTISSA ASTC_HDR_PAIRED_SWEEPS HDR_DOMINANT_AXIS HDR_HALF_SOURCE HDR_GLES_THRESHOLD HDR_PACK_MODE_MASK FAST_PAIR_LOAD FAST_Q16_THRESHOLDS FAST_Q16_ARITHMETIC ENV_PACKED_Q192 ENV_DELTA_FIRST ENV_ANALYTIC_LUMA ENV_LUMA_BOUNDS ENV_ANALYTIC_RANK ENV_REGRESSION_APPROX ENV_NO_SPARSE_Q32 ENV_MIXED_ENTRY ASTC_HDR_FAST_OPAQUE_ONLY FAST_HDR_ULTRA ASTC_FUSE_MIP1
+#define BLOCK_X 4
+#define BLOCK_Y 4
+#define ASTC_THREADS_Y 8
+#define ASTC_CUSTOM_FAST_ENTRY
+#include "../Gpu/HdrQ12FitAb/AstcGpuEntry.hlsl"
+#if defined(ASTC_FUSE_MIP1)
+#include "../Gpu/Shaders/AstcGpuHdrFuseMip1.hlsl"
+#endif
+#include "../Gpu/HdrFastEnvPhases/Opaque.hlsl"
+
+// Stage1B-v40
+#if defined(FAST_HDR_ULTRA)
+RWByteAddressBuffer _AlphaWorkQueue;
+
+[numthreads(16, 8, 1)]
+#if defined(ASTC_FUSE_MIP1)
+#if defined(ENV_SINGLE_ENTRY)
+void EncodeOneFastMip(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint lane : SV_GroupIndex)
+#else
+void EncodeMixedFastMip(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint lane : SV_GroupIndex)
+#endif
+{
+    g_AstcDualChannel = 0u;
+    uint4 block = AstcEncodeHdrFast4x4(id.xy * 4u, lane, id.xy, gtid.xy);
+    if (g_AstcDualChannel == 0u)
+    {
+        _AstcDestTex[id.xy] = block;
+    }
+    else
+    {
+        uint slot;
+        _AlphaWorkQueue.InterlockedAdd(12u, 1u, slot);
+        _AlphaWorkQueue.Store(16u + slot * 4u, id.y * _AstcBlockCountX + id.x);
+        if ((slot & 63u) == 0u)
+        {
+            uint previous;
+            _AlphaWorkQueue.InterlockedMax(0u, (slot >> 6u) + 1u, previous);
+        }
+    }
+    AstcFinishFusedMip1(gid.xy, lane);
+}
+#else
+#if defined(ENV_SINGLE_ENTRY)
+void EncodeOneFast(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
+#else
+void EncodeMixedFast(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
+#endif
+{
+    g_AstcDualChannel = 0u;
+    uint4 block = AstcEncodeHdrFast4x4(id.xy * 4u, lane);
+    if (g_AstcDualChannel == 0u)
+    {
+        _AstcDestTex[id.xy] = block;
+        return;
+    }
+    uint slot;
+    _AlphaWorkQueue.InterlockedAdd(12u, 1u, slot);
+    _AlphaWorkQueue.Store(16u + slot * 4u, id.y * _AstcBlockCountX + id.x);
+    if ((slot & 63u) == 0u)
+    {
+        uint previous;
+        _AlphaWorkQueue.InterlockedMax(0u, (slot >> 6u) + 1u, previous);
+    }
+}
+#endif
+#else
+RWByteAddressBuffer _DualWorkQueue;
+RWByteAddressBuffer _AlphaWorkQueue;
+
+[numthreads(16, 8, 1)]
+#if defined(ENV_SINGLE_ENTRY)
+void EncodeOneFormat(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
+#else
+void EncodeMixedFormat(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
+#endif
+{
+    g_AstcDualChannel = 0u;
+    uint4 block = AstcEncodeHdrFast4x4(id.xy * 4u, lane);
+    if (g_AstcDualChannel == 0u)
+    {
+        _AstcDestTex[id.xy] = block;
+        return;
+    }
+    uint index = id.y * _AstcBlockCountX + id.x;
+    if (g_AstcDualChannel == 4u)
+    {
+        uint slot;
+        _AlphaWorkQueue.InterlockedAdd(12u, 1u, slot);
+        _AlphaWorkQueue.Store(16u + slot * 4u, index);
+        if ((slot & 63u) == 0u)
+        {
+            uint previous;
+            _AlphaWorkQueue.InterlockedMax(0u, (slot >> 6u) + 1u, previous);
+        }
+        return;
+    }
+    uint slot;
+    _DualWorkQueue.InterlockedAdd(12u, 1u, slot);
+    _DualWorkQueue.Store(16u + slot * 4u, index * 4u + g_AstcDualChannel - 1u);
+    if ((slot & 127u) == 0u)
+    {
+        uint previous;
+        _DualWorkQueue.InterlockedMax(0u, (slot >> 7u) + 1u, previous);
+    }
+}
+#endif

@@ -1,0 +1,89 @@
+#pragma only_renderers vulkan gles3
+#pragma kernel EncodeNaturalMedium
+#pragma kernel ResolveNaturalMedium
+#pragma kernel EncodeNaturalMediumStrip ASTC_FIT_STRIP
+#pragma kernel ResolveNaturalMediumStrip ASTC_FIT_STRIP
+
+#define BLOCK_X 4
+#define BLOCK_Y 4
+#define ASTC_FIT_ALWAYS_SRGB
+#define ASTC_FIT_SRGB_SOURCE
+#define ASTC_FIT_TIERS
+
+Texture2D<float4> _AstcSourceTex;
+RWTexture2D<uint4> _AstcDestTex;
+uint _AstcSrcWidth;
+uint _AstcSrcHeight;
+uint _AstcMipLevel;
+uint _AstcBlockCountX;
+uint _AstcBlockCountY;
+#if defined(ASTC_FIT_STRIP)
+uint _AstcSrcYOffset;
+#endif
+
+#include "../Gpu/Shaders/AstcGpuFit4x4.hlsl"
+#include "../Gpu/Shaders/AstcGpuFitTiers4x4.hlsl"
+#include "../Gpu/Shaders/AstcGpuGradientGate4x4.hlsl"
+#include "../Gpu/Shaders/AstcGpuNaturalMedium4x4.hlsl"
+
+RWTexture2D<uint> _ScalarCounter;
+Texture2D<uint> _ScalarCounterInput;
+RWTexture2D<uint4> _ScalarWork;
+Texture2D<uint4> _ScalarWorkInput;
+
+[numthreads(8, 8, 1)]
+#if defined(ASTC_FIT_STRIP)
+void EncodeNaturalMediumStrip(uint3 id : SV_DispatchThreadID)
+#else
+void EncodeNaturalMedium(uint3 id : SV_DispatchThreadID)
+#endif
+{
+    [branch] if (_ScalarCounter[uint2(1u, 0u)] != kAstcLdrRouteNatural)
+        return;
+    if (id.x >= _AstcBlockCountX || id.y >= _AstcBlockCountY)
+        return;
+
+    float4 pixels[16], low, high, sum;
+    uint4 exact;
+    if (AstcLoadFit4x4(id.xy, true, pixels, low, high, sum, exact))
+    {
+        _AstcDestTex[id.xy] = exact;
+        return;
+    }
+
+    uint fallbackError = 0u;
+    bool needsStock = low.a != 255.0;
+    if (!needsStock)
+        _AstcDestTex[id.xy] = AstcFitNaturalMedium(pixels, low, high, sum, fallbackError);
+    if (needsStock || fallbackError != 0u)
+    {
+        uint index;
+        InterlockedAdd(_ScalarCounter[uint2(0u, 0u)], 1u, index);
+        // Zero error marks nonopaque work for the original Medium encoder.
+        _ScalarWork[uint2(index % _AstcBlockCountX, index / _AstcBlockCountX)] = uint4(id.xy, fallbackError, 0u);
+    }
+}
+
+[numthreads(64, 1, 1)]
+#if defined(ASTC_FIT_STRIP)
+void ResolveNaturalMediumStrip(uint3 id : SV_DispatchThreadID)
+#else
+void ResolveNaturalMedium(uint3 id : SV_DispatchThreadID)
+#endif
+{
+    [branch] if (_ScalarCounterInput.Load(int3(1, 0, 0)) != kAstcLdrRouteNatural ||
+                  id.x >= _ScalarCounterInput.Load(int3(0, 0, 0)))
+        return;
+    uint3 selected = _ScalarWorkInput.Load(int3(id.x % _AstcBlockCountX, id.x / _AstcBlockCountX, 0)).xyz;
+    if (selected.z == 0u)
+        return;
+
+    float4 pixels[16], low, high, sum;
+    uint4 exact;
+    if (AstcLoadFit4x4(selected.xy, false, pixels, low, high, sum, exact))
+        return;
+    uint2 error;
+    uint4 seed = AstcFitFast4x4(pixels, low, high, sum, uint2(4u, 4u), error);
+    if (error.x <= selected.z)
+        _AstcDestTex[selected.xy] = seed;
+}

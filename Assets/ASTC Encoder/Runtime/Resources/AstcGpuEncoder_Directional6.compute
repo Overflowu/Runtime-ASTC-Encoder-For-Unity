@@ -1,0 +1,266 @@
+#pragma kernel EncodeDirectional
+#if defined(SHADER_API_VULKAN) && !defined(SHADER_API_MOBILE)
+#pragma use_dxc vulkan
+#endif
+
+#define BLOCK_X 6
+#define BLOCK_Y 6
+#include "../Gpu/Shaders/AstcGpuBise.hlsl"
+
+Texture2D<float4> _AstcSourceTex;
+Texture2D<uint4> _IncumbentBlocks;
+Texture2D<float4> _DeltaEndpointCodes;
+RWTexture2D<uint4> _AstcDestTex;
+uint _AstcSrcWidth, _AstcSrcHeight, _AstcBlockCountX, _AstcBlockCountY, _AstcMipLevel;
+
+static const uint kQ40[40] = {0,   255, 32,  223, 65, 190, 97, 158, 6,   249, 39,  216, 71, 184,
+                              104, 151, 13,  242, 45, 210, 78, 177, 110, 145, 19,  236, 52, 203,
+                              84,  171, 117, 138, 26, 229, 58, 197, 91,  164, 123, 132};
+static const uint kSeeds[10] = {16, 19, 67, 28, 51, 62, 78, 132, 136, 60};
+static const uint kInterp[6] = {0, 3, 6, 10, 13, 16};
+// Pseudoinverse of the ASTC six-texel/two-weight interpolation matrix.
+static const float kFit[6] = {95.0 / 186, 71.0 / 186, 47.0 / 186, 15.0 / 186, -9.0 / 186, -33.0 / 186};
+static const uint kWeights6[6] = {0, 12, 25, 39, 52, 64};
+static const uint kWeights8[8] = {0, 9, 18, 27, 37, 46, 55, 64};
+static const uint kRankCode6[6] = {0, 2, 4, 5, 3, 1};
+
+bool UpperPart(uint2 pos, uint split)
+{
+    uint coord = split < 5u ? pos.x : pos.y;
+    uint distance = split % 5u + 1u;
+    return split == 0u || split == 7u ? coord < distance : coord >= distance;
+}
+
+uint3 UnpackRgb(uint packed)
+{
+    return uint3(packed, packed >> 8u, packed >> 16u) & 255u;
+}
+
+void DeltaPair(uint pre0, uint pre1, bool q40, out uint lowCode, out uint highCode, out int base,
+               out int delta)
+{
+    uint4 pair = (uint4)round(255.0 * _DeltaEndpointCodes.Load(int3(pre0, pre1, 0)));
+    lowCode = q40 ? pair.z : pair.x;
+    highCode = q40 ? pair.w : pair.y;
+    uint v0 = q40 ? kQ40[lowCode] : (lowCode << 3u) | (lowCode >> 2u);
+    uint v1 = q40 ? kQ40[highCode] : (highCode << 3u) | (highCode >> 2u);
+    base = (v0 >> 1u) | (v1 & 128u);
+
+    delta = (int)((v1 >> 1u) << 26u) >> 26;
+}
+
+uint RankWeight(float projected, bool q40)
+{
+    // Ties take the lower of the neighboring unquantized levels.
+    if (q40)
+        return (uint)(projected > 6.0) + (uint)(projected > 18.5) + (uint)(projected > 32.0) +
+               (uint)(projected > 45.5) + (uint)(projected > 58.0);
+    return (uint)(projected > 4.5) + (uint)(projected > 13.5) + (uint)(projected > 22.5) +
+           (uint)(projected > 32.0) + (uint)(projected > 41.5) + (uint)(projected > 50.5) +
+           (uint)(projected > 59.5);
+}
+
+#include "../Gpu/Shaders/AstcGpuDirectionalAlpha6.hlsl"
+
+[numthreads(8, 8, 1)]
+void EncodeDirectional(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _AstcBlockCountX || id.y >= _AstcBlockCountY)
+        return;
+    uint3 column[6], row[6];
+    uint pixels[36];
+    uint3 total = 0u;
+    uint minAlpha = 255u;
+    uint2 origin = id.xy * 6u;
+    uint2 extent = uint2(_AstcSrcWidth, _AstcSrcHeight);
+    [unroll] for (uint c = 0; c < 6; ++c) column[c] = 0u;
+    [loop] for (uint y = 0; y < 6; ++y)
+    {
+        uint3 rowIndex = 0u;
+        [unroll] for (uint x = 0; x < 6; ++x)
+        {
+            uint4 p = (uint4)round(
+                saturate(_AstcSourceTex.Load(int3(min(origin + uint2(x, y), extent - 1u), _AstcMipLevel))) *
+                255.0);
+            pixels[6u * y + x] = p.r | (p.g << 8u) | (p.b << 16u);
+            pixels[6u * y + x] |= p.a << 24u;
+            column[x] += p.rgb;
+            rowIndex += p.rgb;
+            minAlpha = min(minAlpha, p.a);
+        }
+        row[y] = rowIndex;
+        total += rowIndex;
+    }
+    if (minAlpha < 255u)
+    {
+        _AstcDestTex[id.xy] = FitSixDualAlpha(pixels, origin, extent);
+        return;
+    }
+
+    uint split = 0u;
+    float bestVariance = -1.0;
+    [unroll] for (uint axis = 0; axis < 2; ++axis)
+    {
+        uint3 prefix = 0u;
+        [unroll] for (uint i = 0; i < 5; ++i)
+        {
+            prefix += axis == 0u ? column[i] : row[i];
+            float count = 6.0 * (i + 1u);
+            float3 difference = float3(prefix) * 36.0 - float3(total) * count;
+            float variance = dot(difference, difference) / (count * (36.0 - count));
+            if (variance > bestVariance)
+            {
+                bestVariance = variance;
+                split = axis * 5u + i;
+            }
+        }
+    }
+
+    uint3 target0[2], target1[2];
+    [loop] for (uint part = 0; part < 2; ++part)
+    {
+        uint3 low = 255u, high = 0u, sum = 0u;
+        uint count = 0u;
+        [loop] for (uint i = 0; i < 36; ++i)
+        {
+            if ((uint)UpperPart(uint2(i % 6u, i / 6u), split) != part)
+                continue;
+            uint3 pixel = UnpackRgb(pixels[i]);
+            low = min(low, pixel);
+            high = max(high, pixel);
+            sum += pixel;
+            ++count;
+        }
+        uint3 span = high - low;
+        uint axis = span.g > span.r ? 1u : 0u;
+        if (span.b > span[axis])
+            axis = 2u;
+        float3 mean = float3(sum) / count;
+        float3 covariance = 0;
+        [loop] for (uint i = 0; i < 36; ++i)
+        {
+            if ((uint)UpperPart(uint2(i % 6u, i / 6u), split) != part)
+                continue;
+            float3 centered = float3(UnpackRgb(pixels[i])) - mean;
+            covariance += centered * centered[axis];
+        }
+        float3 slope = covariance / max(1.0, covariance[axis]);
+        uint3 a = (uint3)clamp(floor(mean + slope * (low[axis] - mean[axis]) + 0.5), 0.0, 255.0);
+        uint3 b = (uint3)clamp(floor(mean + slope * (high[axis] - mean[axis]) + 0.5), 0.0, 255.0);
+        bool swap = (a.r + a.g + a.b) > (b.r + b.g + b.b);
+        target0[part] = swap ? b : a;
+        target1[part] = swap ? a : b;
+    }
+
+    uint bestError = 0xffffffffu;
+    uint4 best = 0u;
+    [loop] for (uint mode = 0; mode < 2; ++mode)
+    {
+        bool q40 = mode == 0u;
+        uint symbols[12], ranks[12];
+        int3 start[2], direction[2];
+        float3 projection[2];
+        [unroll] for (uint part = 0; part < 2; ++part)
+        {
+            int3 e0, delta;
+            [unroll] for (uint c = 0; c < 3; ++c)
+                DeltaPair(target0[part][c], target1[part][c], q40, symbols[part * 6 + c * 2],
+                          symbols[part * 6 + c * 2 + 1], e0[c], delta[c]);
+            int3 e1 = e0 + delta;
+            if (delta.r + delta.g + delta.b < 0)
+            {
+                e0.rg = (e0.rg + e0.bb) >> 1;
+                e1.rg = (e1.rg + e1.bb) >> 1;
+                int3 tmp = e0;
+                e0 = e1;
+                e1 = tmp;
+            }
+            start[part] = clamp(e0, 0, 255);
+            direction[part] = clamp(e1, 0, 255) - start[part];
+            float3 dir = (float3)direction[part];
+            projection[part] = dir * (64.0 / max(1.0, dot(dir, dir)));
+        }
+        uint score = 0u;
+        [loop] for (uint rowIndex = 0; rowIndex < 6; ++rowIndex)
+        {
+            float2 fit = 0.0;
+            [unroll] for (uint u = 0; u < 6; ++u)
+            {
+                uint2 pos = q40 ? uint2(u, rowIndex) : uint2(rowIndex, u);
+                uint part = UpperPart(pos, split);
+                float3 offset = (float3)UnpackRgb(pixels[6u * pos.y + pos.x]) - start[part];
+                fit += float2(kFit[u], kFit[5u - u]) * dot(offset, projection[part]);
+            }
+            uint a = RankWeight(fit.x, q40), b = RankWeight(fit.y, q40);
+            ranks[q40 ? rowIndex * 2u : rowIndex] = a;
+            ranks[q40 ? rowIndex * 2u + 1u : rowIndex + 6u] = b;
+            uint wa = q40 ? kWeights6[a] : kWeights8[a], wb = q40 ? kWeights6[b] : kWeights8[b];
+            [unroll] for (uint u = 0; u < 6; ++u)
+            {
+                uint2 pos = q40 ? uint2(u, rowIndex) : uint2(rowIndex, u);
+                if (any(origin + pos >= extent))
+                    continue;
+                uint part = UpperPart(pos, split);
+                int w = (int)((wa * (16u - kInterp[u]) + wb * kInterp[u] + 8u) >> 4u);
+                int3 predicted = ((start[part] * 64 + direction[part] * w) * 257 + 32) >> 14;
+                int3 err = predicted - (int3)UnpackRgb(pixels[6u * pos.y + pos.x]);
+                score += (uint)dot(err, err);
+            }
+        }
+        if (score >= bestError)
+            continue;
+        uint4 result =
+            uint4((q40 ? 0x00fu : 0x113u) | (1u << 11u) | (kSeeds[split] << 13u) | (9u << 25u), 0, 0, 0);
+        if (q40)
+        {
+            [unroll] for (uint g = 0; g < 4; ++g)
+            {
+                uint a = symbols[g * 3], b = symbols[g * 3 + 1], c = symbols[g * 3 + 2];
+                uint q = AstcPack3Quints(a >> 3u, b >> 3u, c >> 3u);
+                uint segment = (a & 7u) | ((q & 7u) << 3u) | ((b & 7u) << 6u) | (((q >> 3u) & 3u) << 9u) |
+                               ((c & 7u) << 11u) | ((q >> 5u) << 14u);
+                AstcWriteBits128(result, 29u + 16u * g, 16u, segment);
+            }
+            uint4 weights = 0u;
+            uint offset = 0;
+            [unroll] for (uint g = 0; g < 3; ++g)
+            {
+                uint startIndex = g * 5u;
+                uint a = kRankCode6[ranks[startIndex]], b = kRankCode6[ranks[startIndex + 1u]];
+                uint c = 0u, d = 0u, e = 0u;
+                if (g < 2u)
+                {
+                    c = kRankCode6[ranks[startIndex + 2u]];
+                    d = kRankCode6[ranks[startIndex + 3u]];
+                    e = kRankCode6[ranks[startIndex + 4u]];
+                }
+                uint t = AstcPack5Trits(a >> 1, b >> 1, c >> 1, d >> 1, e >> 1);
+                AstcWriteBits128(weights, offset, 3, (a & 1u) | ((t & 3u) << 1));
+                offset += 3;
+                AstcWriteBits128(weights, offset, 3, (b & 1u) | (((t >> 2) & 3u) << 1));
+                offset += 3;
+                if (g < 2u)
+                {
+                    AstcWriteBits128(weights, offset, 2, (c & 1u) | (((t >> 4) & 1u) << 1));
+                    offset += 2;
+                    AstcWriteBits128(weights, offset, 3, (d & 1u) | (((t >> 5) & 3u) << 1));
+                    offset += 3;
+                    AstcWriteBits128(weights, offset, 2, (e & 1u) | (((t >> 7) & 1u) << 1));
+                    offset += 2;
+                }
+            }
+            result.w |= reversebits(weights.x);
+        }
+        else
+        {
+            [unroll] for (uint i = 0; i < 12; ++i) AstcWriteBits128(result, 29u + 5u * i, 5u, symbols[i]);
+            uint4 weights = 0u;
+            [unroll] for (uint i = 0; i < 12; ++i) AstcWriteBits128(weights, 3u * i, 3u, ranks[i]);
+            result.w |= reversebits(weights.x);
+            result.z |= reversebits(weights.y);
+        }
+        bestError = score;
+        best = result;
+    }
+    _AstcDestTex[id.xy] = best;
+}

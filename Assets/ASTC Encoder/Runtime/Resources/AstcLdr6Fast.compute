@@ -1,0 +1,1473 @@
+#pragma kernel Six6ResetQueues            F6_RESET=1
+#pragma kernel Six6CompactQueue           F6_COMPACT=1
+#pragma kernel Fast6Opaque_Only_Srgb      F6_OPAQUE=1 ASTC6_FAST_ONLY=1 ASTC6_SRGB=1
+#pragma kernel Fast6Opaque_Only_Lin       F6_OPAQUE=1 ASTC6_FAST_ONLY=1
+#pragma kernel Fast6Opaque_Srgb           F6_OPAQUE=1 ASTC6_SRGB=1
+#pragma kernel Fast6Opaque_Lin            F6_OPAQUE=1
+#pragma kernel Fast6Opaque_HV2P_Only_Srgb F6_OPAQUE_HV2P=1 ASTC6_FAST_ONLY=1 ASTC6_USE_HV2P=1 ASTC6_SRGB=1
+#pragma kernel Fast6Opaque_HV2P_Only_Lin  F6_OPAQUE_HV2P=1 ASTC6_FAST_ONLY=1 ASTC6_USE_HV2P=1
+#pragma kernel Fast6Opaque_HV2P_Srgb      F6_OPAQUE_HV2P=1 ASTC6_USE_HV2P=1 ASTC6_SRGB=1
+#pragma kernel Fast6Opaque_HV2P_Lin       F6_OPAQUE_HV2P=1 ASTC6_USE_HV2P=1
+#pragma kernel Fast6Alpha_Only_Srgb       F6_ALPHA=1 ASTC6_RGBA=1 ASTC6_FAST_ONLY=1 ASTC6_SRGB=1
+#pragma kernel Fast6Alpha_Only_Lin        F6_ALPHA=1 ASTC6_RGBA=1 ASTC6_FAST_ONLY=1
+#pragma kernel Fast6Alpha_Srgb            F6_ALPHA=1 ASTC6_RGBA=1 ASTC6_SRGB=1
+#pragma kernel Fast6Alpha_Lin             F6_ALPHA=1 ASTC6_RGBA=1
+#pragma kernel Fast6Alpha_HV2P_Only_Srgb  F6_ALPHA_HV2P=1 ASTC6_RGBA=1 ASTC6_FAST_ONLY=1 ASTC6_USE_HV2P=1 ASTC6_SRGB=1
+#pragma kernel Fast6Alpha_HV2P_Only_Lin   F6_ALPHA_HV2P=1 ASTC6_RGBA=1 ASTC6_FAST_ONLY=1 ASTC6_USE_HV2P=1
+#pragma kernel Fast6Alpha_HV2P_Srgb       F6_ALPHA_HV2P=1 ASTC6_RGBA=1 ASTC6_USE_HV2P=1 ASTC6_SRGB=1
+#pragma kernel Fast6Alpha_HV2P_Lin        F6_ALPHA_HV2P=1 ASTC6_RGBA=1 ASTC6_USE_HV2P=1
+#pragma kernel Fast6Alpha_Use65_Only_Srgb F6_ALPHA_USE65=1 ASTC6_RGBA=1 ASTC6_FAST_ONLY=1 ASTC6_SRGB=1
+#pragma kernel Fast6Alpha_Use65_Only_Lin  F6_ALPHA_USE65=1 ASTC6_RGBA=1 ASTC6_FAST_ONLY=1
+#pragma kernel Fast6Norm_Only             F6_NORM=1 ASTC6_NORM=1 ASTC6_FAST_ONLY=1
+#pragma kernel Fast6Norm                  F6_NORM=1 ASTC6_NORM=1
+#pragma kernel Fast6Norm_HV2P_Only        F6_NORM_HV2P=1 ASTC6_NORM=1 ASTC6_FAST_ONLY=1 ASTC6_USE_HV2P=1
+#pragma kernel Fast6Norm_HV2P             F6_NORM_HV2P=1 ASTC6_NORM=1 ASTC6_USE_HV2P=1
+
+#include "../Gpu/Shaders/AstcGpuSixTile.hlsl"
+
+#if defined(F6_RESET)
+[numthreads(1, 1, 1)]
+void Six6ResetQueues(uint3 id : SV_DispatchThreadID)
+{
+    if (_AstcPassParam == 0u)
+    {
+        _AstcQueueA.Store4(0u, uint4(0u, 1u, 1u, 0u));
+        _AstcQueueB.Store4(0u, uint4(0u, 1u, 1u, 0u));
+        _AstcQueueC.Store4(0u, uint4(0u, 1u, 1u, 0u));
+    }
+    else if (_AstcPassParam == 2u)
+    {
+        _AstcQueueA.Store4(0u, uint4(0u, 1u, 1u, 0u));
+    }
+    else
+    {
+        _AstcQueueC.Store4(0u, uint4(0u, 1u, 1u, 0u));
+    }
+}
+#endif
+
+#if defined(F6_COMPACT)
+groupshared uint gsCmpCnt;
+groupshared uint gsCmpBase;
+
+[numthreads(64, 1, 1)]
+void Six6CompactQueue(uint3 id : SV_DispatchThreadID, uint groupIdx : SV_GroupIndex)
+{
+    uint tid = id.x;
+    uint cnt = _AstcQueueRead.Load(12u);
+    uint packed = 0u;
+    bool keep = false;
+    if (tid < cnt)
+    {
+        packed = _AstcQueueRead.Load(16u + tid * 4u);
+        uint2 tile = uint2(packed & 0xFFFFu, packed >> 16u);
+        uint prevErr = _AstcErrorTex[tile];
+        if (prevErr > 0u)
+        {
+            uint metaFlags = _AstcBlockMeta[tile].w >> 24u;
+            bool hasAlpha = (metaFlags & 1u) != 0u;
+            if (_AstcPassParam == 0u)
+            {
+                bool ambigOrient = (metaFlags & 32u) != 0u;
+                keep = (!hasAlpha && (_AstcQuality >= 2u) && (prevErr > (ambigOrient ? 10000u : 16000u)))
+                    || (hasAlpha && (_AstcQuality >= 2u) && (prevErr > 500u));
+            }
+            else if (_AstcPassParam == 1u)
+            {
+                bool dpLikely = (metaFlags & 16u) != 0u;
+                keep = dpLikely && (prevErr > (hasAlpha ? 2200u : ((_AstcQuality >= 2u) ? 400u : 600u)));
+            }
+            else if (_AstcPassParam == 2u)
+            {
+                bool isP2Sharp = (metaFlags & 128u) != 0u;
+                uint p2Gate = hasAlpha
+                    ? ((_AstcQuality >= 2u) ? 2000u : 6000u)
+                    : (isP2Sharp
+                        ? ((_AstcQuality >= 2u) ? 2000u : 3500u)
+                        : ((_AstcQuality >= 2u) ? 28000u : 80000u));
+                keep = (prevErr > p2Gate);
+            }
+            else
+            {
+                keep = hasAlpha && (prevErr > 500u);
+            }
+        }
+    }
+    if (groupIdx == 0u) gsCmpCnt = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    uint localSlot = 0u;
+    if (keep) InterlockedAdd(gsCmpCnt, 1u, localSlot);
+    GroupMemoryBarrierWithGroupSync();
+    if (gsCmpCnt > 0u)
+    {
+        if (groupIdx == 0u)
+        {
+            _AstcQueueA.InterlockedAdd(12u, gsCmpCnt, gsCmpBase);
+            uint ignored;
+            _AstcQueueA.InterlockedMax(0u, ((gsCmpBase + gsCmpCnt - 1u) >> 6u) + 1u, ignored);
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (keep)
+    {
+        _AstcQueueA.Store(16u + (gsCmpBase + localSlot) * 4u, packed);
+    }
+}
+#endif
+
+#if defined(F6_OPAQUE)
+groupshared uint gsAlphaCnt;
+groupshared uint gsAlphaBase;
+#if defined(ASTC6_FAST_ONLY)
+groupshared uint gsVoidCnt;
+#endif
+
+void Fast6Opaque_Impl(uint3 id, uint groupIdx)
+{
+    bool inBounds = (id.x < _AstcBlockCountX && id.y < _AstcBlockCountY);
+    bool isAlpha = false;
+    uint firstA = 255u;
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+    uint2 origin = id.xy * 6u;
+
+    float3 sumAll = 0.0, sumSq = 0.0;
+    float c01 = 0.0, c02 = 0.0, c12 = 0.0;
+#if defined(ASTC6_FAST_ONLY)
+    float3 minF = 1.0, maxF = 0.0;
+    float firstAf = 1.0;
+    float maxLumStep = 0.0, gxE = 0.0, gyE = 0.0;
+    float3 prevRowLum = 0.0;
+    if (inBounds)
+    {
+        float2 invSz = rcp(float2(_AstcSrcWidth, _AstcSrcHeight));
+        float2 maxCoord = float2(_AstcSrcWidth, _AstcSrcHeight) - 0.5;
+        [unroll] for (uint by = 0u; by < 3u; ++by)
+        {
+            float prevColLum = 0.0;
+            [unroll] for (uint bx = 0u; bx < 3u; ++bx)
+            {
+                float2 tc = min(float2(origin) + float2((float)(bx * 2u) + 1.0, (float)(by * 2u) + 1.0), maxCoord);
+                float4 raw = saturate(_AstcSourceTex.SampleLevel(sampler_LinearClamp, tc * invSz, _AstcMipLevel));
+                if (bx == 0u && by == 0u) firstAf = raw.a;
+                else if (abs(raw.a - firstAf) > (0.18 / 255.0)) isAlpha = true;
+#if defined(ASTC6_SRGB)
+                float3 fp = ToSrgb01Tile6(raw.rgb);
+#else
+                float3 fp = raw.rgb;
+#endif
+                minF = min(minF, fp);
+                maxF = max(maxF, fp);
+                float lum = fp.r + fp.g * 2.0 + fp.b;
+                sumAll += fp;
+                sumSq += fp * fp;
+                c01 += fp.x * fp.y; c02 += fp.x * fp.z; c12 += fp.y * fp.z;
+                if (bx > 0u)
+                {
+                    float dlx = abs(lum - prevColLum);
+                    maxLumStep = max(maxLumStep, dlx);
+                    gxE += dlx;
+                }
+                if (by > 0u)
+                {
+                    float upLum = (bx == 0u) ? prevRowLum.x : ((bx == 1u) ? prevRowLum.y : prevRowLum.z);
+                    float dly = abs(lum - upLum);
+                    maxLumStep = max(maxLumStep, dly);
+                    gyE += dly;
+                }
+                if (bx == 0u) prevRowLum.x = lum;
+                else if (bx == 1u) prevRowLum.y = lum;
+                else prevRowLum.z = lum;
+                prevColLum = lum;
+            }
+            if (isAlpha) break;
+        }
+    }
+    firstA = (uint)floor(firstAf * 255.0 + 0.5);
+    uint3 minC = (uint3)floor(minF * 255.0 + 0.5);
+    uint3 maxC = (uint3)floor(maxF * 255.0 + 0.5);
+    sumAll *= 255.0;
+    sumSq *= (255.0 * 255.0);
+    c01 *= (255.0 * 255.0); c02 *= (255.0 * 255.0); c12 *= (255.0 * 255.0);
+    maxLumStep *= (255.0 * 0.25);
+    gxE *= (255.0 * 0.25 * 5.0);
+    gyE *= (255.0 * 0.25 * 5.0);
+#else
+    uint3 minC = 255u, maxC = 0u;
+    float gxE = 0.0, gyE = 0.0;
+    float maxStepI = 0.0;
+    uint firstPk = 0u, secondPk = 0u;
+    bool hasSecond = false, is2Color = true;
+    uint2 m2 = 0u;
+    uint prevColLum = 0u;
+    uint prevPk1 = 0u, prevPk4 = 0u;
+    if (inBounds)
+    {
+        [loop] for (uint y = 0u; y < 6u; ++y)
+        {
+            uint py = min(origin.y + y, last.y);
+            uint prevColPk = 0u;
+            [loop] for (uint x = 0u; x < 6u; ++x)
+            {
+                float4 raw = _AstcSourceTex.Load(int3(min(origin.x + x, last.x), py, _AstcMipLevel));
+                uint idx = y * 6u + x;
+                uint a8 = (uint)floor(raw.a * 255.0 + 0.5);
+                if (idx == 0u) firstA = a8;
+                else if (a8 != firstA)
+                {
+                    isAlpha = true;
+                    break;
+                }
+#if defined(ASTC6_SRGB)
+                uint3 pu = (uint3)floor(ToSrgbFast255Tile6(raw.rgb) + 0.5);
+#else
+                uint3 pu = (uint3)floor(raw.rgb * 255.0 + 0.5);
+#endif
+                minC = min(minC, pu);
+                maxC = max(maxC, pu);
+                uint lum = (pu.r + pu.g * 2u + pu.b) >> 2u;
+                uint pk = pu.r | (pu.g << 8u) | (pu.b << 16u);
+                if (idx == 0u)
+                {
+                    firstPk = pk;
+                }
+                else if (pk != firstPk)
+                {
+                    if (!hasSecond) { secondPk = pk; hasSecond = true; }
+                    if (pk == secondPk) { if (idx < 32u) m2.x |= (1u << idx); else m2.y |= (1u << (idx - 32u)); }
+                    else { is2Color = false; }
+                }
+                float3 fp = (float3)pu;
+                sumAll += fp;
+                sumSq += fp * fp;
+                c01 += fp.x * fp.y; c02 += fp.x * fp.z; c12 += fp.y * fp.z;
+                if (x > 0u)
+                {
+                    gxE += (float)abs((int)lum - (int)prevColLum);
+                    int3 df = abs((int3)pu - (int3)UnpackU3Bytes(prevColPk));
+                    maxStepI = max(maxStepI, (float)max(df.x, max(df.y, df.z)));
+                }
+                if (x == 1u || x == 4u)
+                {
+                    if (y > 0u)
+                    {
+                        uint3 upRgb = UnpackU3Bytes((x == 1u) ? prevPk1 : prevPk4);
+                        uint upLum = (upRgb.r + upRgb.g * 2u + upRgb.b) >> 2u;
+                        gyE += (float)abs((int)lum - (int)upLum);
+                        int3 dv3 = abs((int3)pu - (int3)upRgb);
+                        maxStepI = max(maxStepI, (float)max(dv3.x, max(dv3.y, dv3.z)));
+                    }
+                    if (x == 1u) prevPk1 = pk; else prevPk4 = pk;
+                }
+                prevColLum = lum;
+                prevColPk = pk;
+            }
+            if (isAlpha) break;
+        }
+    }
+    gyE *= 3.0;
+#endif
+
+    uint3 span3 = maxC - minC;
+    uint maxSpan = max(span3.r, max(span3.g, span3.b));
+#if defined(ASTC6_FAST_ONLY)
+    if (inBounds && !isAlpha && firstA != 255u && maxSpan >= 18u)
+    {
+        isAlpha = true;
+    }
+#else
+    bool isSparseSharp = ((gxE + gyE) < 9.0 * max(maxStepI, 1.0));
+    bool isSharpEdge36 = (maxSpan >= 64u) && (maxStepI * 20.0 >= 13.0 * (float)maxSpan) && isSparseSharp;
+    if (inBounds && !isAlpha && firstA != 255u && hasSecond && !is2Color && maxSpan >= 48u && !isSharpEdge36)
+    {
+        isAlpha = true;
+    }
+#endif
+
+#if defined(ASTC6_FAST_ONLY)
+    bool isVoid = inBounds && !isAlpha && all((maxF - minF) < (0.15 / 255.0));
+#endif
+
+    if (_AstcMode != 0u)
+    {
+        if (groupIdx == 0u)
+        {
+            gsAlphaCnt = 0u;
+#if defined(ASTC6_FAST_ONLY)
+            gsVoidCnt = 0u;
+#endif
+        }
+        GroupMemoryBarrierWithGroupSync();
+        uint localSlot = 0u;
+        if (isAlpha) InterlockedAdd(gsAlphaCnt, 1u, localSlot);
+#if defined(ASTC6_FAST_ONLY)
+        else if (isVoid) gsVoidCnt = 1u;
+#endif
+        GroupMemoryBarrierWithGroupSync();
+        if (gsAlphaCnt > 0u)
+        {
+            if (groupIdx == 0u)
+            {
+                _AstcQueueA.InterlockedAdd(12u, gsAlphaCnt, gsAlphaBase);
+                uint ignored;
+                _AstcQueueA.InterlockedMax(0u, ((gsAlphaBase + gsAlphaCnt - 1u) >> 6u) + 1u, ignored);
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+        if (isAlpha)
+        {
+            _AstcQueueA.Store(16u + (gsAlphaBase + localSlot) * 4u, id.x | (id.y << 16u));
+#if !defined(ASTC6_FAST_ONLY)
+            _AstcErrorTex[id.xy] = 0xFFFFFFFFu;
+#endif
+            return;
+        }
+    }
+    if (!inBounds) return;
+
+#if defined(ASTC6_FAST_ONLY)
+    if (isVoid)
+    {
+        _AstcDestTex[id.xy] = AstcEncodeVoidExtentLDR(uint4(minC, firstA) * 257u);
+        return;
+    }
+    float3 meanAll = sumAll * (1.0 / 9.0);
+    float3 dDiag = max(0.0, sumSq - sumAll * meanAll) * 4.0;
+    float s01 = (c01 - sumAll.x * meanAll.y) * 4.0;
+    float s02 = (c02 - sumAll.x * meanAll.z) * 4.0;
+    float s12 = (c12 - sumAll.y * meanAll.z) * 4.0;
+    float3 cR = float3(dDiag.x, s01, s02), cG = float3(s01, dDiag.y, s12), cB = float3(s02, s12, dDiag.z);
+    float3 ax = (float3)span3 + 1e-4;
+    ax *= rsqrt(max(dot(ax, ax), 1e-12));
+    [loop] for (uint it = 0u; it < 2u; ++it)
+    {
+        float3 nv = float3(dot(cR, ax), dot(cG, ax), dot(cB, ax));
+        float lq = dot(nv, nv);
+        if (lq > 1e-12) ax = nv * rsqrt(lq);
+    }
+    float3 projC = float3(dot(cR, ax), dot(cG, ax), dot(cB, ax));
+    float traceVar = dDiag.x + dDiag.y + dDiag.z;
+    float lam = max(dot(ax, projC), 1e-4);
+    float lam2 = max(0.0, traceVar - lam);
+    float3 chRes = max(0.0, dDiag - (projC * projC) / lam);
+    uint bestCcs = (chRes.g > chRes.r && chRes.g >= chRes.b) ? 1u : ((chRes.b > chRes.r) ? 2u : 0u);
+    float bestRes = PickF3(chRes, bestCcs);
+
+    bool is1DAniso = (firstA == 255u) && (maxSpan > 12u) && (maxSpan <= 110u) && (maxLumStep < 0.42 * (float)maxSpan) && (max(gxE, gyE) > 3.8 * max(min(gxE, gyE), 1e-4));
+    bool is62 = (gxE >= gyE);
+#if defined(ASTC6_SRGB)
+    float hvGradLimit = 10.5 * (float)maxSpan;
+#else
+    float hvGradLimit = 12.0 * (float)maxSpan;
+#endif
+    bool isHv2pFast = (firstA == 255u) && (maxSpan >= 90u) && (lam2 > 8000.0) && (lam2 > 0.03 * traceVar) && (maxLumStep >= 0.15 * (float)maxSpan) && ((gxE + gyE) < hvGradLimit);
+    bool useDpFast = (firstA == 255u) && !is1DAniso && (bestRes > 0.06 * traceVar) && (maxSpan > 16u) && ((gxE + gyE) < 18.0 * (float)maxSpan);
+    float ext = (maxLumStep < 0.60 * (float)maxSpan) ? 1.22 : 1.0;
+
+#if defined(ASTC6_SRGB)
+    bool isSmoothFast44 = (maxSpan <= 52u) && (lam2 >= 200.0);
+#else
+    bool isSmoothFast44 = (maxSpan <= 80u) && (maxLumStep < 0.30 * (float)maxSpan) && (lam2 >= 200.0) && (lam2 < 2000.0);
+#endif
+    bool is44 = (firstA != 255u) || (maxSpan <= 36u) || isSmoothFast44;
+    bool isVoidGroup = (_AstcMode != 0u) && (gsVoidCnt != 0u);
+    bool isAlphaGroup = (_AstcMode != 0u) && (gsAlphaCnt != 0u);
+    bool isCompactQ4 = !useDpFast && (
+        (isVoidGroup && (firstA == 255u) && (maxSpan >= 24u)
+            && ((lam2 < 200.0) || ((lam2 < 450.0) && (lam2 < 0.002 * traceVar))))
+        || (isAlphaGroup && !is1DAniso && !is44 && (lam2 < 200.0)));
+    if (isHv2pFast || isCompactQ4)
+    {
+        ENQUEUE_SIX_TILE(_AstcQueueC, uint2(id.x, id.y | (isHv2pFast ? 0u : 0x8000u)));
+        return;
+    }
+    else if (useDpFast)
+    {
+        float4 mask0 = float4(1, 1, 1, 0); SetF4(mask0, bestCcs, 0.0);
+        float3 bmin = (float3)minC, bmax = (float3)maxC;
+        float3 blo0 = (ax >= 0.0) ? bmin : bmax, bhi0 = (ax >= 0.0) ? bmax : bmin;
+        float3 ax0 = ax * mask0.rgb;
+        float lq0 = dot(ax0, ax0);
+        ax0 = (lq0 > 1e-6) ? (ax0 * rsqrt(lq0)) : normalize((float3)span3 * mask0.rgb + 1e-4 * mask0.rgb);
+        float4 dE0 = float4(clamp(meanAll + ax0 * (dot((blo0 - meanAll) * mask0.rgb, ax0) * ext), 0.0, 255.0), 0.0);
+        float4 dE1 = float4(clamp(meanAll + ax0 * (dot((bhi0 - meanAll) * mask0.rgb, ax0) * ext), 0.0, 255.0), 0.0);
+        float mCcs = PickF3(meanAll, bestCcs);
+        SetF4(dE0, bestCcs, clamp(mCcs + ((float)PickU4(uint4(minC, 0u), bestCcs) - mCcs) * ext, 0.0, 255.0));
+        SetF4(dE1, bestCcs, clamp(mCcs + ((float)PickU4(uint4(maxC, 0u), bestCcs) - mCcs) * ext, 0.0, 255.0));
+        float3 dv0 = (dE1.rgb - dE0.rgb) * mask0.rgb, prj0 = dv0 / max(dot(dv0, dv0), 1e-6);
+        float e0c = PickF4(dE0, bestCcs), dc1 = PickF4(dE1, bestCcs) - e0c;
+        float invC = (abs(dc1) > 1e-4) ? (1.0 / dc1) : 0.0;
+        uint3 pr0, pr1;
+        ProjectDP_3x3_Bilin9(origin, mask0.rgb, dE0.rgb, prj0, bestCcs, e0c, invC, ASTC_QUANT_8, 3u, pr0, pr1);
+        uint4 ep0 = 0u; uint2 ep1 = 0u; uint3 u0, u1; uint fl = 0u;
+        QuantRgbPow2_6(dE0.rgb, dE1.rgb, 8u, 0u, ep0, ep1, u0, u1, fl);
+        uint4 hdr = uint4(0x5bfu | (8u << 13u), 0u, 0u, 0u);
+        PackEpPow2_6(hdr, 17u, 8u, 6u, ep0, ep1);
+        uint4 ws; uint wBits;
+        PackW_DualPow2_6(pr0, pr1, 3u, 9u, 3u, fl, fl, ws, wBits);
+        AstcWriteBits128(hdr, 126u - wBits, 2u, bestCcs);
+        _AstcDestTex[id.xy] = hdr | AstcReverse128(ws);
+    }
+    else if (is1DAniso)
+    {
+        float3 bmin = (float3)minC, bmax = (float3)maxC;
+        float3 blo = (ax >= 0.0) ? bmin : bmax, bhi = (ax >= 0.0) ? bmax : bmin;
+        float3 e0 = clamp(meanAll + ax * (dot(blo - meanAll, ax) * ext), 0.0, 255.0);
+        float3 e1 = clamp(meanAll + ax * (dot(bhi - meanAll, ax) * ext), 0.0, 255.0);
+        float3 dv = e1 - e0, prj = dv / max(dot(dv, dv), 1e-6);
+        uint3 pr;
+        Project1P_6x2_2x6_Bilin12(origin, is62, e0, prj, pr);
+        uint4 ep0 = 0u; uint2 ep1 = 0u; uint3 u0, u1; uint fl = 0u;
+        QuantRgbPow2_6(e0, e1, 8u, 0u, ep0, ep1, u0, u1, fl);
+        _AstcDestTex[id.xy] = Finalize1P_Pow2_6(is62 ? 0x313u : 0x21fu, 8u, 8u, 6u, ep0, ep1, pr, 60u, fl);
+    }
+    else if (is44)
+    {
+        float3 bmin = (float3)minC, bmax = (float3)maxC;
+        float3 blo = (ax >= 0.0) ? bmin : bmax, bhi = (ax >= 0.0) ? bmax : bmin;
+        float3 e0 = clamp(meanAll + ax * (dot(blo - meanAll, ax) * ext), 0.0, 255.0);
+        float3 e1 = clamp(meanAll + ax * (dot(bhi - meanAll, ax) * ext), 0.0, 255.0);
+        float3 dv = e1 - e0, prj = dv / max(dot(dv, dv), 1e-6);
+        bool isConstA = (firstA != 255u);
+        uint3 pr;
+        uint4 ep0 = 0u; uint2 ep1 = 0u; uint fl = 0u;
+        if (isConstA)
+        {
+            Project1P_3x3_From4Corners_Q8(origin, last, e0, prj, pr);
+            uint4 u0, u1;
+            QuantRgbaPow2_6(float4(e0, (float)firstA), float4(e1, (float)firstA), 8u, 0u, ep0, ep1, u0, u1, fl);
+            _AstcDestTex[id.xy] = Finalize1P_Pow2_6(0x1bfu, 12u, 8u, 8u, ep0, ep1, pr, 27u, fl);
+        }
+        else
+        {
+            Project1P_4x4_Bilin16_Q8(origin, e0, prj, pr);
+            uint3 u0, u1;
+            QuantRgbPow2_6(e0, e1, 8u, 0u, ep0, ep1, u0, u1, fl);
+            _AstcDestTex[id.xy] = Finalize1P_Pow2_6(0x053u, 8u, 8u, 6u, ep0, ep1, pr, 48u, fl);
+        }
+    }
+    else
+    {
+        float3 bmin = (float3)minC, bmax = (float3)maxC;
+        float3 blo = (ax >= 0.0) ? bmin : bmax, bhi = (ax >= 0.0) ? bmax : bmin;
+        float3 e0 = clamp(meanAll + ax * (dot(blo - meanAll, ax) * 1.22), 0.0, 255.0);
+        float3 e1 = clamp(meanAll + ax * (dot(bhi - meanAll, ax) * 1.22), 0.0, 255.0);
+        uint3 pr; float3 ne0, ne1;
+        Project6x6Q4Rgb_FastRefitNo2C(origin, last, e0, e1, pr, ne0, ne1);
+        uint4 c03; uint2 c45; uint3 u0, u1; uint fl = 0u;
+        QuantRgbLut_6_Direct(ne0, ne1, ASTC_QUANT_80, c03, c45, u0, u1, fl);
+        _AstcDestTex[id.xy] = Finalize1P_QuintEp6_Direct_Pow2W_6(0x108u, 8u, 4u, c03, c45, pr, 72u, fl);
+    }
+#else
+    if (all(minC == maxC))
+    {
+        _AstcDestTex[id.xy] = AstcEncodeVoidExtentLDR(uint4(minC, firstA) * 257u);
+        _AstcErrorTex[id.xy] = 0u;
+        return;
+    }
+
+    if (is2Color)
+    {
+        uint3 q0 = UnpackU3Bytes(firstPk), q1 = UnpackU3Bytes(secondPk);
+        uint4 ep0 = 0u; uint2 ep1 = 0u; uint fl = 0u;
+        uint4 hdr = uint4(0x104u | ((firstA == 255u ? 8u : 12u) << 13u), 0u, 0u, 0u);
+        if (firstA == 255u)
+        {
+            uint3 u0, u1;
+            QuantRgbPow2_6((float3)q0, (float3)q1, 8u, 0u, ep0, ep1, u0, u1, fl);
+            PackEpPow2_6(hdr, 17u, 8u, 6u, ep0, ep1);
+        }
+        else
+        {
+            uint4 u0, u1;
+            QuantRgbaPow2_6(float4((float3)q0, (float)firstA), float4((float3)q1, (float)firstA), 8u, 0u, ep0, ep1, u0, u1, fl);
+            PackEpPow2_6(hdr, 17u, 8u, 8u, ep0, ep1);
+        }
+        _AstcDestTex[id.xy] = hdr | AstcReverse128(PackW_Bit36_6(m2, fl));
+        _AstcErrorTex[id.xy] = 0u;
+        return;
+    }
+
+    float3 meanAll = sumAll * (1.0 / 36.0);
+    float3 dDiag = max(0.0, sumSq - sumAll * meanAll);
+    float s00 = dDiag.x, s11 = dDiag.y, s22 = dDiag.z;
+    float s01 = c01 - sumAll.x * meanAll.y;
+    float s02 = c02 - sumAll.x * meanAll.z;
+    float s12 = c12 - sumAll.y * meanAll.z;
+    float3 cR = float3(s00, s01, s02), cG = float3(s01, s11, s12), cB = float3(s02, s12, s22);
+    float3 ax = (float3)span3 + 1e-4;
+    ax *= rsqrt(max(dot(ax, ax), 1e-12));
+    [loop] for (uint it = 0u; it < 2u; ++it)
+    {
+        float3 nv = float3(dot(cR, ax), dot(cG, ax), dot(cB, ax));
+        float lq = dot(nv, nv);
+        if (lq > 1e-12) ax = nv * rsqrt(lq);
+    }
+
+    float3 bmin = (float3)minC, bmax = (float3)maxC;
+    float3 blo = (ax >= 0.0) ? bmin : bmax, bhi = (ax >= 0.0) ? bmax : bmin;
+    float3 e0 = clamp(meanAll + ax * dot(blo - meanAll, ax), 0.0, 255.0);
+    float3 e1 = clamp(meanAll + ax * dot(bhi - meanAll, ax), 0.0, 255.0);
+
+    bool is65 = (gxE >= gyE);
+    bool ambigOrient = (min(gxE, gyE) >= 0.62 * max(gxE, gyE));
+    bool swC6 = (e0.r + e0.g + e0.b > e1.r + e1.g + e1.b);
+    float3 hiC6 = swC6 ? e0 : e1, loC6 = swC6 ? e1 : e0;
+    float scC6 = clamp(dot(loC6, hiC6) / max(dot(hiC6, hiC6), 1e-4), 0.0, 1.0);
+    float3 dC6 = loC6 - hiC6 * scC6;
+    bool useCem6 = (maxSpan >= 32u) && (dot(dC6, dC6) < 180.0);
+
+    uint validW = min(6u, _AstcSrcWidth - origin.x);
+    uint validH = min(6u, _AstcSrcHeight - origin.y);
+
+    float traceVar = s00 + s11 + s22;
+    float3 projC = float3(dot(cR, ax), dot(cG, ax), dot(cB, ax));
+    float lam = max(dot(ax, projC), 1e-4);
+    float lam2 = max(0.0, traceVar - lam);
+    float3 chRes = max(0.0, dDiag - (projC * projC) / lam);
+    uint bestCcs = (chRes.g > chRes.r && chRes.g >= chRes.b) ? 1u : ((chRes.b > chRes.r) ? 2u : 0u);
+    float bestRes = PickF3(chRes, bestCcs);
+    bool isSharpOpaque = isSharpEdge36 && (lam2 < 4000.0);
+    bool isP2Sharp = (maxSpan >= 48u) && (maxStepI * 20.0 >= 13.0 * (float)maxSpan) && isSparseSharp && (lam2 >= 2000.0);
+    bool dpLikely = ((bestRes > 0.05 * traceVar) || ((_AstcQuality >= 2u || traceVar < 30000.0) && bestRes > 350.0 && bestRes > 0.30 * max(PickF3(dDiag, bestCcs), 1.0))) && (maxSpan > 16u);
+    bool isSmooth1D = (firstA == 255u) && (!dpLikely) && (!isSharpOpaque) && (!isP2Sharp) && (maxSpan > 44u) && (maxSpan <= 110u) && (maxStepI < 0.35 * (float)maxSpan) && (lam2 < 1200.0) && ((gxE + gyE) < 2.2 * (float)maxSpan);
+    bool is1DAniso = isSmooth1D || ((firstA == 255u) && (!dpLikely) && (!isSharpOpaque) && (maxSpan > 12u) && (maxSpan <= 110u) && (max(gxE, gyE) > 3.2 * max(min(gxE, gyE), 1e-4)));
+    uint4 metaInit = PackBlockMeta6(
+        float4(e0, (float)firstA), float4(e1, (float)firstA), float4(meanAll, (float)firstA),
+        PickU4(uint4(minC, 0u), bestCcs), PickU4(uint4(maxC, 0u), bestCcs),
+        firstA, firstA, (firstA != 255u), is65, bestCcs, dpLikely, ambigOrient, useCem6, isP2Sharp);
+    uint2 metaZW = metaInit.zw;
+    _AstcBlockMeta[id.xy] = metaInit;
+
+    uint sse = 0u;
+    if (is1DAniso)
+    {
+        uint3 pr; float3 ne0, ne1; LsStatsRgb st;
+        ProjectRefit_6x2_2x6_Rgb(origin, last, validW, validH, is65, e0, e1, pr, ne0, ne1, st);
+        uint4 ep0 = 0u; uint2 ep1 = 0u; uint3 u0, u1; uint fl = 0u;
+        QuantRgbPow2_6(ne0, ne1, 8u, 0u, ep0, ep1, u0, u1, fl);
+        _AstcDestTex[id.xy] = Finalize1P_Pow2_6(is65 ? 0x313u : 0x21fu, 8u, 8u, 6u, ep0, ep1, pr, 60u, fl);
+        if (maxSpan > 16u)
+        {
+            sse = EvalLsSseRgb(st, (float)(validW * validH), e0, u0, u1);
+        }
+    }
+    else if (!isSharpOpaque && (firstA != 255u || (!dpLikely && maxSpan <= 44u)))
+    {
+        bool isConstA = (firstA != 255u);
+        float3 dv = e1 - e0, prj = dv / max(dot(dv, dv), 1e-6);
+        uint3 pr;
+        Project1P_4x4_Bilin16(origin, e0, prj, isConstA ? ASTC_QUANT_4 : ASTC_QUANT_8, isConstA ? 2u : 3u, pr);
+        uint4 ep0 = 0u; uint2 ep1 = 0u; uint fl = 0u;
+        uint3 u0 = 0u, u1 = 0u; uint4 u0a = 0u, u1a = 0u;
+        if (isConstA)
+        {
+            QuantRgbaPow2_6(float4(e0, (float)firstA), float4(e1, (float)firstA), 8u, 0u, ep0, ep1, u0a, u1a, fl);
+            _AstcDestTex[id.xy] = Finalize1P_Pow2_6(0x042u, 12u, 8u, 8u, ep0, ep1, pr, 32u, fl);
+        }
+        else
+        {
+            QuantRgbPow2_6(e0, e1, 8u, 0u, ep0, ep1, u0, u1, fl);
+            _AstcDestTex[id.xy] = Finalize1P_Pow2_6(0x053u, 8u, 8u, 6u, ep0, ep1, pr, 48u, fl);
+        }
+        bool skipSse = (_AstcQuality < 2u)
+            ? ((!isConstA && maxSpan <= 32u) || (isConstA && maxSpan <= 20u && traceVar < 2000.0))
+            : (!isConstA && maxSpan <= 16u);
+        if (!skipSse)
+        {
+            [loop] for (uint ys = 0u; ys < validH; ++ys)
+            {
+                uint4 w03; uint2 w45;
+                EvalGridRow_4x4(pr, isConstA ? 2u : 3u, isConstA ? ASTC_QUANT_4 : ASTC_QUANT_8, ys, w03, w45);
+                [loop] for (uint xs = 0u; xs < validW; ++xs)
+                {
+                    uint w = PickFastRowW6(w03, w45, xs);
+                    uint3 px = LoadPxRgb(origin, last, xs, ys);
+                    if (isConstA) sse += ScoreTileRgba(uint4(px, firstA), (u0a * (64u - w) + u1a * w + 32u) >> 6u, true);
+                    else          sse += ScoreTileRgb(px, (u0 * (64u - w) + u1 * w + 32u) >> 6u);
+                }
+            }
+        }
+    }
+    else
+    {
+        uint qMode = isSharpOpaque ? 0u : ((maxSpan >= 80u) ? 2u : 1u);
+        uint4 pr4; float3 ne0, ne1; LsStatsRgb st;
+        ProjectRefit6x6UnifiedRgb(origin, last, validW, validH, qMode, e0, e1, pr4, ne0, ne1, st);
+        uint4 ep0 = 0u; uint2 ep1 = 0u; uint fl = 0u;
+        if (qMode == 0u)
+        {
+            uint4 hdr = uint4(0x104u | ((firstA == 255u ? 8u : 12u) << 13u), 0u, 0u, 0u);
+            if (firstA == 255u)
+            {
+                uint3 u0, u1;
+                QuantRgbPow2_6(ne0, ne1, 8u, 0u, ep0, ep1, u0, u1, fl);
+                PackEpPow2_6(hdr, 17u, 8u, 6u, ep0, ep1);
+                _AstcDestTex[id.xy] = hdr | AstcReverse128(PackW_Bit36_6(pr4.xy, fl));
+                sse = EvalLsSseRgb(st, (float)(validW * validH), e0, u0, u1);
+                if (sse > 500u)
+                {
+                    ENQUEUE_SIX_TILE(_AstcQueueC, id.xy);
+                }
+            }
+            else
+            {
+                uint4 u0a, u1a;
+                QuantRgbaPow2_6(float4(ne0, (float)firstA), float4(ne1, (float)firstA), 8u, 0u, ep0, ep1, u0a, u1a, fl);
+                PackEpPow2_6(hdr, 17u, 8u, 8u, ep0, ep1);
+                _AstcDestTex[id.xy] = hdr | AstcReverse128(PackW_Bit36_6(pr4.xy, fl));
+                sse = EvalLsSseRgb(st, (float)(validW * validH), e0, u0a.rgb, u1a.rgb) * ((_AstcUseAlphaWeight != 0u) ? 1u : 2u);
+            }
+        }
+        else
+        {
+            if (qMode == 2u)
+            {
+                uint3 u0, u1; uint4 c03; uint2 c45;
+                QuantRgbLut_6_Direct(ne0, ne1, ASTC_QUANT_20, c03, c45, u0, u1, fl);
+                sse = EvalLsSseRgb(st, (float)(validW * validH), e0, u0, u1);
+                uint4 hdr = uint4(0x118u | (8u << 13u), 0u, 0u, 0u);
+                PackEpQuint6_Direct(hdr, 17u, 2u, c03, c45);
+                _AstcDestTex[id.xy] = hdr | AstcReverse128(PackW_Quints36_6(pr4, fl));
+            }
+            else
+            {
+                uint3 u0, u1; uint4 c03; uint2 c45;
+                QuantRgbLut_6_Direct(ne0, ne1, ASTC_QUANT_80, c03, c45, u0, u1, fl);
+                sse = EvalLsSseRgb(st, (float)(validW * validH), e0, u0, u1);
+                _AstcDestTex[id.xy] = Finalize1P_QuintEp6_Direct_Pow2W_6(0x108u, 8u, 4u, c03, c45, pr4.xyz, 72u, fl);
+            }
+            if (_AstcQuality >= 2u)
+            {
+                _AstcBlockMeta[id.xy] = uint4(
+                    PackU4Bytes(uint4((uint3)clamp(floor(ne0 + 0.5), 0.0, 255.0), firstA)),
+                    PackU4Bytes(uint4((uint3)clamp(floor(ne1 + 0.5), 0.0, 255.0), firstA)),
+                    metaZW.x, metaZW.y);
+            }
+            if (firstA == 255u && isP2Sharp && sse > 500u)
+            {
+                ENQUEUE_SIX_TILE(_AstcQueueC, id.xy);
+            }
+        }
+    }
+    _AstcErrorTex[id.xy] = sse;
+    if (firstA != 255u)
+    {
+        if (sse > ((_AstcQuality >= 2u) ? 200u : 1400u))
+        {
+            ENQUEUE_SIX_TILE(_AstcQueueB, id.xy);
+        }
+    }
+    else
+    {
+        uint gate = (_AstcQuality >= 2u) ? 4000u : ((!ambigOrient) ? 32000u : 36000u);
+        uint dpGate = (_AstcQuality >= 2u) ? 400u : 600u;
+        uint p2sGate = (_AstcQuality >= 2u) ? 2000u : 3500u;
+        if ((sse > gate) || (dpLikely && sse > dpGate) || (isP2Sharp && sse > p2sGate))
+        {
+            ENQUEUE_SIX_TILE(_AstcQueueB, id.xy);
+        }
+    }
+#endif
+}
+#if defined(ASTC6_FAST_ONLY)
+    #if defined(ASTC6_SRGB)
+    [numthreads(8, 8, 1)]
+    void Fast6Opaque_Only_Srgb(uint3 id : SV_DispatchThreadID, uint groupIdx : SV_GroupIndex) { Fast6Opaque_Impl(id, groupIdx); }
+    #else
+    [numthreads(8, 8, 1)]
+    void Fast6Opaque_Only_Lin(uint3 id : SV_DispatchThreadID, uint groupIdx : SV_GroupIndex)  { Fast6Opaque_Impl(id, groupIdx); }
+    #endif
+#else
+    #if defined(ASTC6_SRGB)
+    [numthreads(8, 8, 1)]
+    void Fast6Opaque_Srgb(uint3 id : SV_DispatchThreadID, uint groupIdx : SV_GroupIndex) { Fast6Opaque_Impl(id, groupIdx); }
+    #else
+    [numthreads(8, 8, 1)]
+    void Fast6Opaque_Lin(uint3 id : SV_DispatchThreadID, uint groupIdx : SV_GroupIndex)  { Fast6Opaque_Impl(id, groupIdx); }
+    #endif
+#endif
+#endif
+
+#if defined(F6_OPAQUE_HV2P)
+void Fast6Opaque_HV2P_Impl(uint tid)
+{
+    if (tid >= _AstcQueueRead.Load(12u)) return;
+    uint packed = _AstcQueueRead.Load(16u + tid * 4u);
+#if defined(ASTC6_FAST_ONLY)
+    bool isQ4 = (packed & 0x80000000u) != 0u;
+    uint2 tile = uint2(packed & 0xFFFFu, (packed >> 16u) & 0x7FFFu);
+#else
+    uint2 tile = uint2(packed & 0xFFFFu, packed >> 16u);
+#endif
+
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+    uint2 origin = tile * 6u;
+
+#if defined(ASTC6_FAST_ONLY)
+    if (isQ4)
+    {
+        float3 e0 = 255.0, e1 = 0.0, bmin = 255.0, bmax = 0.0;
+        float sLo = 1e9, sHi = -1e9;
+        [loop] for (uint sy = 0u; sy < 3u; ++sy)
+        {
+            uint py = (sy == 0u) ? 0u : ((sy == 1u) ? 2u : 5u);
+            [loop] for (uint sx = 0u; sx < 3u; ++sx)
+            {
+                uint px = (sx == 0u) ? 0u : ((sx == 1u) ? 2u : 5u);
+                float3 c = (float3)LoadPxRgb(origin, last, px, py);
+                bmin = min(bmin, c); bmax = max(bmax, c);
+                float sc = c.r + c.g * 2.0 + c.b;
+                if (sc < sLo) { sLo = sc; e0 = c; }
+                if (sc > sHi) { sHi = sc; e1 = c; }
+            }
+        }
+        if (dot(e1 - e0, e1 - e0) < 1.0)
+        {
+            e0 = bmin; e1 = bmax;
+            if (dot(e1 - e0, e1 - e0) < 1.0) { e0 = 0.0; e1 = 255.0; }
+        }
+        uint validW = min(6u, _AstcSrcWidth - origin.x);
+        uint validH = min(6u, _AstcSrcHeight - origin.y);
+        uint3 pr; float3 ne0, ne1;
+        uint is2C, fPk, sPk; uint2 m2;
+        Project6x6Q4Rgb_FastRefit2C(origin, last, validW, validH, true, e0, e1, pr, ne0, ne1, is2C, fPk, sPk, m2);
+        uint3 u0, u1; uint fl = 0u;
+        if (is2C != 0u)
+        {
+            uint3 q0 = UnpackU3Bytes(fPk), q1 = UnpackU3Bytes(sPk);
+            uint4 ep0 = 0u; uint2 ep1 = 0u;
+            QuantRgbPow2_6((float3)q0, (float3)q1, 8u, 0u, ep0, ep1, u0, u1, fl);
+            uint4 hdr = uint4(0x104u | (8u << 13u), 0u, 0u, 0u);
+            PackEpPow2_6(hdr, 17u, 8u, 6u, ep0, ep1);
+            _AstcDestTex[tile] = hdr | AstcReverse128(PackW_Bit36_6(m2, fl));
+        }
+        else
+        {
+            uint4 c03; uint2 c45;
+            QuantRgbLut_6_Direct(ne0, ne1, ASTC_QUANT_80, c03, c45, u0, u1, fl);
+            _AstcDestTex[tile] = Finalize1P_QuintEp6_Direct_Pow2W_6(0x108u, 8u, 4u, c03, c45, pr, 72u, fl);
+        }
+        return;
+    }
+    uint3 p2e = kPart2HV6[ScreenPart2HVBbox6(origin, last)];
+    float4 i0, i1, i2, i3;
+    Init2PMinMax1Pass(origin, last, p2e, false, i0, i1, i2, i3);
+
+    uint4 ep0 = 0u; uint2 ep1 = 0u; uint3 t0, t1; uint f0 = 0u, f1 = 0u;
+    QuantRgbPow2_6(i0.rgb, i1.rgb, 5u, 0u, ep0, ep1, t0, t1, f0);
+    uint3 h0_0 = (f0 != 0u) ? t1 : t0, h1_0 = (f0 != 0u) ? t0 : t1;
+    QuantRgbPow2_6(i2.rgb, i3.rgb, 5u, 6u, ep0, ep1, t0, t1, f1);
+    uint3 h0_1 = (f1 != 0u) ? t1 : t0, h1_1 = (f1 != 0u) ? t0 : t1;
+    float3 d0 = (float3)h1_0 - (float3)h0_0, p0 = d0 / max(dot(d0, d0), 1e-6);
+    float3 d1 = (float3)h1_1 - (float3)h0_1, p1 = d1 / max(dot(d1, d1), 1e-6);
+    uint2 pr = 0u;
+    Project2P_6x6_Q2_Bit36_Rgb(origin, last, p2e, (float3)h0_0, p0, (float3)h0_1, p1, pr);
+    _AstcDestTex[tile] = Finalize2P_Bit36_Pow2_6(0x104u, p2e.x, 8u, 5u, 12u, ep0, ep1, pr);
+#else
+    uint prevErr = _AstcErrorTex[tile];
+    if (prevErr <= 500u) return;
+    float3 sumAll = 0.0;
+    [loop] for (uint y = 0u; y < 6u; ++y)
+        [loop] for (uint x = 0u; x < 6u; ++x)
+            sumAll += (float3)LoadPxRgb(origin, last, x, y);
+    float3 meanAll = sumAll * (1.0 / 36.0);
+
+    uint3 p2e = kPart2HV6[ScreenPart2HVExact6(origin, last, float4(meanAll, 255.0), float4(1, 1, 1, 0))];
+    float4 i0, i1, i2, i3;
+    Init2PMinMax1Pass(origin, last, p2e, false, i0, i1, i2, i3);
+
+    uint4 ep0 = 0u; uint2 ep1 = 0u; uint3 t0, t1; uint f0 = 0u, f1 = 0u;
+    QuantRgbPow2_6(i0.rgb, i1.rgb, 5u, 0u, ep0, ep1, t0, t1, f0);
+    uint3 h0_0 = (f0 != 0u) ? t1 : t0, h1_0 = (f0 != 0u) ? t0 : t1;
+    QuantRgbPow2_6(i2.rgb, i3.rgb, 5u, 6u, ep0, ep1, t0, t1, f1);
+    uint3 h0_1 = (f1 != 0u) ? t1 : t0, h1_1 = (f1 != 0u) ? t0 : t1;
+    float3 d0 = (float3)h1_0 - (float3)h0_0, p0 = d0 / max(dot(d0, d0), 1e-6);
+    float3 d1 = (float3)h1_1 - (float3)h0_1, p1 = d1 / max(dot(d1, d1), 1e-6);
+    uint2 pr = 0u;
+    Project2P_6x6_Q2_Bit36_Rgb(origin, last, p2e, (float3)h0_0, p0, (float3)h0_1, p1, pr);
+
+    uint validW = min(6u, _AstcSrcWidth - origin.x);
+    uint validH = min(6u, _AstcSrcHeight - origin.y);
+    uint sse = 0u;
+    [loop] for (uint ys = 0u; ys < validH; ++ys)
+    {
+        [loop] for (uint xs = 0u; xs < validW; ++xs)
+        {
+            uint idx = ys * 6u + xs;
+            uint w = ReadBit36(pr, idx);
+            uint pt = GetPart2Bit6(p2e, idx);
+            uint3 rc = (w == 0u) ? ((pt == 0u) ? h0_0 : h0_1) : ((pt == 0u) ? h1_0 : h1_1);
+            sse += ScoreTileRgb(LoadPxRgb(origin, last, xs, ys), rc);
+        }
+    }
+    if (sse < prevErr)
+    {
+        _AstcDestTex[tile] = Finalize2P_Bit36_Pow2_6(0x104u, p2e.x, 8u, 5u, 12u, ep0, ep1, pr);
+        _AstcErrorTex[tile] = sse;
+    }
+#endif
+}
+#if defined(ASTC6_FAST_ONLY)
+    #if defined(ASTC6_SRGB)
+    [numthreads(64, 1, 1)]
+    void Fast6Opaque_HV2P_Only_Srgb(uint3 id : SV_DispatchThreadID) { Fast6Opaque_HV2P_Impl(id.x); }
+    #else
+    [numthreads(64, 1, 1)]
+    void Fast6Opaque_HV2P_Only_Lin(uint3 id : SV_DispatchThreadID)  { Fast6Opaque_HV2P_Impl(id.x); }
+    #endif
+#else
+    #if defined(ASTC6_SRGB)
+    [numthreads(64, 1, 1)]
+    void Fast6Opaque_HV2P_Srgb(uint3 id : SV_DispatchThreadID) { Fast6Opaque_HV2P_Impl(id.x); }
+    #else
+    [numthreads(64, 1, 1)]
+    void Fast6Opaque_HV2P_Lin(uint3 id : SV_DispatchThreadID)  { Fast6Opaque_HV2P_Impl(id.x); }
+    #endif
+#endif
+#endif
+
+#if defined(F6_ALPHA)
+void Fast6Alpha_Impl(uint tid)
+{
+    if (tid >= _AstcQueueRead.Load(12u)) return;
+    uint packed = _AstcQueueRead.Load(16u + tid * 4u);
+    uint2 tile = uint2(packed & 0xFFFFu, packed >> 16u);
+
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+    uint2 origin = tile * 6u;
+
+    uint4 minC, maxC; float4 ax, meanAll;
+    float lam2, maxStep;
+    bool is63;
+#if defined(ASTC6_FAST_ONLY)
+    bool isNear2C, use65;
+    StatsPcaRgbaBbox6_FastOnly(origin, last, minC, maxC, ax, meanAll, lam2, maxStep, is63, isNear2C, use65);
+#else
+    float4 chRes; float traceVar; uint bestCcs; bool isNear2C;
+    StatsPcaRgbaBbox6_Fast16(origin, last, minC, maxC, ax, meanAll, bestCcs, chRes, traceVar, lam2, maxStep, is63, isNear2C);
+#endif
+
+    uint4 sp4 = maxC - minC;
+    uint maxSpan = max(max(sp4.r, sp4.g), max(sp4.b, sp4.a));
+#if defined(ASTC6_FAST_ONLY)
+    bool isSharpEdge = (maxStep >= 0.70 * (float)maxSpan) && (maxSpan >= 48u) && (minC.a == maxC.a);
+    bool isSharpStepAnyA = (maxStep >= 0.85 * (float)maxSpan) && (max(sp4.r, max(sp4.g, sp4.b)) >= 140u) && (lam2 > 4000.0);
+    bool isHv2p = (isSharpEdge && (lam2 > 1200.0)) || isSharpStepAnyA;
+    bool isSharp1P = (isSharpEdge && (lam2 <= 1200.0)) || (isNear2C && (maxSpan >= 48u) && (maxStep >= 0.65 * (float)maxSpan));
+#else
+    bool isSharpEdge = (maxStep >= 0.70 * (float)maxSpan) && (maxSpan >= 64u) && (minC.a == maxC.a);
+    bool isSharpStepAnyA = (maxStep >= 0.85 * (float)maxSpan) && (max(sp4.r, max(sp4.g, sp4.b)) >= 140u) && (lam2 > 4000.0);
+    bool isHv2p = isSharpEdge && (lam2 > 1200.0);
+    bool isP2Sharp = isSharpEdge || ((maxStep >= 0.65 * (float)maxSpan) && (maxSpan >= 64u));
+    bool isSharp1P = (isSharpEdge && (lam2 <= 1200.0)) || (isNear2C && (maxSpan >= 64u) && (maxStep >= 0.65 * (float)maxSpan));
+    bool useDp = !isSharpEdge && (PickF4(chRes, bestCcs) > 0.12 * traceVar) && (lam2 > 2000.0);
+    uint ccs = bestCcs;
+    if ((maxC.a - minC.a) >= 48u && bestCcs != 3u && chRes.a > 0.5 * PickF4(chRes, bestCcs))
+    {
+        ccs = 3u;
+    }
+#endif
+    bool swC10 = (minC.r + minC.g + minC.b > maxC.r + maxC.g + maxC.b);
+    float3 hiC10 = (float3)(swC10 ? minC.rgb : maxC.rgb), loC10 = (float3)(swC10 ? maxC.rgb : minC.rgb);
+    float scC10 = clamp(dot(loC10, hiC10) / max(dot(hiC10, hiC10), 1e-4), 0.0, 1.0);
+    float3 dC10 = loC10 - hiC10 * scC10;
+    bool useCem10 = (dot(dC10, dC10) < 64.0) && ((maxC.a - minC.a) >= 48u);
+
+#if !defined(ASTC6_FAST_ONLY)
+    bool dpLikely = !isSharpEdge && (PickF4(chRes, bestCcs) > 0.08 * traceVar) && (lam2 > 800.0);
+    if (isSharpEdge || isSharp1P)
+    {
+        float4 bmin = (float4)minC, bmax = (float4)maxC;
+        float4 blo = (ax >= 0.0) ? bmin : bmax, bhi = (ax >= 0.0) ? bmax : bmin;
+        float4 e0 = clamp(meanAll + ax * dot(blo - meanAll, ax), 0.0, 255.0);
+        float4 e1 = clamp(meanAll + ax * dot(bhi - meanAll, ax), 0.0, 255.0);
+        _AstcBlockMeta[tile] = PackBlockMeta6(
+            e0, e1, meanAll,
+            PickU4(minC, bestCcs), PickU4(maxC, bestCcs),
+            minC.a, maxC.a, true, is63, bestCcs, dpLikely, false, useCem10, isP2Sharp);
+        _AstcErrorTex[tile] = isHv2p ? 0xFFFFFFFEu : 0xFFFFFFFDu;
+        ENQUEUE_SIX_TILE(_AstcQueueC, tile);
+        ENQUEUE_SIX_TILE(_AstcQueueB, tile);
+        return;
+    }
+#else
+    if (isHv2p)
+    {
+        ENQUEUE_SIX_TILE(_AstcQueueB, tile);
+        return;
+    }
+    if (isSharp1P)
+    {
+        float4 bmin = (float4)minC, bmax = (float4)maxC;
+        float4 blo = (ax >= 0.0) ? bmin : bmax, bhi = (ax >= 0.0) ? bmax : bmin;
+        float4 e0 = clamp(meanAll + ax * dot(blo - meanAll, ax), 0.0, 255.0);
+        float4 e1 = clamp(meanAll + ax * dot(bhi - meanAll, ax), 0.0, 255.0);
+        uint2 pr2; float4 ne0, ne1;
+        Project6x6Q2Rgba_FastRefit(origin, last, e0, e1, pr2, ne0, ne1);
+        uint4 ep0 = 0u, u0, u1; uint2 ep1 = 0u; uint fl = 0u;
+        QuantRgbaPow2_6(ne0, ne1, 8u, 0u, ep0, ep1, u0, u1, fl);
+        uint4 hdr = uint4(0x104u | (12u << 13u), 0u, 0u, 0u);
+        PackEpPow2_6(hdr, 17u, 8u, 8u, ep0, ep1);
+        _AstcDestTex[tile] = hdr | AstcReverse128(PackW_Bit36_6(pr2, fl));
+        return;
+    }
+    if (maxSpan >= 48u && useCem10 && use65)
+    {
+        ENQUEUE_SIX_TILE(_AstcQueueC, uint2(tile.x, tile.y | (is63 ? 0x8000u : 0u)));
+        return;
+    }
+    if (maxSpan >= 48u && !useCem10)
+    {
+        ENQUEUE_SIX_TILE(_AstcQueueB, uint2(tile.x, tile.y | 0x4000u));
+        return;
+    }
+#endif
+
+    float4 ax0 = ax;
+#if !defined(ASTC6_FAST_ONLY)
+    if (useDp)
+    {
+        SetF4(ax0, ccs, 0.0);
+        float lq0 = dot(ax0, ax0);
+        ax0 = (lq0 > 1e-12) ? (ax0 * rsqrt(lq0)) : ((ccs == 0u) ? float4(0, 1, 0, 0) : float4(1, 0, 0, 0));
+    }
+#endif
+#if defined(ASTC6_FAST_ONLY)
+    uint modeSel = (maxSpan < 48u) ? 0u : (useCem10 ? 1u : 3u);
+    uint modeWq  = (maxSpan < 48u) ? ASTC_QUANT_4 : (useCem10 ? ASTC_QUANT_16 : ASTC_QUANT_4);
+#else
+    uint modeSel = useDp ? 2u : ((maxSpan < 48u) ? 0u : (useCem10 ? 1u : 3u));
+    uint modeWq  = useDp ? ASTC_QUANT_5 : ((maxSpan < 48u) ? ASTC_QUANT_4 : (useCem10 ? ASTC_QUANT_16 : ASTC_QUANT_4));
+#endif
+    uint4 minC36 = minC, maxC36 = maxC; float4 e0 = 0.0, e1 = 0.0; uint3 pr0 = 0u, pr1 = 0u;
+#if defined(ASTC6_FAST_ONLY)
+    float4 bmin = (float4)minC, bmax = (float4)maxC;
+    float4 blo = (ax0 >= 0.0) ? bmin : bmax, bhi = (ax0 >= 0.0) ? bmax : bmin;
+    e0 = clamp(meanAll + ax0 * dot(blo - meanAll, ax0), 0.0, 255.0);
+    e1 = clamp(meanAll + ax0 * dot(bhi - meanAll, ax0), 0.0, 255.0);
+    if (modeSel == 0u)
+    {
+        float4 dv = e1 - e0, prj = dv / max(dot(dv, dv), 1e-6);
+        ProjectAlpha_4x4_Bilin16(origin, e0, prj, pr0);
+    }
+    else
+    {
+        float4 ne0, ne1;
+        ProjectAlpha_6x3_3x6_M3_Bilin18(origin, is63, e0, e1, pr0, ne0, ne1);
+        e0 = ne0; e1 = ne1;
+    }
+#else
+    ProjectAlpha_Unified_Affine(origin, last, modeSel, is63, modeWq, meanAll, ax0, ccs, minC36, maxC36, e0, e1, pr0, pr1);
+    if (all(minC36 == maxC36))
+    {
+        _AstcDestTex[tile] = AstcEncodeVoidExtentLDR(minC36 * 257u);
+        _AstcErrorTex[tile] = 0u;
+        return;
+    }
+    _AstcBlockMeta[tile] = PackBlockMeta6(
+        e0, e1, meanAll,
+        PickU4(minC36, bestCcs), PickU4(maxC36, bestCcs),
+        minC36.a, maxC36.a, true, is63, bestCcs, dpLikely, false, useCem10, isP2Sharp);
+#endif
+    uint4 ep0 = 0u, u0, u1; uint2 ep1 = 0u; uint fl = 0u;
+#if !defined(ASTC6_FAST_ONLY)
+    if (modeSel == 2u)
+    {
+        QuantRgbaPow2_6(e0, e1, 8u, 0u, ep0, ep1, u0, u1, fl);
+        uint4 hdr = uint4(0x5beu | (12u << 13u), 0u, 0u, 0u);
+        PackEpPow2_6(hdr, 17u, 8u, 8u, ep0, ep1);
+        uint4 ws; uint wBits;
+        PackW_DualQuints_6(pr0, pr1, 3u, 9u, fl, fl, ws, wBits);
+        AstcWriteBits128(hdr, 126u - wBits, 2u, ccs);
+        _AstcDestTex[tile] = hdr | AstcReverse128(ws);
+    }
+    else
+#endif
+    if (modeSel == 1u)
+    {
+        uint4 c03; uint2 c45;
+        QuantCem10Lut_6_Direct(e0, e1, ASTC_QUANT_80, c03, c45, u0, u1, fl);
+        _AstcDestTex[tile] = Finalize1P_QuintEp6_Direct_Pow2W_6(is63 ? 0x322u : 0x22eu, 10u, 4u, c03, c45, pr0, 72u, fl);
+    }
+#if !defined(ASTC6_FAST_ONLY)
+    else if (modeSel == 3u)
+    {
+        QuantRgbaPow2_6(e0, e1, 8u, 0u, ep0, ep1, u0, u1, fl);
+        _AstcDestTex[tile] = Finalize1P_Pow2_6(is63 ? 0x0c2u : 0x062u, 12u, 8u, 8u, ep0, ep1, pr0, 40u, fl);
+    }
+#endif
+    else
+    {
+        QuantRgbaPow2_6(e0, e1, 8u, 0u, ep0, ep1, u0, u1, fl);
+        _AstcDestTex[tile] = Finalize1P_Pow2_6(0x042u, 12u, 8u, 8u, ep0, ep1, pr0, 32u, fl);
+    }
+
+#if !defined(ASTC6_FAST_ONLY)
+    uint validW = min(6u, _AstcSrcWidth - origin.x);
+    uint validH = min(6u, _AstcSrcHeight - origin.y);
+    uint sse = 0u;
+    [loop] for (uint ys = 0u; ys < validH; ++ys)
+    {
+        uint4 wa03 = 0u, wb03 = 0u; uint2 wa45 = 0u, wb45 = 0u;
+        if (modeSel == 2u)
+        {
+            EvalGridRow_3x3(pr0, 3u, ASTC_QUANT_5, ys, wa03, wa45);
+            EvalGridRow_3x3(pr1, 3u, ASTC_QUANT_5, ys, wb03, wb45);
+        }
+        else if (modeSel == 1u)
+        {
+            if (is63) EvalGridRow_6x3(pr0, 4u, ASTC_QUANT_16, ys, wa03, wa45);
+            else      EvalGridRow_3x6(pr0, 4u, ASTC_QUANT_16, ys, wa03, wa45);
+        }
+        else if (modeSel == 3u)
+        {
+            if (is63) EvalGridRow_5x4(pr0, 2u, ASTC_QUANT_4, ys, wa03, wa45);
+            else      EvalGridRow_4x5(pr0, 2u, ASTC_QUANT_4, ys, wa03, wa45);
+        }
+        else
+        {
+            EvalGridRow_4x4(pr0, 2u, ASTC_QUANT_4, ys, wa03, wa45);
+        }
+        [loop] for (uint xs = 0u; xs < validW; ++xs)
+        {
+            uint w0 = PickFastRowW6(wa03, wa45, xs);
+            uint4 rc = (u0 * (64u - w0) + u1 * w0 + 32u) >> 6u;
+            if (modeSel == 2u)
+            {
+                uint w1 = PickFastRowW6(wb03, wb45, xs);
+                uint4 r1 = (u0 * (64u - w1) + u1 * w1 + 32u) >> 6u;
+                if (ccs == 0u) rc.r = r1.r; else if (ccs == 1u) rc.g = r1.g; else if (ccs == 2u) rc.b = r1.b; else rc.a = r1.a;
+            }
+            sse += ScoreTileRgba(LoadPxRgba(origin, last, xs, ys), rc, true);
+        }
+    }
+    _AstcErrorTex[tile] = sse;
+    if (sse > 3500u)
+    {
+        ENQUEUE_SIX_TILE(_AstcQueueC, tile);
+    }
+    if (sse > ((_AstcQuality >= 2u) ? 200u : 1400u))
+    {
+        ENQUEUE_SIX_TILE(_AstcQueueB, tile);
+    }
+#endif
+}
+#if defined(ASTC6_FAST_ONLY)
+    #if defined(ASTC6_SRGB)
+    [numthreads(64, 1, 1)]
+    void Fast6Alpha_Only_Srgb(uint3 id : SV_DispatchThreadID) { Fast6Alpha_Impl(id.x); }
+    #else
+    [numthreads(64, 1, 1)]
+    void Fast6Alpha_Only_Lin(uint3 id : SV_DispatchThreadID)  { Fast6Alpha_Impl(id.x); }
+    #endif
+#else
+    #if defined(ASTC6_SRGB)
+    [numthreads(64, 1, 1)]
+    void Fast6Alpha_Srgb(uint3 id : SV_DispatchThreadID) { Fast6Alpha_Impl(id.x); }
+    #else
+    [numthreads(64, 1, 1)]
+    void Fast6Alpha_Lin(uint3 id : SV_DispatchThreadID)  { Fast6Alpha_Impl(id.x); }
+    #endif
+#endif
+#endif
+
+#if defined(F6_ALPHA_HV2P)
+void Fast6Alpha_HV2P_Impl(uint tid)
+{
+    if (tid >= _AstcQueueRead.Load(12u)) return;
+    uint packed = _AstcQueueRead.Load(16u + tid * 4u);
+#if defined(ASTC6_FAST_ONLY)
+    bool isDp33  = (packed & 0x40000000u) != 0u;
+    uint2 tile = uint2(packed & 0xFFFFu, (packed >> 16u) & 0x3FFFu);
+#else
+    uint2 tile = uint2(packed & 0xFFFFu, packed >> 16u);
+#endif
+
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+    uint2 origin = tile * 6u;
+
+#if defined(ASTC6_FAST_ONLY)
+    if (isDp33)
+    {
+        uint4 minC, maxC; float4 ax, meanAll; float lam2, maxStep; bool is63, isNear2C, u65;
+        StatsPcaRgbaBbox6_FastOnly(origin, last, minC, maxC, ax, meanAll, lam2, maxStep, is63, isNear2C, u65);
+        uint4 sp4 = maxC - minC;
+        float4 mask0 = float4(1.0, 1.0, 1.0, 0.0);
+        float3 axRgb = ax.rgb;
+        float lqRgb = dot(axRgb, axRgb);
+        axRgb = (lqRgb > 1e-6) ? (axRgb * rsqrt(lqRgb)) : normalize((float3)sp4.rgb + 1e-4);
+        float3 blo3 = (axRgb >= 0.0) ? (float3)minC.rgb : (float3)maxC.rgb;
+        float3 bhi3 = (axRgb >= 0.0) ? (float3)maxC.rgb : (float3)minC.rgb;
+        float4 e0 = float4(clamp(meanAll.rgb + axRgb * (dot(blo3 - meanAll.rgb, axRgb) * 1.15), 0.0, 255.0), (float)minC.a);
+        float4 e1 = float4(clamp(meanAll.rgb + axRgb * (dot(bhi3 - meanAll.rgb, axRgb) * 1.15), 0.0, 255.0), (float)maxC.a);
+        float4 dv0 = (e1 - e0) * mask0, prj0 = dv0 / max(dot(dv0, dv0), 1e-6);
+        float dA = e1.a - e0.a;
+        float invA = (abs(dA) > 1e-4) ? (1.0 / dA) : 0.0;
+        uint3 pr0, pr1;
+        ProjectAlpha_DP33_Bilin9(origin, mask0, e0, prj0, 3u, e0.a, invA, pr0, pr1);
+        uint4 ep0 = 0u, u0, u1; uint2 ep1 = 0u; uint fl = 0u;
+        QuantRgbaPow2_6(e0, e1, 8u, 0u, ep0, ep1, u0, u1, fl);
+        uint4 hdr = uint4(0x5beu | (12u << 13u), 0u, 0u, 0u);
+        PackEpPow2_6(hdr, 17u, 8u, 8u, ep0, ep1);
+        uint4 ws; uint wBits;
+        PackW_DualQuints_6(pr0, pr1, 3u, 9u, fl, fl, ws, wBits);
+        AstcWriteBits128(hdr, 126u - wBits, 2u, 3u);
+        _AstcDestTex[tile] = hdr | AstcReverse128(ws);
+        return;
+    }
+    uint3 p2e = kPart2HV6[ScreenPart2HVBboxRgba6(origin, last)];
+    float4 i0, i1, i2, i3;
+    Init2PMinMax1Pass(origin, last, p2e, true, i0, i1, i2, i3);
+
+    uint4 ep0 = 0u, t0, t1; uint2 ep1 = 0u; uint f0 = 0u, f1 = 0u;
+    QuantRgbaLut_6(i0, i1, ASTC_QUANT_12, 0u, ep0, ep1, t0, t1, f0);
+    uint4 h0_0 = (f0 != 0u) ? t1 : t0, h1_0 = (f0 != 0u) ? t0 : t1;
+    QuantRgbaLut_6(i2, i3, ASTC_QUANT_12, 8u, ep0, ep1, t0, t1, f1);
+    uint4 h0_1 = (f1 != 0u) ? t1 : t0, h1_1 = (f1 != 0u) ? t0 : t1;
+    float4 d0 = (float4)h1_0 - (float4)h0_0, p0 = d0 / max(dot(d0, d0), 1e-6);
+    float4 d1 = (float4)h1_1 - (float4)h0_1, p1 = d1 / max(dot(d1, d1), 1e-6);
+    uint2 pr = 0u;
+    Project2P_6x6_Q2_Bit36_Rgba(origin, last, p2e, 1.0, (float4)h0_0, p0, (float4)h0_1, p1, pr);
+
+    uint4 hdr = uint4(0x104u | (1u << 11u) | (p2e.x << 13u) | (12u << 25u), 0u, 0u, 0u);
+    PackEpTrit_6(hdr, 29u, 2u, 16u, ep0, ep1);
+    _AstcDestTex[tile] = hdr | AstcReverse128(PackW_Bit36_6(pr, 0u));
+#else
+    uint prevErr = _AstcErrorTex[tile];
+    if (prevErr == 0u || (prevErr != 0xFFFFFFFDu && prevErr != 0xFFFFFFFEu && prevErr <= 3500u)) return;
+
+    uint validW = min(6u, _AstcSrcWidth - origin.x);
+    uint validH = min(6u, _AstcSrcHeight - origin.y);
+
+    if (prevErr == 0xFFFFFFFDu)
+    {
+        uint4 meta = _AstcBlockMeta[tile];
+        float4 e0 = (float4)UnpackU4Bytes(meta.x);
+        float4 e1 = (float4)UnpackU4Bytes(meta.y);
+        uint2 pr2; float4 ne0, ne1; LsStatsRgba st;
+        ProjectRefit6x6Q2Rgba(origin, last, validW, validH, e0, e1, pr2, ne0, ne1, st);
+        uint4 ep0 = 0u, u0, u1; uint2 ep1 = 0u; uint fl = 0u;
+        QuantRgbaPow2_6(ne0, ne1, 8u, 0u, ep0, ep1, u0, u1, fl);
+        uint4 hdr = uint4(0x104u | (12u << 13u), 0u, 0u, 0u);
+        PackEpPow2_6(hdr, 17u, 8u, 8u, ep0, ep1);
+        _AstcDestTex[tile] = hdr | AstcReverse128(PackW_Bit36_6(pr2, fl));
+        _AstcErrorTex[tile] = EvalLsSseRgba(st, (float)(validW * validH), e0, u0, u1);
+        return;
+    }
+
+    bool forceWrite = (prevErr == 0xFFFFFFFEu);
+    if (!forceWrite)
+    {
+        float4 d0, d1, dMean; uint minCcs, maxCcs, minA, maxA, bestCcs, metaFlags;
+        UnpackBlockMeta6(_AstcBlockMeta[tile], d0, d1, dMean, minCcs, maxCcs, minA, maxA, bestCcs, metaFlags);
+        if ((metaFlags & 1u) == 0u) return;
+    }
+
+    float4 sumAll = 0.0;
+    [loop] for (uint y = 0u; y < 6u; ++y)
+        [loop] for (uint x = 0u; x < 6u; ++x)
+            sumAll += (float4)LoadPxRgba(origin, last, x, y);
+    float4 meanAll = sumAll * (1.0 / 36.0);
+
+    uint3 p2e = kPart2HV6[ScreenPart2HVExact6(origin, last, meanAll, float4(1, 1, 1, 1))];
+    float4 i0, i1, i2, i3;
+    Init2PMinMax1Pass(origin, last, p2e, true, i0, i1, i2, i3);
+
+    uint4 ep0 = 0u, t0, t1; uint2 ep1 = 0u; uint f0 = 0u, f1 = 0u;
+    QuantRgbaLut_6(i0, i1, ASTC_QUANT_12, 0u, ep0, ep1, t0, t1, f0);
+    uint4 h0_0 = (f0 != 0u) ? t1 : t0, h1_0 = (f0 != 0u) ? t0 : t1;
+    QuantRgbaLut_6(i2, i3, ASTC_QUANT_12, 8u, ep0, ep1, t0, t1, f1);
+    uint4 h0_1 = (f1 != 0u) ? t1 : t0, h1_1 = (f1 != 0u) ? t0 : t1;
+    float4 d0 = (float4)h1_0 - (float4)h0_0, p0 = d0 / max(dot(d0, d0), 1e-6);
+    float4 d1 = (float4)h1_1 - (float4)h0_1, p1 = d1 / max(dot(d1, d1), 1e-6);
+    uint2 pr = 0u;
+    Project2P_6x6_Q2_Bit36_Rgba(origin, last, p2e, 1.0, (float4)h0_0, p0, (float4)h0_1, p1, pr);
+
+    uint sse = 0u;
+    [loop] for (uint ys = 0u; ys < validH; ++ys)
+    {
+        [loop] for (uint xs = 0u; xs < validW; ++xs)
+        {
+            uint idx = ys * 6u + xs;
+            uint w = ReadBit36(pr, idx);
+            uint pt = GetPart2Bit6(p2e, idx);
+            uint4 rc = (w == 0u) ? ((pt == 0u) ? h0_0 : h0_1) : ((pt == 0u) ? h1_0 : h1_1);
+            sse += ScoreTileRgba(LoadPxRgba(origin, last, xs, ys), rc, true);
+        }
+    }
+    if (forceWrite || sse < prevErr)
+    {
+        uint4 hdr = uint4(0x104u | (1u << 11u) | (p2e.x << 13u) | (12u << 25u), 0u, 0u, 0u);
+        PackEpTrit_6(hdr, 29u, 2u, 16u, ep0, ep1);
+        _AstcDestTex[tile] = hdr | AstcReverse128(PackW_Bit36_6(pr, 0u));
+        _AstcErrorTex[tile] = sse;
+    }
+#endif
+}
+#if defined(ASTC6_FAST_ONLY)
+    #if defined(ASTC6_SRGB)
+    [numthreads(64, 1, 1)]
+    void Fast6Alpha_HV2P_Only_Srgb(uint3 id : SV_DispatchThreadID) { Fast6Alpha_HV2P_Impl(id.x); }
+    #else
+    [numthreads(64, 1, 1)]
+    void Fast6Alpha_HV2P_Only_Lin(uint3 id : SV_DispatchThreadID)  { Fast6Alpha_HV2P_Impl(id.x); }
+    #endif
+#else
+    #if defined(ASTC6_SRGB)
+    [numthreads(64, 1, 1)]
+    void Fast6Alpha_HV2P_Srgb(uint3 id : SV_DispatchThreadID) { Fast6Alpha_HV2P_Impl(id.x); }
+    #else
+    [numthreads(64, 1, 1)]
+    void Fast6Alpha_HV2P_Lin(uint3 id : SV_DispatchThreadID)  { Fast6Alpha_HV2P_Impl(id.x); }
+    #endif
+#endif
+#endif
+
+#if defined(F6_ALPHA_USE65)
+void Fast6Alpha_Use65_Impl(uint tid)
+{
+    if (tid >= _AstcQueueRead.Load(12u)) return;
+    uint packed = _AstcQueueRead.Load(16u + tid * 4u);
+    bool is63 = (packed & 0x80000000u) != 0u;
+    uint2 tile = uint2(packed & 0xFFFFu, (packed >> 16u) & 0x7FFFu);
+    uint2 origin = tile * 6u;
+    uint3 pr0; float4 ne0, ne1;
+    ProjectAlpha_6x5_5x6_M5_Bilin30_AlphaInit(origin, is63, pr0, ne0, ne1);
+    uint4 c03, u0, u1; uint2 c45; uint fl = 0u;
+    QuantCem10Lut_6_Direct(ne0, ne1, ASTC_QUANT_40, c03, c45, u0, u1, fl);
+    uint4 hdr = uint4((is63 ? 0x163u : 0x06fu) | (10u << 13u), 0u, 0u, 0u);
+    PackEpQuint6_Direct(hdr, 17u, 3u, c03, c45);
+    _AstcDestTex[tile] = hdr | AstcReverse128(PackW_Trits_6(pr0, 3u, 30u, true, fl));
+}
+#if defined(ASTC6_SRGB)
+[numthreads(64, 1, 1)]
+void Fast6Alpha_Use65_Only_Srgb(uint3 id : SV_DispatchThreadID) { Fast6Alpha_Use65_Impl(id.x); }
+#else
+[numthreads(64, 1, 1)]
+void Fast6Alpha_Use65_Only_Lin(uint3 id : SV_DispatchThreadID)  { Fast6Alpha_Use65_Impl(id.x); }
+#endif
+#endif
+
+#if defined(F6_NORM)
+void Fast6Norm_Impl(uint3 id)
+{
+    if (id.x >= _AstcBlockCountX || id.y >= _AstcBlockCountY) return;
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+    uint2 origin = id.xy * 6u;
+    uint validW = min(6u, _AstcSrcWidth - origin.x);
+    uint validH = min(6u, _AstcSrcHeight - origin.y);
+
+    uint2 minLA, maxLA; float2 e0 = 0.0, e1 = 0.0, ax, meanAll; float gxE = 0.0, gyE = 0.0, lam2, maxStep;
+    bool is2Color = false; uint firstPk, secondPk; uint2 m2;
+#if defined(ASTC6_FAST_ONLY)
+    uint is2ColorU;
+    StatsPcaNormBbox6_Fast(origin, last, minLA, maxLA, ax, meanAll, lam2, maxStep, is2ColorU, firstPk, secondPk, m2);
+    is2Color = (is2ColorU != 0u);
+#else
+    StatsPcaNormBbox6(origin, last, minLA, maxLA, e0, e1, ax, meanAll, gxE, gyE, lam2, maxStep, is2Color, firstPk, secondPk, m2);
+#endif
+
+    if (all(minLA == maxLA))
+    {
+        _AstcDestTex[id.xy] = AstcEncodeVoidExtentLDR(uint4(minLA.x, minLA.x, minLA.x, minLA.y) * 257u);
+#if !defined(ASTC6_FAST_ONLY)
+        _AstcErrorTex[id.xy] = 0u;
+#endif
+        return;
+    }
+
+    if (is2Color)
+    {
+        uint2 q0 = UnpackU2Bytes(firstPk), q1 = UnpackU2Bytes(secondPk);
+        uint4 ep0 = 0u; uint2 ep1 = 0u, u0, u1;
+        QuantNormPow2_6((float2)q0, (float2)q1, 8u, 0u, ep0, ep1, u0, u1);
+        uint4 hdr = uint4(0x104u | (4u << 13u), 0u, 0u, 0u);
+        PackEpPow2_6(hdr, 17u, 8u, 4u, ep0, ep1);
+        _AstcDestTex[id.xy] = hdr | AstcReverse128(PackW_Bit36_6(m2, 0u));
+#if !defined(ASTC6_FAST_ONLY)
+        _AstcErrorTex[id.xy] = 0u;
+#endif
+        return;
+    }
+
+    uint2 sp2 = maxLA - minLA;
+    uint maxSpan = max(sp2.x, sp2.y);
+
+#if !defined(ASTC6_FAST_ONLY)
+    bool wantHv = (lam2 > 1200.0) && (maxStep >= 0.70 * (float)maxSpan) && (maxSpan > 40u);
+    _AstcBlockMeta[id.xy] = PackNormMeta6(e0, e1, meanAll, minLA, maxLA, (gxE >= gyE));
+    uint sse = 0u;
+#else
+    if ((lam2 > 1200.0) && (maxStep >= 0.70 * (float)maxSpan) && (maxSpan > 40u))
+    {
+        ENQUEUE_SIX_TILE(_AstcQueueA, id.xy);
+        return;
+    }
+#endif
+    if (lam2 > 24.0)
+    {
+        uint3 pr0, pr1; float2 dE0, dE1;
+#if defined(ASTC6_FAST_ONLY)
+        dE0 = (float2)minLA; dE1 = (float2)maxLA;
+        ProjectDP_3x3_Norm_Bilin9(origin, minLA, maxLA, pr0, pr1);
+#else
+        ProjectDP_3x3_NormRefit(origin, last, validW, validH, true, minLA, maxLA, pr0, pr1, dE0, dE1);
+#endif
+        uint4 dep0 = 0u; uint2 dep1 = 0u, du0, du1;
+        QuantNormPow2_6(dE0, dE1, 8u, 0u, dep0, dep1, du0, du1);
+        uint4 hdr = uint4(0x7aeu | (4u << 13u), 0u, 0u, 0u);
+        PackEpPow2_6(hdr, 17u, 8u, 4u, dep0, dep1);
+        uint4 ws; uint wBits;
+        PackW_DualPow2_6(pr0, pr1, 4u, 9u, 4u, 0u, 0u, ws, wBits);
+        AstcWriteBits128(hdr, 126u - wBits, 2u, 3u);
+        _AstcDestTex[id.xy] = hdr | AstcReverse128(ws);
+
+#if !defined(ASTC6_FAST_ONLY)
+        [loop] for (uint ys = 0u; ys < validH; ++ys)
+        {
+            uint4 wa03, wb03; uint2 wa45, wb45;
+            EvalGridRow_3x3(pr0, 4u, ASTC_QUANT_16, ys, wa03, wa45);
+            EvalGridRow_3x3(pr1, 4u, ASTC_QUANT_16, ys, wb03, wb45);
+            [loop] for (uint xs = 0u; xs < validW; ++xs)
+            {
+                uint w0 = PickFastRowW6(wa03, wa45, xs);
+                uint w1 = PickFastRowW6(wb03, wb45, xs);
+                uint2 rc = uint2((du0.x * (64u - w0) + du1.x * w0 + 32u) >> 6u, (du0.y * (64u - w1) + du1.y * w1 + 32u) >> 6u);
+                sse += ScoreTileNorm(LoadPxNorm(origin, last, xs, ys), rc);
+            }
+        }
+#endif
+    }
+    else
+    {
+#if defined(ASTC6_FAST_ONLY)
+        float2 c0 = float2(minLA), c1 = float2(maxLA);
+        float2 boxLo = (ax.x * ax.y >= 0.0) ? c0 : float2(c0.x, c1.y);
+        float2 boxHi = (ax.x * ax.y >= 0.0) ? c1 : float2(c1.x, c0.y);
+        e0 = clamp(meanAll + ax * dot(boxLo - meanAll, ax), 0.0, 255.0);
+        e1 = clamp(meanAll + ax * dot(boxHi - meanAll, ax), 0.0, 255.0);
+        float2 dv = e1 - e0, prj = dv / max(dot(dv, dv), 1e-6);
+        uint3 pr = 0u;
+        [loop] for (uint y = 0u; y < 6u; ++y)
+        {
+            [loop] for (uint x = 0u; x < 6u; ++x)
+            {
+                float2 fp = (float2)LoadPxNorm(origin, last, x, y);
+                uint rk = FastQuantRank(saturate(dot(fp - e0, prj)), ASTC_QUANT_4);
+                StoreBits3(pr, (y * 6u + x) * 2u, 2u, rk);
+            }
+        }
+        uint4 ep0 = 0u; uint2 ep1 = 0u, u0, u1;
+        QuantNormPow2_6(e0, e1, 8u, 0u, ep0, ep1, u0, u1);
+        _AstcDestTex[id.xy] = Finalize1P_Pow2_6(0x108u, 4u, 8u, 4u, ep0, ep1, pr, 72u, 0u);
+#else
+        uint3 pr; float2 ne0, ne1;
+        ProjectRefit6x6Norm(origin, last, validW, validH, ASTC_QUANT_4, 2u, e0, e1, pr, ne0, ne1);
+        uint4 ep0 = 0u; uint2 ep1 = 0u, u0, u1;
+        QuantNormPow2_6(ne0, ne1, 8u, 0u, ep0, ep1, u0, u1);
+        _AstcDestTex[id.xy] = Finalize1P_Pow2_6(0x108u, 4u, 8u, 4u, ep0, ep1, pr, 72u, 0u);
+
+        [loop] for (uint y = 0u; y < validH; ++y)
+        {
+            [loop] for (uint x = 0u; x < validW; ++x)
+            {
+                uint r = ReadBits3(pr, (y * 6u + x) * 2u, 2u);
+                uint w = 21u * r + (r >> 1u);
+                sse += ScoreTileNorm(LoadPxNorm(origin, last, x, y), (u0 * (64u - w) + u1 * w + 32u) >> 6u);
+            }
+        }
+#endif
+    }
+
+#if !defined(ASTC6_FAST_ONLY)
+    _AstcErrorTex[id.xy] = sse;
+    if (wantHv || sse > (_AstcQuality >= 2u ? 600u : 1200u))
+    {
+        ENQUEUE_SIX_TILE(_AstcQueueA, id.xy);
+    }
+    if (sse > (_AstcQuality >= 2u ? 300u : 1400u))
+    {
+        ENQUEUE_SIX_TILE(_AstcQueueB, id.xy);
+    }
+#endif
+}
+#if defined(ASTC6_FAST_ONLY)
+[numthreads(8, 8, 1)]
+void Fast6Norm_Only(uint3 id : SV_DispatchThreadID) { Fast6Norm_Impl(id); }
+#else
+[numthreads(8, 8, 1)]
+void Fast6Norm(uint3 id : SV_DispatchThreadID)      { Fast6Norm_Impl(id); }
+#endif
+#endif
+
+#if defined(F6_NORM_HV2P)
+void Fast6Norm_HV2P_Impl(uint tid)
+{
+    if (tid >= _AstcQueueRead.Load(12u)) return;
+    uint packed = _AstcQueueRead.Load(16u + tid * 4u);
+    uint2 tile = uint2(packed & 0xFFFFu, packed >> 16u);
+
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+    uint2 origin = tile * 6u;
+    uint validW = min(6u, _AstcSrcWidth - origin.x);
+    uint validH = min(6u, _AstcSrcHeight - origin.y);
+
+#if !defined(ASTC6_FAST_ONLY)
+    uint prevErr = _AstcErrorTex[tile];
+    if (prevErr <= 24u) return;
+    float2 d0m, d1m, meanAll; uint2 minLA, maxLA; bool isVert;
+    UnpackNormMeta6(_AstcBlockMeta[tile], d0m, d1m, meanAll, minLA, maxLA, isVert);
+#else
+    float2 sumAll = 0.0;
+    [loop] for (uint y = 0u; y < 6u; ++y)
+        [loop] for (uint x = 0u; x < 6u; ++x)
+            sumAll += (float2)LoadPxNorm(origin, last, x, y);
+    float2 meanAll = sumAll * (1.0 / 36.0);
+#endif
+
+    uint3 p2e = kPart2HV6[ScreenPart2HVExact6(origin, last, float4(meanAll, 0.0, 0.0), float4(1, 1, 0, 0))];
+    float2 i0, i1, i2, i3;
+    Init2PNorm1Pass(origin, last, p2e, i0, i1, i2, i3);
+
+    uint4 ep0 = 0u; uint2 ep1 = 0u, h0_0, h1_0, h0_1, h1_1;
+    QuantNormLut_6(i0, i1, ASTC_QUANT_192, 0u, ep0, ep1, h0_0, h1_0);
+    QuantNormLut_6(i2, i3, ASTC_QUANT_192, 4u, ep0, ep1, h0_1, h1_1);
+    float2 d0 = (float2)h1_0 - (float2)h0_0, p0 = d0 / max(dot(d0, d0), 1e-6);
+    float2 d1 = (float2)h1_1 - (float2)h0_1, p1 = d1 / max(dot(d1, d1), 1e-6);
+    uint2 pr = 0u;
+    Project2P_6x6_Q2_Bit36_Norm(origin, last, p2e, (float2)h0_0, p0, (float2)h0_1, p1, pr);
+
+#if !defined(ASTC6_FAST_ONLY)
+    uint sse = 0u;
+    [loop] for (uint ys = 0u; ys < validH; ++ys)
+    {
+        [loop] for (uint xs = 0u; xs < validW; ++xs)
+        {
+            uint idx = ys * 6u + xs;
+            uint w = ReadBit36(pr, idx);
+            uint pt = GetPart2Bit6(p2e, idx);
+            uint2 rc = (w == 0u) ? ((pt == 0u) ? h0_0 : h0_1) : ((pt == 0u) ? h1_0 : h1_1);
+            sse += ScoreTileNorm(LoadPxNorm(origin, last, xs, ys), rc);
+        }
+    }
+    if (sse < prevErr)
+    {
+        uint4 hdr = uint4(0x104u | (1u << 11u) | (p2e.x << 13u) | (4u << 25u), 0u, 0u, 0u);
+        PackEpTrit_6(hdr, 29u, 6u, 8u, ep0, ep1);
+        _AstcDestTex[tile] = hdr | AstcReverse128(PackW_Bit36_6(pr, 0u));
+        _AstcErrorTex[tile] = sse;
+    }
+#else
+    uint4 hdr = uint4(0x104u | (1u << 11u) | (p2e.x << 13u) | (4u << 25u), 0u, 0u, 0u);
+    PackEpTrit_6(hdr, 29u, 6u, 8u, ep0, ep1);
+    _AstcDestTex[tile] = hdr | AstcReverse128(PackW_Bit36_6(pr, 0u));
+#endif
+}
+#if defined(ASTC6_FAST_ONLY)
+[numthreads(64, 1, 1)]
+void Fast6Norm_HV2P_Only(uint3 id : SV_DispatchThreadID) { Fast6Norm_HV2P_Impl(id.x); }
+#else
+[numthreads(64, 1, 1)]
+void Fast6Norm_HV2P(uint3 id : SV_DispatchThreadID)      { Fast6Norm_HV2P_Impl(id.x); }
+#endif
+#endif

@@ -1,0 +1,158 @@
+#pragma kernel EncodeLargeGrid
+
+#include "TrialAxis10sparse.hlsl"
+
+#define BLOCK_X FOOTPRINT
+#define BLOCK_Y FOOTPRINT
+#include "../Gpu/Shaders/AstcGpuBise.hlsl"
+#include "PackLargeGridFixed.hlsl"
+
+Texture2D<float4> _AstcSourceTex;
+RWTexture2D<uint4> _AstcDestTex;
+uint _AstcSrcWidth, _AstcSrcHeight, _AstcMipLevel, _AstcBlockCountX, _AstcBlockCountY, _AstcMode;
+
+uint4 ReadColor(uint2 position)
+{
+    uint2 edge = uint2(_AstcSrcWidth, _AstcSrcHeight) - 1u;
+    uint4 color = (uint4)floor(saturate(_AstcSourceTex.Load(int3(min(position, edge), _AstcMipLevel))) * 255.0 + 0.5);
+    if (_AstcMode == 0u) color.a = 255u;
+    return color;
+}
+
+uint Widest(uint4 spans)
+{
+    uint axis = spans.g > spans.r ? 1u : 0u;
+    if (spans.b > spans[axis]) axis = 2u;
+    if (spans.a > spans[axis]) axis = 3u;
+    return axis;
+}
+
+uint4 CrossProducts(uint axis, uint4 squares, uint3 byRed, uint3 other)
+{
+    if (axis == 0u) return uint4(squares.r, byRed);
+    if (axis == 1u) return uint4(byRed.x, squares.g, other.xy);
+    if (axis == 2u) return uint4(byRed.y, other.x, squares.b, other.z);
+    return uint4(byRed.z, other.yz, squares.a);
+}
+
+uint PackBytes(uint4 color)
+{
+    return color.r | (color.g << 8u) | (color.b << 16u) | (color.a << 24u);
+}
+
+uint4 UnpackBytes(uint color)
+{
+    return (color >> uint4(0u, 8u, 16u, 24u)) & 255u;
+}
+
+uint EncodeEndpoint(uint value, uint quant, out uint decoded)
+{
+#if defined(EXACT_ENDPOINT_TABLE)
+    uint index = value >> 1u;
+    uint packed = quant == COLOR_RGBA ? EndpointRgba[index] : EndpointRgb[index];
+    uint pair = (packed >> ((value & 1u) * 16u)) & 65535u;
+    decoded = pair >> 8u;
+    return pair & 255u;
+#else
+    return AstcQuantizeColor(value, quant, decoded);
+#endif
+}
+
+[numthreads(8, 4, 1)]
+void EncodeLargeGrid(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= uint2(_AstcBlockCountX, _AstcBlockCountY))) return;
+    uint2 origin = id.xy * FOOTPRINT;
+    uint4 low = 255u, high = 0u, sum = 0u, squares = 0u;
+    uint3 byRed = 0u, other = 0u;
+#if SAMPLE_CACHE
+    uint samples[SAMPLE_WIDTH * SAMPLE_HEIGHT];
+    [unroll]
+#else
+    [loop]
+#endif
+    for (uint y = 0u; y < SAMPLE_HEIGHT; ++y)
+    {
+#if SAMPLE_CACHE
+        [unroll]
+#else
+        [loop]
+#endif
+        for (uint x = 0u; x < SAMPLE_WIDTH; ++x)
+        {
+            uint4 color = ReadColor(origin + uint2(SitesX[x], SitesY[y]));
+#if SAMPLE_CACHE
+            samples[y * SAMPLE_WIDTH + x] = PackBytes(color);
+#endif
+            low = min(low, color);
+            high = max(high, color);
+            sum += color;
+            squares += color * color;
+            byRed += color.rrr * color.gba;
+            other += color.ggb * color.baa;
+        }
+    }
+    const uint count = SAMPLE_WIDTH * SAMPLE_HEIGHT;
+    uint axis = Widest(high - low);
+    int4 covariance = (int4)(count * CrossProducts(axis, squares, byRed, other)) - (int4)(sum * sum[axis]);
+    float4 slope = (float4)covariance / max((int)count, covariance[axis]);
+    float4 mean = (float4)sum / count;
+    uint4 lowByte = (uint4)floor(clamp(mean + slope * ((float)low[axis] - mean[axis]), 0.0, 255.0) + 0.5);
+    uint4 highByte = (uint4)floor(clamp(mean + slope * ((float)high[axis] - mean[axis]), 0.0, 255.0) + 0.5);
+    bool alpha = low.a < 255u;
+    uint colorQuant = alpha ? COLOR_RGBA : COLOR_RGB;
+    uint4 a = 0u, b = 0u, ca = 0u, cb = 0u;
+    [unroll] for (uint channel = 0u; channel < 4u; ++channel)
+    {
+        uint decodedA, decodedB;
+        ca[channel] = EncodeEndpoint(lowByte[channel], colorQuant, decodedA);
+        cb[channel] = EncodeEndpoint(highByte[channel], colorQuant, decodedB);
+        a[channel] = decodedA;
+        b[channel] = decodedB;
+    }
+    if (!alpha) a.a = b.a = 255u;
+    if (a.r + a.g + a.b > b.r + b.g + b.b)
+    {
+        uint4 temporary = a;
+        a = b;
+        b = temporary;
+        temporary = ca;
+        ca = cb;
+        cb = temporary;
+    }
+
+    float4 delta = (float4)b - (float4)a;
+    float4 projection = delta / max(1.0, dot(delta, delta));
+    float4 grid[GRID_Y];
+    [unroll] for (uint j = 0u; j < GRID_Y; ++j) grid[j] = 0.0;
+#if SAMPLE_CACHE
+    [unroll]
+#else
+    [loop]
+#endif
+    for (uint v = 0u; v < SAMPLE_HEIGHT; ++v)
+    {
+        float4 row = 0;
+#if SAMPLE_CACHE
+        [unroll]
+#else
+        [loop]
+#endif
+        for (uint u = 0u; u < SAMPLE_WIDTH; ++u)
+        {
+#if SAMPLE_CACHE
+            uint4 color = UnpackBytes(samples[v * SAMPLE_WIDTH + u]);
+#else
+            uint4 color = ReadColor(origin + uint2(SitesX[u], SitesY[v]));
+#endif
+            row += dot((float4)color - a, projection) * FitX[u];
+        }
+        [unroll] for (uint j = 0u; j < GRID_Y; ++j) grid[j] += row * FitY[v][j];
+    }
+
+    uint4 output = PackLargeGridEndpoints(alpha, ca, cb);
+    uint2 weights = PackLargeGridWeights(grid[0], grid[1], grid[2], grid[3]);
+    output.z |= AstcReverseBits32(weights.y);
+    output.w |= AstcReverseBits32(weights.x);
+    _AstcDestTex[id.xy] = output;
+}

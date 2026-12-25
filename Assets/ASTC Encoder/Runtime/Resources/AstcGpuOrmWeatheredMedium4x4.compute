@@ -1,0 +1,61 @@
+#pragma only_renderers gles3 vulkan
+#pragma kernel RefitOrmWeathered ASTC_WEATHERED_ALIGNED
+#pragma kernel RefitOrmWeatheredStrip ASTC_WEATHERED_ALIGNED ASTC_FIT_STRIP ASTC_WEATHERED_STRIP_ENTRY
+
+Texture2D<float4> _AstcSourceTex;
+Texture2D<uint4> _OrmFastBlocks;
+RWTexture2D<uint4> _AstcDestTex;
+uint _AstcSrcWidth;
+uint _AstcSrcHeight;
+uint _AstcMipLevel;
+uint _AstcBlockCountX;
+uint _AstcBlockCountY;
+uint _AstcMode;
+uint _AstcIsSRGB;
+uint _AstcSrcYOffset;
+
+#define BLOCK_X 4
+#define BLOCK_Y 4
+#define ASTC_FIT_STATIC_LINEAR
+#define ASTC_FIT_SRGB_SOURCE
+#include "../Gpu/Shaders/AstcGpuFit4x4.hlsl"
+uint3 AstcFastOrmEncodeQ64(float3 endpoint)
+{
+    return (uint3)floor(clamp(endpoint, 0.0, 255.0) * (63.0 / 255.0) + 0.5);
+}
+
+uint3 AstcFastOrmDecodeQ64(uint3 code)
+{
+    return (code << 2u) | (code >> 4u);
+}
+
+#include "../Gpu/Shaders/AstcGpuOrmWeatheredRefit.hlsl"
+
+[numthreads(8, 8, 1)]
+#if defined(ASTC_WEATHERED_STRIP_ENTRY)
+void RefitOrmWeatheredStrip(uint3 id : SV_DispatchThreadID)
+#else
+void RefitOrmWeathered(uint3 id : SV_DispatchThreadID)
+#endif
+{
+    if (id.x >= _AstcBlockCountX || id.y >= _AstcBlockCountY)
+        return;
+    uint4 block = _OrmFastBlocks.Load(int3(id.xy, 0));
+    uint mode = block.x & 0x1ffffu;
+    if (mode == 0x107aeu || mode == 0x127aeu)
+    {
+        float4 pixels[16];
+        float3 sum = 0.0;
+        [unroll] for (uint i = 0u; i < 16u; ++i)
+        {
+            uint2 pos = id.xy * 4u + uint2(i & 3u, i >> 2u);
+#if defined(ASTC_FIT_STRIP)
+            pos.y += _AstcSrcYOffset;
+#endif
+            pixels[i] = floor(_AstcSourceTex.Load(int3(pos, _AstcMipLevel)) * 255.0 + 0.5);
+            sum += pixels[i].rgb;
+        }
+        block = RefitOrmFixedRanks(pixels, sum, block);
+    }
+    _AstcDestTex[id.xy] = block;
+}

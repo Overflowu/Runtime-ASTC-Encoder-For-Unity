@@ -65,6 +65,7 @@ public static class AstcPlayerBenchmarkRunner
         public bool CpuSupported;
         public bool SupportsDirectCopy4x4;
         public bool SupportsDirectCopy6x6;
+        public int ValidatedTextureMips;
         public List<PlayerBenchmarkEntry> Results = new List<PlayerBenchmarkEntry>();
     }
 
@@ -82,15 +83,25 @@ public static class AstcPlayerBenchmarkRunner
 
         Debug.Log($"{LogPrefix} Starting standalone benchmark suite: platform={Application.platform}, gpu={SystemInfo.graphicsDeviceName} ({SystemInfo.graphicsDeviceType}), cpu={SystemInfo.processorType} ({Environment.ProcessorCount} cores), gpuSupported={Encoder.IsGpuSupported}, cpuSupported={Encoder.IsCpuSupported}");
 
+        int engineErrors = 0;
+        void CountErrors(string condition, string stackTrace, LogType type)
+        {
+            if (type == LogType.Error || type == LogType.Exception || type == LogType.Assert)
+                Interlocked.Increment(ref engineErrors);
+        }
+
+        Application.logMessageReceivedThreaded += CountErrors;
         try
         {
-            PlayerBenchmarkReport report = RunAll(warmup, iterations, gitCommit);
+            PlayerBenchmarkReport report = RunAll(warmup, iterations, gitCommit, HasFlag("-astc-bench-validate-only"));
             string fullOutPath = Path.GetFullPath(outPath);
             string dir = Path.GetDirectoryName(fullOutPath);
             if (!string.IsNullOrEmpty(dir))
                 Directory.CreateDirectory(dir);
 
             File.WriteAllText(fullOutPath, JsonUtility.ToJson(report, true), new UTF8Encoding(false));
+            if (Volatile.Read(ref engineErrors) != 0 || report.Results.Exists(entry => entry.OutputBytes <= 0))
+                throw new InvalidOperationException($"Benchmark encountered {engineErrors} engine errors or an empty output. See {fullOutPath}.");
             Debug.Log($"{LogPrefix} ASTC_BENCH_PASSED count={report.Results.Count} output={fullOutPath}");
             Application.Quit(0);
         }
@@ -99,10 +110,14 @@ public static class AstcPlayerBenchmarkRunner
             Debug.LogError($"{LogPrefix} ASTC_BENCH_FAILED: {ex}");
             Application.Quit(1);
         }
+        finally
+        {
+            Application.logMessageReceivedThreaded -= CountErrors;
+        }
     }
 #endif
 
-    public static PlayerBenchmarkReport RunAll(int warmup, int iterations, string gitCommit = "")
+    public static PlayerBenchmarkReport RunAll(int warmup, int iterations, string gitCommit = "", bool validateOnly = false)
     {
         var report = new PlayerBenchmarkReport
         {
@@ -120,7 +135,7 @@ public static class AstcPlayerBenchmarkRunner
             SupportsDirectCopy6x6 = Encoder.SupportsGpuDirectCopy(BlockSize.ASTC_6x6)
         };
 
-        BlockSize[] blockSizes = { BlockSize.ASTC_4x4, BlockSize.ASTC_6x6, BlockSize.ASTC_8x8, BlockSize.ASTC_12x12 };
+        BlockSize[] blockSizes = { BlockSize.ASTC_4x4, BlockSize.ASTC_5x5, BlockSize.ASTC_6x6, BlockSize.ASTC_8x8, BlockSize.ASTC_10x10, BlockSize.ASTC_12x12 };
 
         if (Encoder.IsGpuSupported)
         {
@@ -137,6 +152,15 @@ public static class AstcPlayerBenchmarkRunner
 
         try
         {
+            if (Application.platform == RuntimePlatform.Android && Encoder.IsGpuSupported)
+                report.ValidatedTextureMips = ValidateAndroidTextures(tex1024, blockSizes);
+            if (validateOnly)
+            {
+                if (report.ValidatedTextureMips == 0)
+                    throw new InvalidOperationException("Android GPU texture validation did not run.");
+                return report;
+            }
+
             Color32[] ref512 = tex512.GetPixels32(0);
             Color32[] ref1024 = tex1024.GetPixels32(0);
             Color32[] refNormal512 = tex512Normal.GetPixels32(0);
@@ -219,61 +243,78 @@ public static class AstcPlayerBenchmarkRunner
             // 2. GPU Zero-Readback DirectCopy, MipGen, sRGB, Normal, HDR
             if (Encoder.IsGpuSupported)
             {
-                // Zero-readback CompressToTexture (1024x1024 ASTC 6x6 Fast, mip0)
-                var direct6x6Opt = AstcCompressOptions.Default;
-                direct6x6Opt.Backend = EncodeBackend.Gpu;
-                direct6x6Opt.BlockSize = BlockSize.ASTC_6x6;
-                direct6x6Opt.Quality = CompressQuality.Fast;
-                direct6x6Opt.IncludeMipmaps = false;
-
-                report.Results.Add(Sample(
-                    name: "GPU_ZeroReadback_1024_6x6_Fast",
-                    category: "GPU_ZeroReadback",
-                    backend: "GPU",
-                    resolution: "1024x1024",
-                    blockSize: "ASTC_6x6",
-                    quality: "Fast",
-                    totalPixels: 1024L * 1024L,
-                    uncompressedBytes: 1024 * 1024 * 4,
-                    warmup: warmup,
-                    iterations: iterations,
-                    action: () =>
-                    {
-                        Texture2D dst = tex1024.CompressToTexture(direct6x6Opt);
-                        int bytes = ExpectedMipChainBytes(1024, 1024, 1, 6);
-                        if (dst != null) UnityEngine.Object.DestroyImmediate(dst);
-                        return dst != null ? bytes : 0;
-                    },
-                    notes: Encoder.SupportsGpuDirectCopy(BlockSize.ASTC_6x6) ? "Direct CopyTexture (zero CPU readback)" : "Readback fallback"));
-
-                // Zero-readback CompressToTexture with single-CommandBuffer GPU mipmap generation (1024x1024 + Full Mips)
-                var mipGenOpt = AstcCompressOptions.Default;
-                mipGenOpt.Backend = EncodeBackend.Gpu;
-                mipGenOpt.BlockSize = BlockSize.ASTC_6x6;
-                mipGenOpt.Quality = CompressQuality.Fast;
-                mipGenOpt.IncludeMipmaps = true;
-                mipGenOpt.GenerateMipmaps = true;
                 long mip1024Pixels = CalculateMipChainPixels(1024, 1024);
-
-                report.Results.Add(Sample(
-                    name: "GPU_ZeroReadback_MipGen_1024_6x6_Fast",
-                    category: "GPU_ZeroReadback",
-                    backend: "GPU",
-                    resolution: "1024x1024+Mips",
-                    blockSize: "ASTC_6x6",
-                    quality: "Fast",
-                    totalPixels: mip1024Pixels,
-                    uncompressedBytes: (int)(mip1024Pixels * 4L),
-                    warmup: warmup,
-                    iterations: iterations,
-                    action: () =>
+                foreach (BlockSize bs in blockSizes)
+                {
+                    int blockDim = bs switch
                     {
-                        Texture2D dst = tex1024.CompressToTexture(mipGenOpt);
-                        int bytes = ExpectedMipChainBytes(1024, 1024, 11, 6);
-                        if (dst != null) UnityEngine.Object.DestroyImmediate(dst);
-                        return dst != null ? bytes : 0;
-                    },
-                    notes: "Single-CommandBuffer GPU MipGen + ASTC encode"));
+                        BlockSize.ASTC_4x4 => 4,
+                        BlockSize.ASTC_5x5 => 5,
+                        BlockSize.ASTC_6x6 => 6,
+                        BlockSize.ASTC_8x8 => 8,
+                        BlockSize.ASTC_10x10 => 10,
+                        BlockSize.ASTC_12x12 => 12,
+                        _ => 6,
+                    };
+                    string dimTag = $"{blockDim}x{blockDim}";
+
+                    // Zero-readback CompressToTexture (1024x1024 mip0)
+                    var directOpt = AstcCompressOptions.Default;
+                    directOpt.Backend = EncodeBackend.Gpu;
+                    directOpt.BlockSize = bs;
+                    directOpt.Quality = CompressQuality.Fast;
+                    directOpt.IncludeMipmaps = false;
+
+                    report.Results.Add(Sample(
+                        name: $"GPU_ZeroReadback_1024_{dimTag}_Fast",
+                        category: "GPU_ZeroReadback",
+                        backend: "GPU",
+                        resolution: "1024x1024",
+                        blockSize: bs.ToString(),
+                        quality: "Fast",
+                        totalPixels: 1024L * 1024L,
+                        uncompressedBytes: 1024 * 1024 * 4,
+                        warmup: warmup,
+                        iterations: iterations,
+                        action: () =>
+                        {
+                            Texture2D dst = tex1024.CompressToTexture(directOpt);
+                            int bytes = ExpectedMipChainBytes(1024, 1024, 1, blockDim);
+                            if (dst == null) return 0;
+                            UnityEngine.Object.DestroyImmediate(dst);
+                            return bytes;
+                        },
+                        notes: Encoder.SupportsGpuDirectCopy(tex1024, directOpt) ? "Direct CopyTexture (GPU submission)" : "GPU readback + upload"));
+
+                    // Zero-readback CompressToTexture with single-CommandBuffer GPU mipmap generation (1024x1024 + Full Mips)
+                    var mipGenOpt = AstcCompressOptions.Default;
+                    mipGenOpt.Backend = EncodeBackend.Gpu;
+                    mipGenOpt.BlockSize = bs;
+                    mipGenOpt.Quality = CompressQuality.Fast;
+                    mipGenOpt.IncludeMipmaps = true;
+                    mipGenOpt.GenerateMipmaps = true;
+
+                    report.Results.Add(Sample(
+                        name: $"GPU_ZeroReadback_MipGen_1024_{dimTag}_Fast",
+                        category: "GPU_ZeroReadback",
+                        backend: "GPU",
+                        resolution: "1024x1024+Mips",
+                        blockSize: bs.ToString(),
+                        quality: "Fast",
+                        totalPixels: mip1024Pixels,
+                        uncompressedBytes: (int)(mip1024Pixels * 4L),
+                        warmup: warmup,
+                        iterations: iterations,
+                        action: () =>
+                        {
+                            Texture2D dst = tex1024.CompressToTexture(mipGenOpt);
+                            int bytes = ExpectedMipChainBytes(1024, 1024, 11, blockDim);
+                            if (dst == null) return 0;
+                            UnityEngine.Object.DestroyImmediate(dst);
+                            return bytes;
+                        },
+                        notes: Encoder.SupportsGpuDirectCopy(tex1024, mipGenOpt) ? "GPU MipGen + direct copy (GPU submission)" : "GPU MipGen + readback + upload"));
+                }
 
                 // Normal Map GPU vs CPU (with MeanNormalDeg)
                 report.Results.Add(MeasureNormalWithQuality("GPU_Normal_512_6x6_Medium", tex512Normal, refNormal512, BlockSize.ASTC_6x6, CompressQuality.Medium, EncodeBackend.Gpu, warmup, iterations));
@@ -482,6 +523,122 @@ public static class AstcPlayerBenchmarkRunner
         }
 
         return report;
+    }
+
+    private static int ValidateAndroidTextures(Texture2D source, BlockSize[] blockSizes)
+    {
+        var shader = Resources.Load<Shader>("AstcBenchmarkSampleMip");
+        if (shader == null || !shader.isSupported)
+            throw new InvalidOperationException("ASTC benchmark mip sampling shader is unavailable.");
+
+        var material = new Material(shader);
+        int validated = 0;
+        try
+        {
+            foreach (BlockSize blockSize in blockSizes)
+            {
+                var options = AstcCompressOptions.Default;
+                options.Backend = EncodeBackend.Gpu;
+                options.BlockSize = blockSize;
+                options.Quality = CompressQuality.Fast;
+                options.IncludeMipmaps = false;
+                GraphicsFormat format = Encoder.GetTargetAstcFormat(source.graphicsFormat, blockSize, options.TextureType);
+                int bw = (int)GraphicsFormatUtility.GetBlockWidth(format);
+                int bh = (int)GraphicsFormatUtility.GetBlockHeight(format);
+                validated += ValidateTexturePixels(source, options, material, source.width % bw == 0 && source.height % bh == 0);
+
+                options.IncludeMipmaps = true;
+                options.GenerateMipmaps = true;
+                validated += ValidateTexturePixels(source, options, material, expectDirect: false);
+
+                var aligned = CreateProceduralColorTexture(bw * 16, bh * 12, srgb: false, withAlpha: true, withMipmaps: false);
+                try
+                {
+                    options.IncludeMipmaps = false;
+                    options.GenerateMipmaps = false;
+                    validated += ValidateTexturePixels(aligned, options, material, expectDirect: true);
+                }
+                finally
+                {
+                    UnityEngine.Object.DestroyImmediate(aligned);
+                }
+            }
+        }
+        finally
+        {
+            UnityEngine.Object.DestroyImmediate(material);
+        }
+        Debug.Log($"{LogPrefix} Validated {validated} hardware-sampled texture mips");
+        return validated;
+    }
+
+    private static int ValidateTexturePixels(Texture2D source, AstcCompressOptions options, Material material, bool expectDirect)
+    {
+        int mipCount = 1;
+        if (options.IncludeMipmaps)
+            for (int dim = Math.Max(source.width, source.height); dim > 1; dim >>= 1)
+                mipCount++;
+        bool directCopy = Encoder.SupportsGpuDirectCopy(source, options);
+        if (directCopy != (expectDirect && Encoder.SupportsGpuDirectCopy(options.BlockSize)))
+            throw new InvalidOperationException($"Unexpected ASTC copy eligibility for {source.width}x{source.height} {options.BlockSize}, mips={mipCount}: {directCopy}.");
+
+        using AstcRaw raw = source.CompressTexture(options);
+        if (raw == null)
+            throw new InvalidOperationException($"Raw ASTC reference encoding failed for {options.BlockSize}.");
+        GraphicsFormat format = Encoder.GetTargetAstcFormat(source.graphicsFormat, options.BlockSize, options.TextureType);
+        Texture2D expected = null, actual = null;
+        try
+        {
+            expected = new Texture2D(source.width, source.height, format, mipCount,
+                mipCount == 1 ? TextureCreationFlags.None : TextureCreationFlags.MipChain);
+            expected.LoadRawTextureData(raw);
+            expected.Apply(false, true);
+            actual = source.CompressToTexture(options);
+            if (actual == null || actual.mipmapCount != mipCount || actual.graphicsFormat != format)
+                throw new InvalidOperationException($"Missing ASTC texture or unexpected metadata for {options.BlockSize}.");
+
+            for (int mip = 0; mip < mipCount; mip++)
+            {
+                Color32[] a = ReadSampledMip(expected, mip, material);
+                Color32[] b = ReadSampledMip(actual, mip, material);
+                for (int i = 0; i < a.Length; i++)
+                {
+                    if (Math.Abs(a[i].r - b[i].r) > 1 || Math.Abs(a[i].g - b[i].g) > 1 ||
+                        Math.Abs(a[i].b - b[i].b) > 1 || Math.Abs(a[i].a - b[i].a) > 1)
+                        throw new InvalidOperationException($"ASTC {options.BlockSize} {source.width}x{source.height} mip {mip} pixel {i} differs from raw upload (direct={directCopy}).");
+                }
+            }
+            return mipCount;
+        }
+        finally
+        {
+            if (actual != null) UnityEngine.Object.DestroyImmediate(actual);
+            if (expected != null) UnityEngine.Object.DestroyImmediate(expected);
+        }
+    }
+
+    private static Color32[] ReadSampledMip(Texture2D source, int mip, Material material)
+    {
+        int width = Math.Max(1, source.width >> mip);
+        int height = Math.Max(1, source.height >> mip);
+        RenderTexture previous = RenderTexture.active;
+        var target = RenderTexture.GetTemporary(width, height, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear);
+        var readback = new Texture2D(width, height, TextureFormat.RGBA32, false, true);
+        try
+        {
+            source.filterMode = FilterMode.Point;
+            material.SetFloat("_AstcBenchMip", mip);
+            Graphics.Blit(source, target, material);
+            RenderTexture.active = target;
+            readback.ReadPixels(new Rect(0, 0, width, height), 0, 0, false);
+            return readback.GetPixels32();
+        }
+        finally
+        {
+            RenderTexture.active = previous;
+            RenderTexture.ReleaseTemporary(target);
+            UnityEngine.Object.DestroyImmediate(readback);
+        }
     }
 
     private static PlayerBenchmarkEntry MeasureEncodeWithQuality(

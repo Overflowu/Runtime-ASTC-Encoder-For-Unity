@@ -1,0 +1,242 @@
+#pragma only_renderers vulkan gles3
+#pragma use_dxc
+#pragma kernel EncodeLargeSrgb ASTC_JOINED_SRGB ASTC_JOINED_LARGE
+#pragma kernel EncodeLargeLinear ASTC_JOINED_LARGE
+#pragma kernel EncodeSmall
+
+#if defined(ASTC_JOINED_LARGE)
+SamplerState sampler_LinearClamp;
+Texture2D<float4> _AstcSourceTex;
+RWTexture2D<uint> _Mip4Output;
+#else
+Texture2D<uint> _Mip4Input;
+#if defined(SHADER_API_VULKAN)
+RWTexture2D<uint4> _Mip9Block;
+RWTexture2D<uint4> _Mip10Block;
+#else
+RWStructuredBuffer<uint4> _TailBlocks;
+#endif
+#endif
+RWTexture2D<uint4> _BlockAtlas;
+groupshared uint colors[1365];
+
+uint PackBytes(uint4 color)
+{
+    return color.r | (color.g << 8u) | (color.b << 16u) | (color.a << 24u);
+}
+
+float4 UnpackByte4(uint u)
+{
+    return (float4)((u >> uint4(0u, 8u, 16u, 24u)) & 255u);
+}
+
+uint ReducePacked(uint a, uint b, uint c, uint d)
+{
+    const uint mask = 0x00ff00ffu;
+    uint even = (((a & mask) + (b & mask) + (c & mask) + (d & mask) + 0x00020002u) >> 2u) & mask;
+    uint odd = ((((a >> 8u) & mask) + ((b >> 8u) & mask) + ((c >> 8u) & mask) +
+                 ((d >> 8u) & mask) + 0x00020002u) >> 2u) & mask;
+    return even | (odd << 8u);
+}
+
+uint DownsampleShared(uint2 next, uint side, uint offset)
+{
+    uint i = offset + 2u * (next.y * side + next.x);
+    return ReducePacked(colors[i], colors[i + 1u], colors[i + side], colors[i + side + 1u]);
+}
+
+uint LoadSharedPacked(uint mipOffset, uint mipSide, uint2 basePos, uint k)
+{
+    uint2 pos = min(basePos + uint2(k & 3u, k >> 2u), mipSide - 1u);
+    return colors[mipOffset + pos.x + mipSide * pos.y];
+}
+
+float4 LoadSharedPixel(uint mipOffset, uint mipSide, uint2 basePos, uint k)
+{
+    return UnpackByte4(LoadSharedPacked(mipOffset, mipSide, basePos, k));
+}
+
+uint4 EncodeSharedLdrBlock(uint mipSide, uint mipOffset, uint2 tile)
+{
+    uint2 basePos = tile * 4u;
+    float4 minC = 255.0, maxC = 0.0;
+    [loop] for (uint i = 0u; i < 16u; ++i)
+    {
+        float4 c = LoadSharedPixel(mipOffset, mipSide, basePos, i);
+        minC = min(minC, c);
+        maxC = max(maxC, c);
+    }
+
+    [branch] if (all(minC == maxC))
+    {
+        uint4 c16 = (uint4)minC * 257u;
+        return uint4(0xFFFFFDFCu, 0xFFFFFFFFu, c16.r | (c16.g << 16u), c16.b | (c16.a << 16u));
+    }
+
+    bool opaque = minC.a >= 254.5;
+    float4 spread = maxC - minC;
+    uint d = (spread.r >= max(spread.g, spread.b) && (opaque || spread.r >= spread.a)) ? 0u
+           : (spread.g >= spread.b && (opaque || spread.g >= spread.a)) ? 1u
+           : (opaque || spread.b >= spread.a) ? 2u : 3u;
+    float4 axis = float4(d == 0u, d == 1u, d == 2u, d == 3u);
+    float4 d0 = LoadSharedPixel(mipOffset, mipSide, basePos, 0u) - LoadSharedPixel(mipOffset, mipSide, basePos, 15u);
+    float4 d1 = LoadSharedPixel(mipOffset, mipSide, basePos, 3u) - LoadSharedPixel(mipOffset, mipSide, basePos, 12u);
+    float4 d2 = LoadSharedPixel(mipOffset, mipSide, basePos, 1u) - LoadSharedPixel(mipOffset, mipSide, basePos, 14u);
+    float4 d3 = LoadSharedPixel(mipOffset, mipSide, basePos, 2u) - LoadSharedPixel(mipOffset, mipSide, basePos, 13u);
+    float4 corr = d0 * dot(d0, axis) + d1 * dot(d1, axis) + d2 * dot(d2, axis) + d3 * dot(d3, axis);
+    uint4 q0 = (uint4)clamp(((corr >= 0.0) ? minC : maxC) + 0.5, 0.0, 255.0);
+    uint4 q1 = (uint4)clamp(((corr >= 0.0) ? maxC : minC) + 0.5, 0.0, 255.0);
+
+    [branch] if (opaque)
+    {
+        float3 delta = (float3)q1.rgb - (float3)q0.rgb;
+        float lenSq = dot(delta, delta);
+        float3 proj = delta * (lenSq > 1e-4 ? rcp(lenSq) : 0.0);
+        float off = -dot((float3)q0.rgb, proj);
+        uint lo = 0u, hi = 0u;
+        [loop] for (uint pair = 0u; pair < 8u; ++pair)
+        {
+            uint wA = (uint)(saturate(dot(LoadSharedPixel(mipOffset, mipSide, basePos, pair * 2u).rgb, proj) + off) * 7.0 + 0.5);
+            uint wB = (uint)(saturate(dot(LoadSharedPixel(mipOffset, mipSide, basePos, pair * 2u + 1u).rgb, proj) + off) * 7.0 + 0.5);
+            uint codes = wA | (wB << 3u);
+            if (pair < 5u)
+                lo |= codes << (pair * 6u);
+            else if (pair == 5u)
+            {
+                lo |= codes << 30u;
+                hi = codes >> 2u;
+            }
+            else
+                hi |= codes << (pair * 6u - 32u);
+        }
+        return uint4(0x10053u | (q0.r << 17u) | (q1.r << 25u),
+                     (q1.r >> 7u) | (q0.g << 1u) | (q1.g << 9u) | (q0.b << 17u) | (q1.b << 25u),
+                     (q1.b >> 7u) | reversebits(hi), reversebits(lo));
+    }
+
+    float4 delta = (float4)q1 - (float4)q0;
+    float lenSq = dot(delta, delta);
+    float4 proj = delta * (lenSq > 1e-4 ? rcp(lenSq) : 0.0);
+    float off = -dot((float4)q0, proj);
+    uint w32 = 0u;
+    [loop] for (uint k = 0u; k < 16u; ++k)
+    {
+        uint w = (uint)(saturate(dot(LoadSharedPixel(mipOffset, mipSide, basePos, k), proj) + off) * 3.0 + 0.5);
+        w32 |= w << (2u * k);
+    }
+    return uint4(0x18042u | (q0.r << 17u) | (q1.r << 25u),
+                 (q1.r >> 7u) | (q0.g << 1u) | (q1.g << 9u) | (q0.b << 17u) | (q1.b << 25u),
+                 (q1.b >> 7u) | (q0.a << 1u) | (q1.a << 9u), reversebits(w32));
+}
+
+#if defined(ASTC_JOINED_LARGE)
+uint PackSampledByte(float4 c)
+{
+    c = saturate(c);
+#if defined(ASTC_JOINED_SRGB)
+    float3 nl = 1.055 * pow(max(c.rgb, 1e-8), 5.0 / 12.0) - 0.055;
+    c.rgb = lerp(nl, c.rgb * 12.92, float3(c.rgb <= 0.0031308));
+#endif
+    return PackBytes((uint4)(c * 255.0 + 0.5));
+}
+
+[numthreads(128, 1, 1)]
+#if defined(ASTC_JOINED_SRGB)
+void EncodeLargeSrgb(uint2 group : SV_GroupID, uint lane : SV_GroupIndex)
+#else
+void EncodeLargeLinear(uint2 group : SV_GroupID, uint lane : SV_GroupIndex)
+#endif
+{
+    [unroll] for (uint i = 0u; i < 8u; ++i)
+    {
+        uint index = 128u * i + lane;
+        uint2 texel = uint2(index & 31u, index >> 5u);
+        float2 uv = (float2((group * 32u + texel) * 2u) + 1.0) * (1.0 / 1024.0);
+        colors[index] = PackSampledByte(_AstcSourceTex.SampleLevel(sampler_LinearClamp, uv, 0.0));
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint offset = 0u;
+    [unroll] for (uint side = 16u; side >= 4u; side >>= 1u)
+    {
+        uint nextOffset = offset + 4u * side * side;
+        for (uint index = lane; index < side * side; index += 128u)
+        {
+            uint2 xy = uint2(index % side, index / side);
+            uint packedVal = DownsampleShared(xy, 2u * side, offset);
+            colors[nextOffset + index] = packedVal;
+            if (side == 4u)
+                _Mip4Output[group * 4u + xy] = packedVal;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        offset = nextOffset;
+    }
+
+    if (lane >= 85u)
+        return;
+    uint level = (uint)(lane >= 64u) + (uint)(lane >= 80u) + (uint)(lane >= 84u);
+    uint mipSide = 32u >> level;
+    uint mipOffset = (4096u - 4u * mipSide * mipSide) / 3u;
+    uint columns = mipSide >> 2u;
+    uint previousBlocks = (256u - 4u * columns * columns) / 3u;
+    uint index = lane - previousBlocks;
+    uint2 tile = uint2(index % columns, index / columns);
+    uint4 block = EncodeSharedLdrBlock(mipSide, mipOffset, tile);
+    uint packedRow = 16u - (16u >> level);
+    _BlockAtlas[group * columns + tile + uint2(0u, 16u * packedRow)] = block;
+}
+#else
+[numthreads(128, 1, 1)]
+void EncodeSmall(uint lane : SV_GroupIndex)
+{
+    [unroll] for (uint i = 0u; i < 8u; ++i)
+    {
+        uint index = 128u * i + lane;
+        uint2 origin = uint2(index & 31u, index >> 5u) * 2u;
+        uint a = _Mip4Input.Load(int3(origin, 0));
+        uint b = _Mip4Input.Load(int3(origin + uint2(1u, 0u), 0));
+        uint c = _Mip4Input.Load(int3(origin + uint2(0u, 1u), 0));
+        uint d = _Mip4Input.Load(int3(origin + uint2(1u, 1u), 0));
+        colors[index] = ReducePacked(a, b, c, d);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint offset = 0u;
+    [unroll] for (uint side = 16u; side >= 1u; side >>= 1u)
+    {
+        uint nextOffset = offset + 4u * side * side;
+        for (uint index = lane; index < side * side; index += 128u)
+        {
+            uint2 xy = uint2(index % side, index / side);
+            colors[nextOffset + index] = DownsampleShared(xy, 2u * side, offset);
+        }
+        GroupMemoryBarrierWithGroupSync();
+        offset = nextOffset;
+    }
+
+    if (lane >= 87u)
+        return;
+    uint level = (uint)(lane >= 64u) + (uint)(lane >= 80u) + (uint)(lane >= 84u) + (uint)(lane >= 85u) + (uint)(lane >= 86u);
+    uint mipSide = 32u >> level;
+    uint mipOffset = (4096u - 4u * mipSide * mipSide) / 3u;
+    uint columns = max(1u, mipSide >> 2u);
+    uint previousBlocks = level < 4u ? (256u - 4u * columns * columns) / 3u : 81u + level;
+    uint index = lane - previousBlocks;
+    uint2 tile = uint2(index % columns, index / columns);
+    uint4 block = EncodeSharedLdrBlock(mipSide, mipOffset, tile);
+    if (level >= 4u)
+    {
+#if defined(SHADER_API_VULKAN)
+        if (level == 4u)
+            _Mip9Block[uint2(0u, 0u)] = block;
+        else
+            _Mip10Block[uint2(0u, 0u)] = block;
+#else
+        _TailBlocks[level - 4u] = block;
+#endif
+        return;
+    }
+    uint packedRow = 16u - (16u >> level);
+    _BlockAtlas[tile + uint2(0u, 240u + packedRow)] = block;
+}
+#endif

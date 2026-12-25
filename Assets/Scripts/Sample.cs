@@ -17,6 +17,10 @@ public class Sample : MonoBehaviour
 
     void Start()
     {
+#if UNITY_ANDROID && ASTC_GPU_ACCEPTANCE
+        // The acceptance harness owns all compression submitted in this player.
+        return;
+#else
         if (inputTexture == null)
             return;
 
@@ -42,6 +46,7 @@ public class Sample : MonoBehaviour
                 Debug.LogError($"Failed to write ASTC file to '{filePath}': {ex.Message}");
             }
         }
+#endif
     }
 
     void OnDestroy()

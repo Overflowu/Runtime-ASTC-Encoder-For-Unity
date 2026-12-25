@@ -1,0 +1,70 @@
+#pragma only_renderers vulkan gles3
+#pragma use_dxc
+#pragma kernel ApplyHdrFastDual ASTC_HDR_VARIANT ASTC_FAST_ONLY ASTC_DUAL_QUEUE_REFINE ASTC_DIRECT_ENDPOINT_RANK
+
+#define BLOCK_X 4
+#define BLOCK_Y 4
+#define ASTC_THREADS_Y 8
+#define ASTC_CUSTOM_FAST_ENTRY
+#include "../Gpu/Shaders/AstcGpuEntry.hlsl"
+#include "../Gpu/HdrFastEnvPhases/Dual.hlsl"
+
+#if !defined(ASTC_DUAL_QUEUE_REFINE)
+RWByteAddressBuffer _HdrFastQueue;
+#endif
+
+#if defined(ASTC_DUAL_QUEUE_PRIMARY)
+[numthreads(8, 8, 1)]
+void EncodeHdrFastQueue(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _AstcBlockCountX || id.y >= _AstcBlockCountY)
+        return;
+
+    g_AstcDualChannel = 0u;
+    uint4 block = AstcEncodeHdrFast4x4(id.xy * 4u);
+    if (g_AstcDualChannel == 0u)
+    {
+        _AstcDestTex[id.xy] = block;
+        return;
+    }
+
+    uint index = id.y * _AstcBlockCountX + id.x;
+    uint slot;
+    _HdrFastQueue.InterlockedAdd(12u, 1u, slot);
+    _HdrFastQueue.Store(16u + slot * 4u, index * 4u + g_AstcDualChannel - 1u);
+    if ((slot & 63u) == 0u)
+    {
+        uint previous;
+        _HdrFastQueue.InterlockedMax(0u, (slot >> 6u) + 1u, previous);
+    }
+}
+#elif defined(ASTC_DUAL_QUEUE_REFINE)
+// Stage1B-v35
+ByteAddressBuffer _HdrFastWorkItems;
+
+[numthreads(128, 1, 1)]
+void ApplyHdrFastDual(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _HdrFastWorkItems.Load(12u))
+        return;
+
+    uint entry = _HdrFastWorkItems.Load(16u + id.x * 4u);
+    uint index = entry >> 2u;
+    uint2 block = uint2(index % _AstcBlockCountX, index / _AstcBlockCountX);
+    uint channel = entry & 3u;
+#if defined(ALPHA_POST)
+    if (channel == 3u)
+    {
+        _AstcDestTex[block] = AstcEncodeHdrFast4x4(block * 4u);
+        return;
+    }
+#endif
+    _AstcDestTex[block] = AstcReloadAndPackDual(block * 4u, channel);
+}
+#else
+[numthreads(1, 1, 1)]
+void ResetHdrFastQueue(uint3 id : SV_DispatchThreadID)
+{
+    _HdrFastQueue.Store4(0u, uint4(1u, 1u, 1u, 0u));
+}
+#endif

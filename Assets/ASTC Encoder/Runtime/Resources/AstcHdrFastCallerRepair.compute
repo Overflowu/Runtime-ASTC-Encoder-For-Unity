@@ -1,0 +1,35 @@
+#pragma only_renderers vulkan gles3
+#pragma use_dxc
+#pragma kernel Repair ASTC_HDR_VARIANT ASTC_FAST_ONLY ASTC_DUAL_QUEUE_PRIMARY ASTC_DUAL_FIXED_PACK ASTC_DUAL_DIRECT_RANK ASTC_HDR_REUSE_RAW_BOUNDS ASTC_HDR_LNS_HINGES ASTC_HDR_INTEGER_MANTISSA ASTC_HDR_PAIRED_SWEEPS
+#define BLOCK_X 4
+#define BLOCK_Y 4
+#define ASTC_THREADS_Y 8
+#define ASTC_CUSTOM_FAST_ENTRY
+#include "../Gpu/Shaders/AstcGpuEntry.hlsl"
+#include "../Gpu/Shaders/AstcGpuHdrFastQueue4x4.hlsl"
+
+// Stage1B-v19
+Texture2D<uint> _FastCommandRepair;
+RWTexture2D<uint> _FastCommandDualWrite;
+[numthreads(64, 1, 1)]
+void Repair(uint3 id : SV_DispatchThreadID)
+{
+    uint count = _FastCommandRepair.Load(int3(0, 0, 0));
+    if (id.x >= count)
+        return;
+    [loop] for (uint i = id.x; i < count; i += 64u)
+    {
+        uint ordinal = _FastCommandRepair.Load(int3(i & 255u, 1u + (i >> 8u), 0));
+        uint2 pos = uint2(ordinal & 255u, ordinal >> 8u);
+        g_AstcDualChannel = 0u;
+        uint4 block = AstcEncodeHdrFast4x4(pos * 4u);
+        if (g_AstcDualChannel == 0u)
+            _AstcDestTex[pos] = block;
+        else
+        {
+            uint index;
+            InterlockedAdd(_FastCommandDualWrite[uint2(0, 0)], 1u, index);
+            _FastCommandDualWrite[uint2(index & 255u, 1u + (index >> 8u))] = (ordinal << 2u) | (g_AstcDualChannel - 1u);
+        }
+    }
+}

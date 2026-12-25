@@ -1,0 +1,33 @@
+#pragma kernel RefineFive
+#pragma kernel RefineSix
+
+#define BLOCK_X 6
+#define BLOCK_Y 6
+Texture2D<float4> _AstcSourceTex;
+Texture2D<uint4> _AstcSrcBlockTex;
+RWTexture2D<uint4> _AstcDestTex;
+uint _AstcSrcWidth, _AstcSrcHeight, _AstcMipLevel;
+uint _AstcBlockCountX, _AstcBlockCountY, _AstcMode;
+
+uint4 AstcRefineLoadPixel(uint2 pixel)
+{
+    float4 value = _AstcSourceTex.Load(int3(pixel, _AstcMipLevel));
+    if (_AstcMode == 0u) value.a = 1.0;
+    return (uint4)floor(saturate(value) * 255.0 + 0.5);
+}
+
+#include "../Gpu/Shaders/AstcGpuFullGridRefine.hlsl"
+
+void RefineBlocks(uint2 pos, uint footprint)
+{
+    if (pos.x >= _AstcBlockCountX || pos.y >= _AstcBlockCountY) return;
+    uint4 block = _AstcSrcBlockTex.Load(int3(pos, 0));
+    _AstcDestTex[pos] = AstcRefineFullGridWeights(block, footprint, pos * footprint,
+                                                  uint2(_AstcSrcWidth, _AstcSrcHeight));
+}
+
+[numthreads(8, 8, 1)]
+void RefineFive(uint3 id : SV_DispatchThreadID) { RefineBlocks(id.xy, 5u); }
+
+[numthreads(8, 8, 1)]
+void RefineSix(uint3 id : SV_DispatchThreadID) { RefineBlocks(id.xy, 6u); }

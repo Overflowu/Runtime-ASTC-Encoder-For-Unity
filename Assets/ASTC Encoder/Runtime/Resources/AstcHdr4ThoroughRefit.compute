@@ -1,0 +1,343 @@
+#pragma only_renderers vulkan gles3
+#pragma kernel RefitThoroughEnvironmentFast ASTC_HDR_DIRECTIONAL_RANK_SCORE
+#pragma kernel RefitThoroughLightmapStable ASTC_HDR_LIGHTMAP_STABLE ASTC_REFIT_QUADRATIC_GUARD ASTC_HDR_Q256_CORNER_GATE
+
+#define BLOCK_X 4
+#define BLOCK_Y 4
+#define ASTC_FAST_ONLY
+#define ASTC_HDR_VARIANT
+#define ASTC_HDR_INTEGER_MANTISSA
+#define ASTC_HDR_LNS_HINGES
+#include "../Gpu/Shaders/AstcGpuColor.hlsl"
+
+Texture2D<float4> _AstcSourceTex;
+Texture2D<uint4> _AstcRefitInput;
+RWTexture2D<uint4> _AstcDestTex;
+uint _AstcMipLevel;
+uint _AstcSrcWidth, _AstcSrcHeight;
+uint _AstcBlockCountX;
+uint _AstcBlockCountY;
+ByteAddressBuffer _HdrThoroughRouteArgs;
+
+#include "../Gpu/Shaders/AstcGpuHdrQ256Refit4x4.hlsl"
+
+bool RefitEndpointFields(int3 low, int3 high, uint major, uint mode, uint shift)
+{
+    if (major >= 3u || any(low < 0) || any(high < 0) ||
+        any(low > (4095 >> shift)) || any(high > (4095 >> shift)))
+        return false;
+
+    low = major == 0u ? low : major == 1u ? low.grb : low.bgr;
+    high = major == 0u ? high : major == 1u ? high.grb : high.bgr;
+    int a = high.r;
+    int c = high.r - low.r;
+    int2 b = a - high.gb;
+    int2 d = low.r - low.gb - b;
+    const int colorBits[8] = { 7, 8, 6, 7, 8, 6, 7, 6 };
+    const int spanBits[8] = { 6, 6, 7, 7, 6, 8, 7, 7 };
+    const int slopeBits[8] = { 7, 6, 7, 6, 5, 6, 5, 6 };
+    int slopeLimit = 1 << (slopeBits[mode] - 1);
+    if (c < 0 || c >= (1 << spanBits[mode]) ||
+        any(b < 0) || any(b >= (1 << colorBits[mode])) ||
+        any(d < -slopeLimit) || any(d >= slopeLimit))
+        return false;
+
+    uint slopeMask = (uint)(2 * slopeLimit - 1);
+    AstcPackHdrRgbDeltaMode(major, mode, (uint)a, (uint)b.x, (uint)b.y, (uint)c,
+        (uint)d.x & slopeMask, (uint)d.y & slopeMask);
+    return true;
+}
+
+uint EncodeQ192Symbol(uint value, out uint decoded)
+{
+    uint high = value >> 7u;
+    uint mirror = high * 255u;
+    uint folded = value ^ mirror;
+    uint group = folded >> 2u;
+    uint trit = min(folded & 3u, 2u);
+    decoded = ((group << 2u) | trit) ^ mirror;
+    return (trit << 6u) | (group << 1u) | high;
+}
+
+uint4 PackRefittedEndpoints(uint4 seed, bool q192)
+{
+    uint4 result = seed & uint4(0x1ffffu, 0u, q192 ? 0xffffffffu : 0xfffffffeu, 0xffffffffu);
+    if (!q192)
+    {
+        [unroll] for (uint index = 0u; index < 6u; ++index)
+            AstcWriteBits128(result, 17u + 8u * index, 8u, g_AstcHdrWork[index].y);
+        return result;
+    }
+
+    [unroll] for (uint index = 0u; index < 6u; ++index)
+    {
+        uint decoded;
+        uint symbol = EncodeQ192Symbol(g_AstcHdrWork[index].y, decoded);
+        AstcSetBiseVal(index, symbol);
+    }
+    AstcEncodeBise(result, 17u, ASTC_QUANT_192, 6u);
+    return result;
+}
+
+uint3 ActiveStops(float3 color)
+{
+    int3 exponent = (int3)((asuint(color) >> 23u) & 255u) - 127;
+    return (uint3)clamp(4 - exponent, 0, 9);
+}
+
+float3 ExposureSquarePrefix(uint3 count)
+{
+    return (float3)((1u << count) - 1u) * (1.0 / 16.0);
+}
+
+#if defined(ASTC_HDR_LIGHTMAP_STABLE)
+// FP16 source LNS values have a common denominator of 15.
+int3 LightmapLnsNumerator(float3 color)
+{
+    uint3 bits = asuint(color);
+    int3 exponent = (int3)((bits >> 23u) & 255u) - 126;
+    int3 scaled = (int3)((bits & 0x7fffffu) >> 12u);
+    bool3 subnormal = exponent < -13;
+    scaled = subnormal ? (int3)(color * 33554432.0) : scaled;
+    int3 mantissa = min(min(20 * scaled, 15 * (scaled + 128)), 12 * (scaled + 512));
+    int3 baseCode = subnormal ? 0 : (exponent + 14) * (15 * 2048);
+    return color > (1.0 / 67108864.0) ? min(baseCode + mantissa + 15, 15 * 65535) : 0;
+}
+
+uint4 FitStableLightmapQ192(uint4 input, uint2 pos)
+{
+    float3 seedLow, seedHigh;
+    uint4 weights;
+    if (!DecodeTailIncumbent(input, seedLow, seedHigh, weights))
+        return input;
+    uint mode = (g_AstcHdrWork[1].w >> 7u) | ((g_AstcHdrWork[2].w >> 7u) << 1u) |
+        ((g_AstcHdrWork[3].w >> 7u) << 2u);
+    uint major = (g_AstcHdrWork[4].w >> 7u) | ((g_AstcHdrWork[5].w >> 7u) << 1u);
+    if (major >= 3u)
+        return input;
+
+    uint2 origin = pos * 4u;
+    int sumWeight = 0, sumWeightSquare = 0;
+    int3 sumLns = 0, sumWeightedLns = 0;
+    [loop] for (uint index = 0u; index < 16u; ++index)
+    {
+        int weight = (int)LocalWeight(weights, index);
+        int3 value = LightmapLnsNumerator(LoadColor(origin, index)) - 15 * (int3)seedLow;
+        sumWeight += weight;
+        sumWeightSquare += weight * weight;
+        sumLns += value;
+        sumWeightedLns += value * weight;
+    }
+    int determinant = 16 * sumWeightSquare - sumWeight * sumWeight;
+    if (determinant <= 0)
+        return input;
+
+    // Normalize before the dot products to keep cancellation small for narrow color lines.
+    precise float3 average = (float3)sumLns * (1.0 / 240.0);
+    precise float3 moment = (float3)sumWeightedLns * (1.0 / 15.0);
+    precise float3 slope = (moment - average * (float)sumWeight) * (1024.0 / (float)determinant);
+    precise float3 idealLow = seedLow + average - slope * ((float)sumWeight * (1.0 / 1024.0));
+    precise float3 idealHigh = idealLow + slope;
+    uint shift = (mode >> 1u) ^ 3u;
+    float step = (float)(16u << shift);
+    int3 roundedLow = (int3)round(idealLow / step);
+    int3 roundedHigh = (int3)round(idealHigh / step);
+
+    uint4 staged = input;
+    float3 bestLow = seedLow, bestHigh = seedHigh;
+    if (RefitEndpointFields(roundedLow, roundedHigh, major, mode, shift))
+    {
+        uint4 candidate = PackRefittedEndpoints(input, true);
+        if (any(candidate != input))
+        {
+            DecodeTailIncumbent(candidate, bestLow, bestHigh, weights);
+            precise float2 errors = 0.0;
+            [loop] for (uint index = 0u; index < 16u; ++index)
+            {
+                uint weight = LocalWeight(weights, index);
+                float3 source = LoadColor(origin, index);
+                errors.x += StopSse(source, DecodeTexel(seedLow, seedHigh, weight));
+                errors.y += StopSse(source, DecodeTexel(bestLow, bestHigh, weight));
+            }
+            if (errors.y < errors.x)
+                staged = candidate;
+            else
+            {
+                bestLow = seedLow;
+                bestHigh = seedHigh;
+            }
+        }
+    }
+
+    uint2 original = uint2(reversebits(staged.w), reversebits(staged.z));
+    uint2 packed = 0u;
+    float3 rootSlope = sqrt(DecodeLns((uint3)bestHigh)) - sqrt(DecodeLns((uint3)bestLow));
+    [loop] for (uint index = 0u; index < 16u; ++index)
+    {
+        uint offset = 4u * (index & 7u);
+        uint rank = (original[index >> 3u] >> offset) & 15u;
+        float3 source = LoadColor(origin, index);
+        float3 reference = sqrt(source);
+        float3 current = sqrt(DecodeTexel(bestLow, bestHigh, LocalWeight(weights, index)));
+        uint3 count = ActiveStops(source);
+        float3 importance = ExposureSquarePrefix(count);
+        float3 residual = reference - current;
+        float direction = dot(residual * importance, rootSlope);
+        uint adjacent = direction > 0.0 ? min(rank + 1u, 15u) : max(rank, 1u) - 1u;
+        float3 other = reference - sqrt(DecodeTexel(bestLow, bestHigh, AstcUnquantizePow2Weight(adjacent, 4u)));
+        if (dot(other * other, importance) < dot(residual * residual, importance))
+            rank = adjacent;
+        if (index < 8u)
+            packed.x |= rank << offset;
+        else
+            packed.y |= rank << offset;
+    }
+    staged.zw = uint2(reversebits(packed.y), reversebits(packed.x));
+    return staged;
+}
+#endif
+
+#if defined(ASTC_HDR_DIRECTIONAL_RANK_SCORE)
+uint4 RefitEnvironmentEndpoints(uint4 input, uint2 pos)
+{
+    uint footprint = input.x & 2047u;
+    bool q192 = footprint == 0x242u;
+    if (!q192 && (footprint != 0x251u && footprint != 0x233u && footprint != 0x3dfu))
+        return input;
+
+    float3 seedLow, seedHigh;
+    uint4 weights;
+    if (!DecodeTailIncumbent(input, seedLow, seedHigh, weights))
+        return input;
+    uint mode = (g_AstcHdrWork[1].w >> 7u) | ((g_AstcHdrWork[2].w >> 7u) << 1u) |
+        ((g_AstcHdrWork[3].w >> 7u) << 2u);
+    uint major = (g_AstcHdrWork[4].w >> 7u) | ((g_AstcHdrWork[5].w >> 7u) << 1u);
+    if (major >= 3u)
+        return input;
+
+    uint2 origin = 4u * pos;
+    float3 lhs = 0.0, rhs0 = 0.0, rhs1 = 0.0;
+    [loop] for (uint index = 0u; index < 16u; ++index)
+    {
+        float v = (float)LocalWeight(weights, index) * (1.0 / 64.0);
+        float u = 1.0 - v;
+        float3 lns = AstcHdr4RgbToLns(LoadColor(origin, index)) - seedLow;
+        lhs += float3(u * u, u * v, v * v);
+        rhs0 += u * lns;
+        rhs1 += v * lns;
+    }
+    float determinant = lhs.x * lhs.z - lhs.y * lhs.y;
+    if (determinant <= 1e-7)
+        return input;
+
+    uint shift = (mode >> 1u) ^ 3u;
+    float step = (float)(16u << shift);
+    float inv = rcp(determinant);
+    float3 idealLow = (lhs.z * rhs0 - lhs.y * rhs1) * inv + seedLow;
+    float3 idealHigh = (lhs.x * rhs1 - lhs.y * rhs0) * inv + seedLow;
+    float3 bestLow = round(idealLow / step) * step;
+    float3 bestHigh = round(idealHigh / step) * step;
+    if (!q192)
+    {
+        float3 floorLow = floor(idealLow / step) * step;
+        float3 floorHigh = floor(idealHigh / step) * step;
+        bestLow = floorLow;
+        bestHigh = floorHigh;
+        float3 bestError = FitError(bestLow - idealLow, bestHigh - idealHigh, lhs);
+        [unroll] for (uint index = 1u; index < 4u; ++index)
+        {
+            float3 lo = floorLow + (index >> 1u) * step;
+            float3 hi = floorHigh + (index & 1u) * step;
+            float3 e = FitError(lo - idealLow, hi - idealHigh, lhs);
+            bool3 better = e < bestError;
+            bestLow = lerp(bestLow, lo, float3(better));
+            bestHigh = lerp(bestHigh, hi, float3(better));
+            bestError = min(bestError, e);
+        }
+    }
+
+    uint4 staged = input;
+    bool representable = RefitEndpointFields((int3)(bestLow / step), (int3)(bestHigh / step),
+        major, mode, shift);
+    if (representable)
+    {
+        staged = PackRefittedEndpoints(input, q192);
+        // Q192 packing can shift fields. Score the actual reconstructed endpoints.
+        DecodeTailIncumbent(staged, bestLow, bestHigh, weights);
+    }
+
+    float2 errors = 0.0;
+    if (any(staged != input))
+    {
+        [unroll] for (uint probe = 0u; probe < 8u; ++probe)
+        {
+            uint index = probe * 2u + ((probe >> 1u) & 1u);
+            float3 src = LoadColor(origin, index);
+            uint w = LocalWeight(weights, index);
+            errors.x += StopSse(src, DecodeTexel(seedLow, seedHigh, w));
+            errors.y += StopSse(src, DecodeTexel(bestLow, bestHigh, w));
+        }
+        if (errors.y >= errors.x)
+            return input;
+    }
+    return staged;
+}
+
+uint EnvironmentHalfSpan(uint2 block)
+{
+    uint3 low = 0x7bffu, high = 0u;
+    uint2 endpoint = uint2(_AstcSrcWidth, _AstcSrcHeight) - 1u;
+    [unroll] for (uint corner = 0u; corner < 4u; ++corner)
+    {
+        uint2 texel = min(block * 4u + uint2(3u * (corner & 1u), 3u * (corner >> 1u)), endpoint);
+        float3 source = _AstcSourceTex.Load(int3(texel, _AstcMipLevel)).rgb;
+        uint3 code = f32tof16(source > 0.0 ? min(source, 65504.0) : 0.0);
+        low = min(low, code);
+        high = max(high, code);
+    }
+    uint3 span = high - low;
+    return max(span.r, max(span.g, span.b));
+}
+
+groupshared uint envVotes[8];
+
+bool ShouldRefitGroup(uint2 origin, uint lane)
+{
+    if (_HdrThoroughRouteArgs.Load(36u) == 0u)
+        return true;
+    if (lane < 8u)
+    {
+        uint row = lane >> 1u;
+        uint2 block = origin + uint2(1u + 2u * (row & 1u) + 4u * (lane & 1u), 1u + 2u * row);
+        bool valid = all(block < uint2(_AstcBlockCountX, _AstcBlockCountY));
+        envVotes[lane] = valid ? (uint)(EnvironmentHalfSpan(block) > 1088u) : 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint count = 0u;
+    [unroll] for (uint index = 0u; index < 8u; ++index)
+        count += envVotes[index];
+    return count >= 4u;
+}
+[numthreads(8, 8, 1)]
+void RefitThoroughEnvironmentFast(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
+{
+    bool inBounds = id.x < _AstcBlockCountX && id.y < _AstcBlockCountY;
+    bool refit = ShouldRefitGroup(id.xy & ~7u, lane);
+    if (!inBounds)
+        return;
+    uint4 seed = _AstcRefitInput.Load(int3(id.xy, 0));
+    _AstcDestTex[id.xy] = refit ? RefitEnvironmentEndpoints(seed, id.xy) : seed;
+}
+#endif
+
+#if defined(ASTC_HDR_LIGHTMAP_STABLE)
+[numthreads(8, 8, 1)]
+void RefitThoroughLightmapStable(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _AstcBlockCountX || id.y >= _AstcBlockCountY)
+        return;
+    uint4 seed = _AstcRefitInput.Load(int3(id.xy, 0));
+    _AstcDestTex[id.xy] = (seed.x & 0x1ffffu) == 0x16242u ?
+        FitStableLightmapQ192(seed, id.xy) : FitBlock(seed, id.xy);
+}
+#endif

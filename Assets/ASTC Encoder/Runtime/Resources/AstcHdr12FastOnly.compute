@@ -1,0 +1,499 @@
+#pragma only_renderers vulkan gles3
+#pragma use_dxc
+#pragma kernel Fast12Hdr_ResetQueues       F12HO_RESET=1
+#pragma kernel Fast12Hdr_Only_Main_Rgb     F12HO_MAIN=1
+#pragma kernel Fast12Hdr_Only_Main_Rgba    F12HO_MAIN=1 F12H_RGBA=1
+#pragma kernel Fast12Hdr_Only_Cem11_Rgb    F12HO_CEM11=1
+#pragma kernel Fast12Hdr_Only_Cem11_Rgba   F12HO_CEM11=1 F12H_RGBA=1
+
+#include "../Gpu/Shaders/AstcGpuTwelveHdrTile.hlsl"
+
+#if defined(F12HO_MAIN) || defined(F12HO_CEM11)
+float3 FloatToLnsQuadFast3_12(float3 c)
+{
+    float3 v = max(c, 3.0517578125e-5);
+    float3 e = (float3)asuint(v) * (1.0 / 8388608.0);
+    float3 f = frac(e);
+    return mad(e, 2048.0, mad(mad(-f, f, f), 540.0, -229372.0));
+}
+#endif
+
+#if defined(F12HO_RESET)
+RWByteAddressBuffer _AstcQueueA;
+groupshared uint gsVotes;
+
+[numthreads(8, 8, 1)]
+void Fast12Hdr_ResetQueues(uint3 tid : SV_GroupThreadID, uint groupIdx : SV_GroupIndex)
+{
+    if (groupIdx == 0u) gsVotes = 0u;
+    GroupMemoryBarrierWithGroupSync();
+
+    uint tx = (tid.x * _AstcBlockCountX) >> 3u;
+    uint ty = (tid.y * _AstcBlockCountY) >> 3u;
+    if (tx < _AstcBlockCountX && ty < _AstcBlockCountY)
+    {
+        uint2 origin = uint2(tx, ty) * 12u;
+        uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+        float3 r00 = _AstcSourceTex.Load(int3(min(origin, last), (int)_AstcMipLevel)).rgb;
+        float3 rBB = _AstcSourceTex.Load(int3(min(origin + uint2(11u, 11u), last), (int)_AstcMipLevel)).rgb;
+
+        int3 u00 = (int3)asuint(clamp(r00, 3.0517578125e-5, 65504.0));
+        int3 uBB = (int3)asuint(clamp(rBB, 3.0517578125e-5, 65504.0));
+        int3 du = abs(uBB - u00);
+        uint maxDu = (uint)max(du.r, max(du.g, du.b));
+        uint isTex = (maxDu > 3650000u) ? 1u : 0u;
+        float3 d3 = (float3)(uBB - u00) * (1.0 / 8388608.0);
+        float3 p3 = d3 - dot(d3, 1.0 / 3.0);
+        uint isChroma = (maxDu > 512000u && dot(p3, p3) > 0.20 * dot(d3, d3)) ? 1u : 0u;
+        uint addVal = isTex | (isChroma << 16u);
+        if (addVal != 0u) InterlockedAdd(gsVotes, addVal);
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+    if (groupIdx == 0u)
+    {
+        uint texVotes = gsVotes & 0xFFFFu;
+        uint chromaVotes = gsVotes >> 16u;
+        if (texVotes == 0u)
+        {
+            uint gx = (_AstcBlockCountX + 7u) >> 3u;
+            uint gy = (_AstcBlockCountY + 7u) >> 3u;
+            _AstcQueueA.Store4(0u, uint4(gx * gy, 1u, 1u, 0xFFFFFFFFu));
+            _AstcQueueA.Store(16u, 1u);
+        }
+        else if (texVotes >= 36u && chromaVotes <= 18u)
+        {
+            _AstcQueueA.Store4(0u, uint4(0u, 1u, 1u, 0u));
+            _AstcQueueA.Store(16u, 2u);
+        }
+        else
+        {
+            _AstcQueueA.Store4(0u, uint4(0u, 1u, 1u, 0u));
+            _AstcQueueA.Store(16u, 0u);
+        }
+    }
+}
+#endif
+
+#if defined(F12HO_MAIN)
+RWByteAddressBuffer _AstcQueueA;
+
+uint PackLns10_10_10_Flag_12(float3 c)
+{
+    uint r = min((uint)(clamp(c.r, 0.0, 65535.0) * (1023.0 / 65535.0) + 0.5), 1023u);
+    uint g = min((uint)(clamp(c.g, 0.0, 65535.0) * (1023.0 / 65535.0) + 0.5), 1023u);
+    uint b = min((uint)(clamp(c.b, 0.0, 65535.0) * (1023.0 / 65535.0) + 0.5), 1023u);
+    return r | (g << 10u) | (b << 20u) | 0x80000000u;
+}
+
+void EnqueueCem11Tile12(uint2 tile, uint p0, uint p1)
+{
+    uint slot;
+    _AstcQueueA.InterlockedAdd(12u, 1u, slot);
+    _AstcQueueA.Store3(32u + slot * 12u, uint3(tile.x | (tile.y << 16u), p0, p1));
+    if ((slot & 63u) == 0u)
+        _AstcQueueA.InterlockedMax(0u, (slot >> 6u) + 1u);
+}
+
+void Fast12Hdr_Only_Main_Impl(uint3 id)
+{
+    if (id.x >= _AstcBlockCountX || id.y >= _AstcBlockCountY) return;
+    uint imgMode = _AstcQueueA.Load(16u);
+    if (imgMode == 1u) return;
+
+    uint2 origin = id.xy * 12u;
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+
+    float3 cMinLum = 0.0, cMaxLum = 0.0;
+    float3 sumC = 0.0;
+    float minLum = 1e30, maxLum = -1.0;
+#if defined(F12H_RGBA)
+    float minA = 1.0;
+#endif
+    uint4 lumPk0 = 0u, lumPk1 = 0u, lumPk2 = 0u;
+
+    // 6x6 grid across 12x12 tile at exact MapGridCoord12H(g, 6) = {0, 2, 4, 7, 9, 11}
+    [loop] for (uint bi = 0u; bi < 3u; ++bi)
+    {
+        uint4 pk = 0u;
+        [unroll] for (uint r = 0u; r < 2u; ++r)
+        {
+            uint gy = bi * 2u + r;
+            uint sy = (0xB97420u >> (gy * 4u)) & 15u;
+            uint py = min(origin.y + sy, last.y);
+            uint tri0 = 0u, tri1 = 0u;
+            [unroll] for (uint t = 0u; t < 2u; ++t)
+            {
+                uint col0 = t * 3u;
+                uint tri = 0u;
+                [unroll] for (uint k = 0u; k < 3u; ++k)
+                {
+                    uint gx = col0 + k;
+                    uint sx = (0xB97420u >> (gx * 4u)) & 15u;
+                    uint px = min(origin.x + sx, last.x);
+                    float4 raw = _AstcSourceTex.Load(int3(px, py, (int)_AstcMipLevel));
+                    float3 lns = FloatToLnsQuadFast3_12(raw.rgb);
+                    float lum = lns.r + lns.g + lns.b;
+                    sumC += lns;
+                    if (lum < minLum) { minLum = lum; cMinLum = lns; }
+                    if (lum > maxLum) { maxLum = lum; cMaxLum = lns; }
+#if defined(F12H_RGBA)
+                    minA = min(minA, raw.a);
+#endif
+                    uint lq = (uint)(lum * (1023.0 / 196608.0) + 0.5);
+                    tri |= lq << (k * 10u);
+                }
+                if (t == 0u) tri0 = tri; else tri1 = tri;
+            }
+            if (r == 0u) { pk.x = tri0; pk.y = tri1; } else { pk.z = tri0; pk.w = tri1; }
+        }
+        if (bi == 0u) lumPk0 = pk; else if (bi == 1u) lumPk1 = pk; else lumPk2 = pk;
+    }
+
+    float3 lumDir = cMaxLum - cMinLum;
+    float3 lumPerp = lumDir - dot(lumDir, 1.0 / 3.0);
+#if defined(F12H_RGBA)
+    uint useCem7 = (minA >= 0.999 && ((maxLum - minLum) <= 600.0 || dot(lumPerp, lumPerp) <= 0.30 * dot(lumDir, lumDir))) ? 1u : 0u;
+    if (useCem7 == 0u && minA >= 0.999 && imgMode == 2u) useCem7 = 1u;
+#else
+    uint useCem7 = (((maxLum - minLum) <= 600.0 || dot(lumPerp, lumPerp) <= 0.30 * dot(lumDir, lumDir))) ? 1u : 0u;
+    if (useCem7 == 0u && imgMode == 2u) useCem7 = 1u;
+#endif
+    if (useCem7 != 0u)
+    {
+        uint minLq = min((uint)(minLum * (1023.0 / 196608.0) + 0.5), 1023u);
+        uint maxLq = min((uint)(maxLum * (1023.0 / 196608.0) + 0.5), 1023u);
+        float fMinLq = (float)minLq;
+        float invSpanLq = (maxLq > minLq) ? (4.0 / (float)(maxLq - minLq)) : 0.0;
+        float biasLq = 0.5 - fMinLq * invSpanLq;
+
+        uint4 ws = 0u;
+        uint iT = 0u, iTT = 0u;
+        float fTLq = 0.0;
+
+        [loop] for (uint bi2 = 0u; bi2 < 3u; ++bi2)
+        {
+            uint4 pk = (bi2 == 0u) ? lumPk0 : ((bi2 == 1u) ? lumPk1 : lumPk2);
+            uint w28 = 0u;
+            [unroll] for (uint q = 0u; q < 4u; ++q)
+            {
+                uint tri = (q == 0u) ? pk.x : ((q == 1u) ? pk.y : ((q == 2u) ? pk.z : pk.w));
+                uint l0 = tri & 1023u;
+                uint l1 = (tri >> 10u) & 1023u;
+                uint l2 = (tri >> 20u) & 1023u;
+                uint rk0 = (uint)clamp(mad((float)l0, invSpanLq, biasLq), 0.0, 4.0);
+                uint rk1 = (uint)clamp(mad((float)l1, invSpanLq, biasLq), 0.0, 4.0);
+                uint rk2 = (uint)clamp(mad((float)l2, invSpanLq, biasLq), 0.0, 4.0);
+                iT  += rk0 + rk1 + rk2;
+                iTT += rk0 * rk0 + rk1 * rk1 + rk2 * rk2;
+                fTLq += (float)l0 * (float)rk0 + (float)l1 * (float)rk1 + (float)l2 * (float)rk2;
+                w28 |= AstcPack3Quints(rk0, rk1, rk2) << (q * 7u);
+            }
+            AstcWriteBits128(ws, bi2 * 28u, 28u, w28);
+        }
+
+        float sT = (float)iT * 0.25;
+        float sTT = (float)iTT * 0.0625;
+        float s01 = sT - sTT;
+        float s00 = 36.0 - sT - s01;
+        float sU = s00 + s01;
+        float meanU = sU * (1.0 / 36.0);
+        float3 meanC = sumC * (1.0 / 36.0);
+        float meanLum = meanC.r + meanC.g + meanC.b;
+        float sTLum = fTLq * (0.25 * (196608.0 / 1023.0));
+        float covUC = sT * meanLum - sTLum;
+        float varU = 3.0 * max(s00 - sU * meanU, 0.0);
+
+        float3 ref0, ref1;
+        if (varU > 1e-4 && covUC < 0.0)
+        {
+            float sc = -covUC / varU;
+            float3 c1 = meanC + meanU * sc;
+            float3 c0 = c1 - sc;
+            ref1 = clamp(c1, 0.0, 65535.0);
+            ref0 = clamp(c0, 0.0, 65535.0);
+        }
+        else
+        {
+            ref0 = min(cMinLum, cMaxLum);
+            ref1 = max(cMinLum, cMaxLum);
+        }
+
+        uint4 qc; uint flip;
+        EncodeHdrCem7_Q96_CodeOnly_12(ref0, ref1, qc, flip);
+        _AstcDestTex[id.xy] = Finalize1P_HdrCem7_Q96_12(0x118u, qc, ws);
+    }
+    else
+    {
+        EnqueueCem11Tile12(id.xy, PackLns10_10_10_Flag_12(cMinLum), PackLns10_10_10_Flag_12(cMaxLum));
+    }
+}
+
+#if defined(F12H_RGBA)
+[numthreads(8, 8, 1)]
+void Fast12Hdr_Only_Main_Rgba(uint3 id : SV_DispatchThreadID) { Fast12Hdr_Only_Main_Impl(id); }
+#else
+[numthreads(8, 8, 1)]
+void Fast12Hdr_Only_Main_Rgb(uint3 id : SV_DispatchThreadID)  { Fast12Hdr_Only_Main_Impl(id); }
+#endif
+#endif
+
+#if defined(F12HO_CEM11)
+ByteAddressBuffer _AstcQueueRead;
+
+float3 UnpackLns10_10_10_12(uint p)
+{
+    return float3((float)(p & 1023u), (float)((p >> 10u) & 1023u), (float)((p >> 20u) & 1023u)) * (65535.0 / 1023.0);
+}
+
+void Fast12Hdr_Only_Cem11_Impl(uint3 id)
+{
+    uint2 tile;
+    uint isSmoothTile;
+    uint3 item = 0u;
+    uint qCount = _AstcQueueRead.Load(12u);
+    if (qCount == 0xFFFFFFFFu)
+    {
+        uint gx = (_AstcBlockCountX + 7u) >> 3u;
+        uint wg = id.x >> 6u;
+        uint wy = wg / gx;
+        uint wx = wg - wy * gx;
+        uint li = id.x & 63u;
+        tile = uint2(wx * 8u + (li & 7u), wy * 8u + (li >> 3u));
+        if (tile.x >= _AstcBlockCountX || tile.y >= _AstcBlockCountY) return;
+        isSmoothTile = 1u;
+    }
+    else
+    {
+        if (id.x >= qCount) return;
+        item = _AstcQueueRead.Load3(32u + id.x * 12u);
+        tile = uint2(item.x & 0xFFFFu, item.x >> 16u);
+        isSmoothTile = 0u;
+    }
+
+    uint2 origin = tile * 12u;
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+
+    float3 e0, e1;
+    uint2 pr2 = 0u;
+    uint iT = 0u, iTT = 0u;
+    float3 sC = 0.0, sTC = 0.0;
+    uint bm, wsMaskY;
+    float nSamples, invMaxW;
+#if defined(F12H_RGBA)
+    float3 minL = float3(65535.0, 65535.0, 65535.0);
+    float3 maxL = 0.0;
+    float minA = 1.0, maxA = 0.0;
+#endif
+
+    if (isSmoothTile != 0u)
+    {
+        float4 r00 = _AstcSourceTex.Load(int3(min(origin, last), (int)_AstcMipLevel));
+        float4 rB0 = _AstcSourceTex.Load(int3(min(origin + uint2(11u, 0u), last), (int)_AstcMipLevel));
+        float4 r0B = _AstcSourceTex.Load(int3(min(origin + uint2(0u, 11u), last), (int)_AstcMipLevel));
+        float4 rBB = _AstcSourceTex.Load(int3(min(origin + uint2(11u, 11u), last), (int)_AstcMipLevel));
+
+        float3 l00 = FloatToLns3_12(r00.rgb);
+        float3 lB0 = FloatToLns3_12(rB0.rgb);
+        float3 l0B = FloatToLns3_12(r0B.rgb);
+        float3 lBB = FloatToLns3_12(rBB.rgb);
+
+        float y00 = l00.r + l00.g + l00.b;
+        float yB0 = lB0.r + lB0.g + lB0.b;
+        float y0B = l0B.r + l0B.g + l0B.b;
+        float yBB = lBB.r + lBB.g + lBB.b;
+
+        uint is42 = ((abs(yB0 - y00) + abs(yBB - y0B)) >= (abs(y0B - y00) + abs(yBB - yB0))) ? 1u : 0u;
+
+        float3 cMin = min(min(l00, lB0), min(l0B, lBB));
+        float3 cMax = max(max(l00, lB0), max(l0B, lBB));
+#if defined(F12H_RGBA)
+        minL = cMin; maxL = cMax;
+        minA = min(min(r00.a, rB0.a), min(r0B.a, rBB.a));
+        maxA = max(max(r00.a, rB0.a), max(r0B.a, rBB.a));
+#else
+        float3 cSpan = cMax - cMin;
+        if (max(cSpan.r, max(cSpan.g, cSpan.b)) < 8.0)
+        {
+            float3 avgLin = max(r00.rgb, 0.0);
+            _AstcDestTex[tile] = AstcEncodeVoidExtentHDR(uint4(
+                FloatToHalfU16_12(avgLin.r), FloatToHalfU16_12(avgLin.g), FloatToHalfU16_12(avgLin.b), 0x3C00u));
+            return;
+        }
+#endif
+
+        float3 dB0 = lB0 - l00; float dlB0 = yB0 - y00;
+        float3 d0B = l0B - l00; float dl0B = y0B - y00;
+        float3 dBB = lBB - l00; float dlBB = yBB - y00;
+        float3 corr = (dB0 * dlB0 + d0B * dl0B + dBB * dlBB) - (dB0 + d0B + dBB) * ((dlB0 + dl0B + dlBB) * 0.25);
+
+        e0 = float3(corr.r < 0.0 ? cMax.r : cMin.r, corr.g < 0.0 ? cMax.g : cMin.g, corr.b < 0.0 ? cMax.b : cMin.b);
+        e1 = float3(corr.r < 0.0 ? cMin.r : cMax.r, corr.g < 0.0 ? cMin.g : cMax.g, corr.b < 0.0 ? cMin.b : cMax.b);
+
+        float3 dir = e1 - e0;
+        float dd = dot(dir, dir);
+        float3 dirW = (dd > 1.0) ? (dir * (64.0 / dd)) : float3(0.0, 0.0, 0.0);
+
+        float3 dc = l00 - e0;
+        float w = clamp(dot(dc, dirW), 0.0, 64.0);
+        uint rk = (w < 32.0) ? min((uint)((w + 1.0) * 0.5), 15u) : min((uint)(w * 0.5), 31u);
+        StoreBits2H12(pr2, 0u, rk);
+        iT += rk; iTT += rk * rk; sC += dc; sTC += dc * (float)rk;
+
+        dc = lB0 - e0;
+        w = clamp(dot(dc, dirW), 0.0, 64.0);
+        rk = (w < 32.0) ? min((uint)((w + 1.0) * 0.5), 15u) : min((uint)(w * 0.5), 31u);
+        StoreBits2H12(pr2, ((is42 != 0u) ? 3u : 1u) * 5u, rk);
+        iT += rk; iTT += rk * rk; sC += dc; sTC += dc * (float)rk;
+
+        dc = l0B - e0;
+        w = clamp(dot(dc, dirW), 0.0, 64.0);
+        rk = (w < 32.0) ? min((uint)((w + 1.0) * 0.5), 15u) : min((uint)(w * 0.5), 31u);
+        StoreBits2H12(pr2, ((is42 != 0u) ? 4u : 6u) * 5u, rk);
+        iT += rk; iTT += rk * rk; sC += dc; sTC += dc * (float)rk;
+
+        dc = lBB - e0;
+        w = clamp(dot(dc, dirW), 0.0, 64.0);
+        rk = (w < 32.0) ? min((uint)((w + 1.0) * 0.5), 15u) : min((uint)(w * 0.5), 31u);
+        StoreBits2H12(pr2, 35u, rk);
+        iT += rk; iTT += rk * rk; sC += dc; sTC += dc * (float)rk;
+
+        [unroll] for (uint si = 0u; si < 4u; ++si)
+        {
+            uint ox = (is42 != 0u) ? (((si & 1u) != 0u) ? 7u : 4u) : (((si & 1u) != 0u) ? 11u : 0u);
+            uint oy = (is42 != 0u) ? (((si & 2u) != 0u) ? 11u : 0u) : (((si & 2u) != 0u) ? 7u : 4u);
+            uint wIdx = (is42 != 0u) ? (1u + (si & 1u) + ((si & 2u) << 1u)) : (2u + si);
+            float4 rs = _AstcSourceTex.Load(int3(min(origin + uint2(ox, oy), last), (int)_AstcMipLevel));
+            float3 ls = FloatToLns3_12(rs.rgb);
+#if defined(F12H_RGBA)
+            minA = min(minA, rs.a);
+            maxA = max(maxA, rs.a);
+            minL = min(minL, ls);
+            maxL = max(maxL, ls);
+#endif
+            float3 dcs = ls - e0;
+            float ws = clamp(dot(dcs, dirW), 0.0, 64.0);
+            uint rks = (ws < 32.0) ? min((uint)((ws + 1.0) * 0.5), 15u) : min((uint)(ws * 0.5), 31u);
+            StoreBits2H12(pr2, wIdx * 5u, rks);
+            iT += rks; iTT += rks * rks; sC += dcs; sTC += dcs * (float)rks;
+        }
+
+#if defined(F12H_RGBA)
+        float3 span = maxL - minL;
+        if (max(span.r, max(span.g, span.b)) < 8.0 && minA >= 0.999)
+        {
+            float3 avgLin = max(r00.rgb, 0.0);
+            _AstcDestTex[tile] = AstcEncodeVoidExtentHDR(uint4(
+                FloatToHalfU16_12(avgLin.r), FloatToHalfU16_12(avgLin.g), FloatToHalfU16_12(avgLin.b), 0x3C00u));
+            return;
+        }
+#endif
+        bm = (is42 != 0u) ? 0x213u : 0x35fu;
+        wsMaskY = 0xFFu;
+        nSamples = 8.0;
+        invMaxW = 1.0 / 31.0;
+    }
+    else
+    {
+        e0 = UnpackLns10_10_10_12(item.y);
+        e1 = UnpackLns10_10_10_12(item.z);
+        float3 dir = e1 - e0;
+        float dd = dot(dir, dir);
+        float3 dirW = (dd > 1.0) ? (dir * (64.0 / dd)) : float3(0.0, 0.0, 0.0);
+
+        uint px0 = min(origin.x, last.x);
+        uint px1 = min(origin.x + 4u, last.x);
+        uint px2 = min(origin.x + 7u, last.x);
+        uint px3 = min(origin.x + 11u, last.x);
+
+        [loop] for (uint yi = 0u; yi < 4u; ++yi)
+        {
+            uint sy = (0xB740u >> (yi * 4u)) & 15u;
+            uint py = min(origin.y + sy, last.y);
+            uint row12 = 0u;
+            [unroll] for (uint xi = 0u; xi < 4u; ++xi)
+            {
+                uint px = (xi == 0u) ? px0 : ((xi == 1u) ? px1 : ((xi == 2u) ? px2 : px3));
+                float4 raw = _AstcSourceTex.Load(int3(px, py, (int)_AstcMipLevel));
+                float3 lns = FloatToLnsQuadFast3_12(raw.rgb);
+#if defined(F12H_RGBA)
+                minL = min(minL, lns);
+                maxL = max(maxL, lns);
+                minA = min(minA, raw.a);
+                maxA = max(maxA, raw.a);
+#endif
+                float3 dc = lns - e0;
+                float w = clamp(dot(dc, dirW), 0.0, 64.0);
+                uint rk = (w < 32.0)
+                    ? min((uint)((w + 4.5) * (1.0 / 9.0)), 3u)
+                    : min((uint)((w + 3.5) * (1.0 / 9.0)), 7u);
+                row12 |= rk << (xi * 3u);
+                iT  += rk;
+                iTT += rk * rk;
+                sC  += dc;
+                sTC += dc * (float)rk;
+            }
+            if (yi == 0u)      pr2.x |= row12;
+            else if (yi == 1u) pr2.x |= row12 << 12u;
+            else if (yi == 2u) { pr2.x |= row12 << 24u; pr2.y |= row12 >> 8u; }
+            else               pr2.y |= row12 << 4u;
+        }
+
+        bm = 0x053u;
+        wsMaskY = 0xFFFFu;
+        nSamples = 16.0;
+        invMaxW = 1.0 / 7.0;
+    }
+
+#if defined(F12H_RGBA)
+    if (minA < 0.999)
+    {
+        uint4 v03, v47; float4 u0, u1; uint flip;
+        EncodeHdrCem14_8Bit_12(minL, maxL, minA * 255.0, maxA * 255.0, v03, v47, u0, u1, flip);
+        float4 d = u1 - u0; d.rgb *= (1.0 / 256.0);
+        float dd4 = dot(d, d);
+        float invDd = (dd4 > 1e-4) ? (64.0 / dd4) : 0.0;
+        uint4 pr = 0u;
+        [loop] for (uint gyi = 0u; gyi < 4u; ++gyi)
+        {
+            uint sy = (0xB740u >> (gyi * 4u)) & 15u;
+            uint py = min(origin.y + sy, last.y);
+            [unroll] for (uint gxi = 0u; gxi < 4u; ++gxi)
+            {
+                uint sx = (0xB740u >> (gxi * 4u)) & 15u;
+                uint px = min(origin.x + sx, last.x);
+                float4 rw = _AstcSourceTex.Load(int3(px, py, (int)_AstcMipLevel));
+                float4 df = float4(FloatToLns3_12(rw.rgb), rw.a * 255.0) - u0;
+                df.rgb *= (1.0 / 256.0);
+                StoreBits4H12(pr, (gyi * 4u + gxi) * 2u, FastQuantH12(clamp(dot(df, d) * invDd, 0.0, 64.0), ASTC_QUANT_4));
+            }
+        }
+        _AstcDestTex[tile] = Finalize1P_HdrCem14_12(0x042u, v03, v47, PackW_Pow2_H12(pr, 2u, 16u, flip));
+        return;
+    }
+#endif
+
+    float sT  = (float)iT * invMaxW;
+    float sTT = (float)iTT * (invMaxW * invMaxW);
+    float s01 = sT - sTT;
+    float s00 = nSamples - sT - s01;
+    float s11 = sTT;
+    float3 r1 = sTC * (invMaxW * (1.0 / 16.0));
+    float3 r0 = sC * (1.0 / 16.0) - r1;
+
+    float3 ref0, ref1;
+    SolveUnconstrainedLsH12(e0, float3(s00, s00, s00), float3(s01, s01, s01), float3(s11, s11, s11), r0, r1, e0, e1, ref0, ref1);
+    uint4 v03; uint2 v45; uint flip;
+    EncodeHdrCem11_CodeOnly_Fast12(ref0, ref1, v03, v45, flip);
+    uint4 ws = uint4((flip != 0u) ? ~pr2.x : pr2.x, ((flip != 0u) ? ~pr2.y : pr2.y) & wsMaskY, 0u, 0u);
+    _AstcDestTex[tile] = Finalize1P_HdrCem11_12(bm, v03, v45, ws);
+}
+
+#if defined(F12H_RGBA)
+[numthreads(64, 1, 1)]
+void Fast12Hdr_Only_Cem11_Rgba(uint3 id : SV_DispatchThreadID) { Fast12Hdr_Only_Cem11_Impl(id); }
+#else
+[numthreads(64, 1, 1)]
+void Fast12Hdr_Only_Cem11_Rgb(uint3 id : SV_DispatchThreadID)  { Fast12Hdr_Only_Cem11_Impl(id); }
+#endif
+#endif

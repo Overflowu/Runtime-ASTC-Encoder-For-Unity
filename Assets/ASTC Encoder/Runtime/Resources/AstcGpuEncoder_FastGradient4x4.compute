@@ -1,0 +1,1026 @@
+#pragma only_renderers vulkan gles3
+#pragma use_dxc
+#pragma kernel ClassifyFastGradient ASTC_FAST_GRADIENT_SELECT
+#pragma kernel ClassifyFastGradientIndirect ASTC_FAST_GRADIENT_SELECT ASTC_FAST_GRADIENT_INDIRECT
+#pragma kernel ClassifyFastGradientAdaptive ASTC_FAST_GRADIENT_SELECT ASTC_FAST_GRADIENT_INDIRECT ASTC_FAST_ALPHA_ADAPTIVE
+#pragma kernel EncodeFastUiBinary ASTC_FAST_UI_BINARY ASTC_FAST_GRADIENT_INDIRECT ASTC_FIT_ALWAYS_SRGB ASTC_FIT_HELPERS_ONLY
+#pragma kernel EncodeFastAlphaAxis ASTC_ALPHA_FAST_AXIS ASTC_FAST_GRADIENT_INDIRECT ASTC_FIT_ALWAYS_SRGB ASTC_FIT_HELPERS_ONLY
+#pragma kernel EncodeFastAlphaQ6 ASTC_ALPHA_FAST_Q6 ASTC_FAST_GRADIENT_INDIRECT ASTC_FIT_ALWAYS_SRGB ASTC_FIT_HELPERS_ONLY
+#pragma kernel ResolveFastAlphaAxis ASTC_ALPHA_FAST_AXIS_FINISH
+#pragma kernel ResolveFastAlphaAxisSrgb ASTC_ALPHA_FAST_AXIS_FINISH ASTC_FIT_ALWAYS_SRGB
+#pragma kernel ClassifyFastAlphaTexture ASTC_FAST_GRADIENT_SELECT ASTC_FAST_ALPHA_ADAPTIVE
+#pragma kernel EncodeFastAlphaTexture ASTC_ALPHA_FAST_TEXTURE
+#pragma kernel EncodeFastAlphaTextureSrgb ASTC_ALPHA_FAST_TEXTURE ASTC_FIT_ALWAYS_SRGB
+#pragma kernel EncodeFastAlphaTextureStrip ASTC_ALPHA_FAST_TEXTURE ASTC_FIT_STRIP
+#pragma kernel EncodeFastAlphaTextureStripSrgb ASTC_ALPHA_FAST_TEXTURE ASTC_FIT_STRIP ASTC_FIT_ALWAYS_SRGB
+#pragma kernel EncodeFastNatural ASTC_NATURAL_FAST ASTC_FAST_GRADIENT_INDIRECT ASTC_FIT_ALWAYS_SRGB ASTC_FIT_HELPERS_ONLY
+#pragma kernel EncodeFastNaturalTexture ASTC_NATURAL_FAST ASTC_NATURAL_FAST_TEXTURE ASTC_FIT_ALWAYS_SRGB
+#pragma kernel EncodeFastNaturalStrip ASTC_NATURAL_FAST ASTC_NATURAL_FAST_TEXTURE ASTC_FIT_STRIP ASTC_FIT_ALWAYS_SRGB
+#pragma kernel ResetFastGradientWork ASTC_FAST_GRADIENT_SELECT
+#pragma kernel EncodeFastGradient ASTC_FAST_GRADIENT_ENCODE ASTC_FIT_ALWAYS_SRGB
+#pragma kernel EncodeFastGradientIndirect ASTC_FAST_GRADIENT_ENCODE ASTC_FAST_GRADIENT_INDIRECT ASTC_FIT_ALWAYS_SRGB ASTC_FIT_HELPERS_ONLY
+#pragma kernel EncodeFastGradientStrip ASTC_FAST_GRADIENT_ENCODE ASTC_FIT_ALWAYS_SRGB ASTC_FIT_STRIP
+#pragma kernel ResolveFastGradient
+#pragma kernel ResolveFastGradientSrgb ASTC_FIT_ALWAYS_SRGB
+#pragma kernel ResolveFastGradientIndirect ASTC_FAST_GRADIENT_INDIRECT ASTC_FAST_INDIRECT_RESOLVE ASTC_FIT_SINGLE_PASS_SRGB
+#pragma kernel ResolveFastGradientIndirectSrgb ASTC_FAST_GRADIENT_INDIRECT ASTC_FAST_INDIRECT_RESOLVE ASTC_FIT_ALWAYS_SRGB ASTC_FIT_SINGLE_PASS_SRGB
+#pragma kernel ResolveFastGradientStrip ASTC_FIT_STRIP
+#pragma kernel ResolveFastGradientStripSrgb ASTC_FIT_STRIP ASTC_FIT_ALWAYS_SRGB
+
+#define BLOCK_X 4
+#define BLOCK_Y 4
+#define ASTC_FIT_SRGB_SOURCE
+Texture2D<float4> _AstcSourceTex;
+SamplerState sampler_AstcSourceTex;
+RWTexture2D<uint4> _AstcDestTex;
+uint _AstcSrcWidth, _AstcSrcHeight, _AstcMipLevel;
+uint _AstcBlockCountX, _AstcBlockCountY, _AstcMode, _AstcIsSRGB;
+uint _AstcSrcYOffset;
+
+static const uint k_FastRouteStock = 0u;
+static const uint k_FastRouteGradient = 1u;
+static const uint k_FastRouteAlphaAxis = 2u;
+static const uint k_FastRouteAlphaScalar = 3u;
+static const uint k_FastRouteNatural = 4u;
+
+#if defined(ASTC_FAST_GRADIENT_SELECT)
+#if defined(ASTC_FAST_GRADIENT_INDIRECT)
+RWByteAddressBuffer _FastGradientRoutes;
+RWByteAddressBuffer _FastGradientFallback;
+#else
+RWTexture2D<uint> _GradientGateWrite;
+#endif
+uint3 SrgbBytes(float3 color)
+{
+    float3 r = sqrt(sqrt(max(color, 0.0)));
+    float3 nl = (((20.751915 * r - 85.588181) * r + 286.319427) * r + 49.999340) * r - 16.473646;
+    float3 rgb = floor((color <= 0.0031308 ? color * 3294.6 : nl) + 0.5);
+    return (uint3)min(rgb, 255.0);
+}
+
+groupshared uint counts[64];
+#if defined(ASTC_FAST_ALPHA_ADAPTIVE)
+uint _AstcEnableNaturalFast;
+groupshared uint naturalCounts[64];
+
+bool IsDetailedNaturalBlock(float4 samples[16], float3 low, float3 high)
+{
+    float3 range = high - low;
+    float span = max(range.r, max(range.g, range.b));
+    if (span < 0.04)
+        return false;
+
+    float3 curvature = 0.0;
+    [unroll] for (uint i = 0u; i < 2u; ++i)
+    {
+        uint row = 12u * i;
+        uint column = 3u * i;
+        curvature = max(curvature, abs(samples[row].rgb - 2.0 * samples[row + 1u].rgb + samples[row + 2u].rgb));
+        curvature = max(curvature, abs(samples[row + 1u].rgb - 2.0 * samples[row + 2u].rgb + samples[row + 3u].rgb));
+        curvature = max(curvature, abs(samples[column].rgb - 2.0 * samples[column + 4u].rgb + samples[column + 8u].rgb));
+        curvature = max(curvature, abs(samples[column + 4u].rgb - 2.0 * samples[column + 8u].rgb + samples[column + 12u].rgb));
+    }
+    if (max(curvature.r, max(curvature.g, curvature.b)) <= 0.28 * span)
+        return false;
+
+    return true;
+}
+#endif
+
+[numthreads(8,8,1)]
+#if defined(ASTC_FAST_GRADIENT_INDIRECT)
+#if defined(ASTC_FAST_ALPHA_ADAPTIVE)
+void ClassifyFastGradientAdaptive(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
+#else
+void ClassifyFastGradientIndirect(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
+#endif
+#else
+#if defined(ASTC_FAST_ALPHA_ADAPTIVE)
+void ClassifyFastAlphaTexture(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
+#else
+void ClassifyFastGradient(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
+#endif
+#endif
+{
+    uint2 block = ((2u * id.xy + 1u) * uint2(_AstcBlockCountX, _AstcBlockCountY)) >> 4u;
+    float4 samples[16];
+    float4 low = 1.0, high = 0.0;
+#if defined(ASTC_FAST_GRADIENT_INDIRECT)
+    float2 invSize = rcp(float2(_AstcSrcWidth, _AstcSrcHeight));
+    float2 uv00 = float2(block * 4u + 1u) * invSize;
+    float2 uv01 = uv00 + float2(2.0 * invSize.x, 0.0);
+    float2 uv10 = uv00 + float2(0.0, 2.0 * invSize.y);
+    float2 uv11 = uv00 + 2.0 * invSize;
+
+    float4 r00 = _AstcSourceTex.GatherRed(sampler_AstcSourceTex, uv00);
+    float4 r01 = _AstcSourceTex.GatherRed(sampler_AstcSourceTex, uv01);
+    float4 r10 = _AstcSourceTex.GatherRed(sampler_AstcSourceTex, uv10);
+    float4 r11 = _AstcSourceTex.GatherRed(sampler_AstcSourceTex, uv11);
+    float4 g00 = _AstcSourceTex.GatherGreen(sampler_AstcSourceTex, uv00);
+    float4 g01 = _AstcSourceTex.GatherGreen(sampler_AstcSourceTex, uv01);
+    float4 g10 = _AstcSourceTex.GatherGreen(sampler_AstcSourceTex, uv10);
+    float4 g11 = _AstcSourceTex.GatherGreen(sampler_AstcSourceTex, uv11);
+    float4 b00 = _AstcSourceTex.GatherBlue(sampler_AstcSourceTex, uv00);
+    float4 b01 = _AstcSourceTex.GatherBlue(sampler_AstcSourceTex, uv01);
+    float4 b10 = _AstcSourceTex.GatherBlue(sampler_AstcSourceTex, uv10);
+    float4 b11 = _AstcSourceTex.GatherBlue(sampler_AstcSourceTex, uv11);
+    float4 a00 = _AstcSourceTex.GatherAlpha(sampler_AstcSourceTex, uv00);
+    float4 a01 = _AstcSourceTex.GatherAlpha(sampler_AstcSourceTex, uv01);
+    float4 a10 = _AstcSourceTex.GatherAlpha(sampler_AstcSourceTex, uv10);
+    float4 a11 = _AstcSourceTex.GatherAlpha(sampler_AstcSourceTex, uv11);
+
+    float4 mnR = min(min(r00, r01), min(r10, r11)), mxR = max(max(r00, r01), max(r10, r11));
+    float4 mnG = min(min(g00, g01), min(g10, g11)), mxG = max(max(g00, g01), max(g10, g11));
+    float4 mnB = min(min(b00, b01), min(b10, b11)), mxB = max(max(b00, b01), max(b10, b11));
+    float4 mnA = min(min(a00, a01), min(a10, a11)), mxA = max(max(a00, a01), max(a10, a11));
+    low = float4(min(min(mnR.x, mnR.y), min(mnR.z, mnR.w)),
+                 min(min(mnG.x, mnG.y), min(mnG.z, mnG.w)),
+                 min(min(mnB.x, mnB.y), min(mnB.z, mnB.w)),
+                 min(min(mnA.x, mnA.y), min(mnA.z, mnA.w)));
+    high = float4(max(max(mxR.x, mxR.y), max(mxR.z, mxR.w)),
+                  max(max(mxG.x, mxG.y), max(mxG.z, mxG.w)),
+                  max(max(mxB.x, mxB.y), max(mxB.z, mxB.w)),
+                  max(max(mxA.x, mxA.y), max(mxA.z, mxA.w)));
+#else
+    [unroll] for (uint i = 0u; i < 16u; ++i)
+    {
+        float4 value = _AstcSourceTex.Load(int3(4u * block + uint2(i & 3u, i >> 2u), _AstcMipLevel));
+        samples[i] = value;
+        low = min(low, value);
+        high = max(high, value);
+    }
+#endif
+    uint hit = 0u;
+#if defined(ASTC_FAST_ALPHA_ADAPTIVE)
+    bool opaque = low.a == 1.0;
+    uint naturalEntry = ((uint)opaque << 8u);
+#endif
+    [branch] if (all(low == high))
+    {
+        hit = (low.a == 1.0) ? 1u : 0u;
+#if defined(ASTC_FAST_ALPHA_ADAPTIVE)
+        naturalEntry |= (1u << 16u);
+#endif
+    }
+    else
+    {
+#if defined(ASTC_FAST_GRADIENT_INDIRECT)
+        samples[0]  = float4(r00.w, g00.w, b00.w, a00.w);
+        samples[1]  = float4(r00.z, g00.z, b00.z, a00.z);
+        samples[2]  = float4(r01.w, g01.w, b01.w, a01.w);
+        samples[3]  = float4(r01.z, g01.z, b01.z, a01.z);
+        samples[4]  = float4(r00.x, g00.x, b00.x, a00.x);
+        samples[5]  = float4(r00.y, g00.y, b00.y, a00.y);
+        samples[6]  = float4(r01.x, g01.x, b01.x, a01.x);
+        samples[7]  = float4(r01.y, g01.y, b01.y, a01.y);
+        samples[8]  = float4(r10.w, g10.w, b10.w, a10.w);
+        samples[9]  = float4(r10.z, g10.z, b10.z, a10.z);
+        samples[10] = float4(r11.w, g11.w, b11.w, a11.w);
+        samples[11] = float4(r11.z, g11.z, b11.z, a11.z);
+        samples[12] = float4(r10.x, g10.x, b10.x, a10.x);
+        samples[13] = float4(r10.y, g10.y, b10.y, a10.y);
+        samples[14] = float4(r11.x, g11.x, b11.x, a11.x);
+        samples[15] = float4(r11.y, g11.y, b11.y, a11.y);
+#endif
+#if defined(ASTC_FAST_GRADIENT_INDIRECT) && !defined(SHADER_API_GLES3)
+        uint3 rgbRange = 255u;
+        [branch] if (all(high.rgb - low.rgb <= 0.027))
+            rgbRange = SrgbBytes(high.rgb) - SrgbBytes(low.rgb);
+        float4 first4 = samples[0];
+        float4 second4 = float4(first4.r == low.r ? high.r : low.r,
+                                first4.g == low.g ? high.g : low.g,
+                                first4.b == low.b ? high.b : low.b,
+                                first4.a == low.a ? high.a : low.a);
+        bool constOrBinary = true;
+        [unroll] for (uint j = 1u; j < 16u; ++j)
+            constOrBinary = constOrBinary && (all(samples[j] == first4) || all(samples[j] == second4));
+        if (low.a == 1.0 && all(high.rgb - low.rgb <= 0.018) && all(rgbRange <= 2u))
+            hit = constOrBinary ? 1u : 257u;
+#if defined(ASTC_FAST_ALPHA_ADAPTIVE)
+        [branch] if (low.a == high.a && low.r == high.r && low.g != high.g && low.b != high.b &&
+            all(high.gb - low.gb <= 0.027))
+        {
+            if (rgbRange.g == 3u && rgbRange.b >= 1u && rgbRange.b <= 3u)
+            {
+                bool orientation = true;
+                [unroll] for (uint texel = 0u; texel < 16u; ++texel)
+                    orientation = orientation && all(samples[texel].gb == float2(samples[texel & 12u].g, samples[texel & 3u].b));
+                hit |= (uint)orientation << 16u;
+            }
+        }
+        float alphaSpan = (high.a - low.a) * 255.0;
+        if (alphaSpan >= 7.5 && alphaSpan <= 64.5 && all(high.rgb - low.rgb <= 0.019) &&
+            all(rgbRange <= 2u))
+            hit |= 1u << 24u;
+        uint detail = 0u;
+        [branch] if (_AstcEnableNaturalFast != 0u && opaque && !constOrBinary)
+            detail = (uint)IsDetailedNaturalBlock(samples, low.rgb, high.rgb);
+        naturalEntry |= detail | ((uint)constOrBinary << 16u);
+#endif
+#else
+        uint3 rgbRange = all(high.rgb - low.rgb <= 0.027) ? (SrgbBytes(high.rgb) - SrgbBytes(low.rgb)) : 255u;
+        float4 first4 = samples[0];
+        float4 second4 = float4(first4.r == low.r ? high.r : low.r,
+                                first4.g == low.g ? high.g : low.g,
+                                first4.b == low.b ? high.b : low.b,
+                                first4.a == low.a ? high.a : low.a);
+        bool constOrBinary = true;
+        [unroll] for (uint j = 1u; j < 16u; ++j)
+            constOrBinary = constOrBinary && (all(samples[j] == first4) || all(samples[j] == second4));
+        if (low.a == 1.0 && all(high.rgb - low.rgb <= 0.018) && all(rgbRange <= 2u))
+            hit = constOrBinary ? 1u : 257u;
+#if defined(ASTC_FAST_ALPHA_ADAPTIVE)
+        // Only vote for families whose exact block gates could accept this sample.
+        if (low.a == high.a && low.r == high.r && low.g != high.g && low.b != high.b &&
+            all(high.gb - low.gb <= 0.027))
+        {
+            if (rgbRange.g == 3u && rgbRange.b >= 1u && rgbRange.b <= 3u)
+            {
+                bool orientation = true;
+                [unroll] for (uint texel = 0u; texel < 16u; ++texel)
+                    orientation = orientation && all(samples[texel].gb == float2(samples[texel & 12u].g, samples[texel & 3u].b));
+                hit |= (uint)orientation << 16u;
+            }
+        }
+        float alphaSpan = (high.a - low.a) * 255.0;
+        if (alphaSpan >= 7.5 && alphaSpan <= 64.5 && all(high.rgb - low.rgb <= 0.019) &&
+            all(rgbRange <= 2u))
+            hit |= 1u << 24u;
+        uint detail = 0u;
+        if (_AstcEnableNaturalFast != 0u && opaque && !constOrBinary)
+            detail = (uint)IsDetailedNaturalBlock(samples, low.rgb, high.rgb);
+        naturalEntry |= detail | ((uint)constOrBinary << 16u);
+#endif
+#endif
+    }
+#if defined(ASTC_FAST_ALPHA_ADAPTIVE)
+    naturalCounts[lane] = naturalEntry;
+#endif
+    counts[lane] = hit;
+    GroupMemoryBarrierWithGroupSync();
+    if (lane < 8u)
+    {
+        uint sum = 0u;
+        [unroll] for (uint j = 0u; j < 8u; ++j)
+            sum += counts[8u*j + lane];
+        counts[lane] = sum;
+#if defined(ASTC_FAST_ALPHA_ADAPTIVE)
+        uint naturalSum = 0u;
+        [unroll] for (uint j = 0u; j < 8u; ++j)
+            naturalSum += naturalCounts[8u*j + lane];
+        naturalCounts[lane] = naturalSum;
+#endif
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (lane == 0u)
+    {
+        uint sum = 0u;
+        [unroll] for (uint j = 0u; j < 8u; ++j)
+            sum += counts[j];
+        bool gradient = (sum & 255u) >= 56u && ((sum >> 8u) & 255u) >= 4u;
+#if defined(ASTC_FAST_ALPHA_ADAPTIVE)
+        bool axis = !gradient && ((sum >> 16u) & 255u) >= 32u;
+        bool scalar = !gradient && !axis && (sum >> 24u) >= 20u;
+        uint naturalSum = 0u;
+        [unroll] for (uint j = 0u; j < 8u; ++j)
+            naturalSum += naturalCounts[j];
+        // Preserve the exact gradient and alpha routes when they qualify.
+        bool natural = _AstcEnableNaturalFast != 0u && !gradient && !axis && !scalar &&
+            (naturalSum & 255u) >= 32u && ((naturalSum >> 8u) & 255u) >= 60u;
+        bool uiBinary = _AstcEnableNaturalFast != 0u && !gradient && !axis && !scalar && !natural &&
+            ((naturalSum >> 16u) & 255u) >= 56u;
+#endif
+#if defined(ASTC_FAST_GRADIENT_INDIRECT)
+        uint2 groups = (uint2(_AstcBlockCountX, _AstcBlockCountY) + 7u) / 8u;
+        uint totalBlocks = _AstcBlockCountX * _AstcBlockCountY;
+#if defined(ASTC_FAST_ALPHA_ADAPTIVE)
+        uint2 groups16x8 = (uint2(_AstcBlockCountX, _AstcBlockCountY) + uint2(15u, 7u)) / uint2(16u, 8u);
+        bool useStock = !(gradient || axis || scalar || natural || uiBinary);
+        _FastGradientRoutes.Store(0u, axis ? 1u : 0u);
+        _FastGradientRoutes.Store3(12u, uint3((gradient || axis) ? groups16x8.x : 0u, groups16x8.y, 1u));
+        _FastGradientRoutes.Store3(24u, uint3(0u, groups16x8.y, 1u));
+        _FastGradientRoutes.Store3(36u, uint3(scalar ? groups16x8.x : 0u, groups16x8.y, 1u));
+        if (_AstcEnableNaturalFast != 0u)
+        {
+            _FastGradientRoutes.Store3(48u, uint3(natural ? groups16x8.x : 0u, groups16x8.y, 1u));
+            _FastGradientRoutes.Store3(60u, uint3(uiBinary ? groups16x8.x : 0u, groups16x8.y, 1u));
+        }
+        _FastGradientFallback.Store4(0u, useStock
+            ? uint4((totalBlocks + 63u) >> 6u, 1u, 1u, 0x80000000u | totalBlocks)
+            : uint4(0u, 1u, 1u, 0u));
+#else
+        _FastGradientRoutes.Store(0u, 0u);
+        _FastGradientRoutes.Store3(12u, uint3(gradient ? groups.x : 0u, groups.y, 1u));
+        _FastGradientFallback.Store4(0u, !gradient
+            ? uint4((totalBlocks + 63u) >> 6u, 1u, 1u, 0x80000000u | totalBlocks)
+            : uint4(0u, 1u, 1u, 0u));
+#endif
+#else
+        _GradientGateWrite[uint2(1, 0)] = 0u;
+#if defined(ASTC_FAST_ALPHA_ADAPTIVE)
+        uint route = gradient ? k_FastRouteGradient : axis ? k_FastRouteAlphaAxis :
+            scalar ? k_FastRouteAlphaScalar : natural ? k_FastRouteNatural : k_FastRouteStock;
+        _GradientGateWrite[uint2(0, 0)] = route;
+#else
+        _GradientGateWrite[uint2(0, 0)] = (uint)gradient;
+#endif
+#endif
+    }
+}
+
+
+#if !defined(ASTC_FAST_GRADIENT_INDIRECT)
+[numthreads(1, 1, 1)]
+void ResetFastGradientWork()
+{
+    _GradientGateWrite[uint2(1, 0)] = 0u;
+}
+#endif
+
+#else
+#include "../Gpu/Shaders/AstcGpuFit4x4.hlsl"
+#if defined(ASTC_FAST_GRADIENT_INDIRECT) && !defined(ASTC_FAST_INDIRECT_RESOLVE)
+RWByteAddressBuffer _FastGradientFallback;
+RWTexture2D<uint> _AstcFastGradientWork;
+
+void QueueGradientFallback(uint2 block)
+{
+    uint index;
+    _FastGradientFallback.InterlockedAdd(12u, 1u, index);
+    if ((index & 63u) == 0u)
+    {
+        uint previous;
+        _FastGradientFallback.InterlockedMax(0u, (index >> 6u) + 1u, previous);
+    }
+    _AstcFastGradientWork[uint2(index % _AstcBlockCountX, index / _AstcBlockCountX)] = block.x | (block.y << 16u);
+}
+
+#if defined(ASTC_ALPHA_FAST_AXIS) || (defined(ASTC_FAST_GRADIENT_ENCODE) && defined(ASTC_FAST_GRADIENT_INDIRECT))
+groupshared uint gsFallbackCount;
+groupshared uint gsFallbackBase;
+
+void QueueGradientFallbackCompact(bool needsFallback, uint2 block, uint lane)
+{
+    if (lane == 0u)
+        gsFallbackCount = 0u;
+    GroupMemoryBarrierWithGroupSync();
+
+    uint localSlot = 0u;
+    if (needsFallback)
+        InterlockedAdd(gsFallbackCount, 1u, localSlot);
+    GroupMemoryBarrierWithGroupSync();
+    if (gsFallbackCount == 0u)
+        return;
+
+    if (lane == 0u)
+    {
+        uint baseSlot;
+        _FastGradientFallback.InterlockedAdd(12u, gsFallbackCount, baseSlot);
+        gsFallbackBase = baseSlot;
+        uint previous;
+        _FastGradientFallback.InterlockedMax(0u, (baseSlot + gsFallbackCount + 63u) >> 6u, previous);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (needsFallback)
+    {
+        uint index = gsFallbackBase + localSlot;
+        _AstcFastGradientWork[uint2(index % _AstcBlockCountX, index / _AstcBlockCountX)] = block.x | (block.y << 16u);
+    }
+}
+#endif
+#endif
+
+#if defined(ASTC_FAST_GRADIENT_ENCODE) || defined(ASTC_FAST_UI_BINARY)
+uint SpreadWeights(uint bits)
+{
+    bits = (bits | (bits << 8u)) & 0x00ff00ffu;
+    bits = (bits | (bits << 4u)) & 0x0f0f0f0fu;
+    bits = (bits | (bits << 2u)) & 0x33333333u;
+    return (bits | (bits << 1u)) & 0x55555555u;
+}
+#endif
+
+#if defined(ASTC_FAST_UI_BINARY)
+uint3 UiRoundQ160Exact(uint3 bytes)
+{
+    uint3 mask = (bytes >> 7u) * 255u;
+    uint3 folded = bytes ^ mask;
+    folded -= (0xa4u >> (folded & 7u)) & 1u;
+    return folded ^ mask;
+}
+#endif
+
+#if defined(ASTC_FAST_GRADIENT_INDIRECT) && defined(ASTC_ALPHA_FAST_Q6)
+float2 MinMaxQuad4(float4 q00, float4 q01, float4 q10, float4 q11)
+{
+    float4 mn4 = min(min(q00, q01), min(q10, q11));
+    float4 mx4 = max(max(q00, q01), max(q10, q11));
+    float2 mn2 = min(mn4.xy, mn4.zw);
+    float2 mx2 = max(mx4.xy, mx4.zw);
+    return float2(min(mn2.x, mn2.y), max(mx2.x, mx2.y));
+}
+
+bool IsBinarySoAQuad(float4 r, float4 g, float4 b, float4 a, float4 first, float4 second)
+{
+    bool4 isFirst = (r == first.r) & (g == first.g) & (b == first.b) & (a == first.a);
+    bool4 isSecond = (r == second.r) & (g == second.g) & (b == second.b) & (a == second.a);
+    return all(isFirst | isSecond);
+}
+
+void LoadBlockSoA(
+    uint2 tile,
+    out float4 r00, out float4 r01, out float4 r10, out float4 r11,
+    out float4 g00, out float4 g01, out float4 g10, out float4 g11,
+    out float4 b00, out float4 b01, out float4 b10, out float4 b11,
+    out float4 a00, out float4 a01, out float4 a10, out float4 a11)
+{
+    float2 invSize = rcp(float2(_AstcSrcWidth, _AstcSrcHeight));
+    float2 uv00 = float2(tile * 4u + 1u) * invSize;
+    float2 uv01 = uv00 + float2(2.0 * invSize.x, 0.0);
+    float2 uv10 = uv00 + float2(0.0, 2.0 * invSize.y);
+    float2 uv11 = uv00 + 2.0 * invSize;
+
+    r00 = _AstcSourceTex.GatherRed(sampler_AstcSourceTex, uv00);
+    r01 = _AstcSourceTex.GatherRed(sampler_AstcSourceTex, uv01);
+    r10 = _AstcSourceTex.GatherRed(sampler_AstcSourceTex, uv10);
+    r11 = _AstcSourceTex.GatherRed(sampler_AstcSourceTex, uv11);
+
+    g00 = _AstcSourceTex.GatherGreen(sampler_AstcSourceTex, uv00);
+    g01 = _AstcSourceTex.GatherGreen(sampler_AstcSourceTex, uv01);
+    g10 = _AstcSourceTex.GatherGreen(sampler_AstcSourceTex, uv10);
+    g11 = _AstcSourceTex.GatherGreen(sampler_AstcSourceTex, uv11);
+
+    b00 = _AstcSourceTex.GatherBlue(sampler_AstcSourceTex, uv00);
+    b01 = _AstcSourceTex.GatherBlue(sampler_AstcSourceTex, uv01);
+    b10 = _AstcSourceTex.GatherBlue(sampler_AstcSourceTex, uv10);
+    b11 = _AstcSourceTex.GatherBlue(sampler_AstcSourceTex, uv11);
+
+    a00 = _AstcSourceTex.GatherAlpha(sampler_AstcSourceTex, uv00);
+    a01 = _AstcSourceTex.GatherAlpha(sampler_AstcSourceTex, uv01);
+    a10 = _AstcSourceTex.GatherAlpha(sampler_AstcSourceTex, uv10);
+    a11 = _AstcSourceTex.GatherAlpha(sampler_AstcSourceTex, uv11);
+}
+#endif
+
+#if defined(ASTC_ALPHA_FAST_AXIS) || defined(ASTC_ALPHA_FAST_Q6) || defined(ASTC_ALPHA_FAST_AXIS_FINISH) || defined(ASTC_ALPHA_FAST_TEXTURE)
+#include "../Gpu/Shaders/AstcGpuAlphaFastAdaptive.hlsl"
+#elif defined(ASTC_NATURAL_FAST)
+#include "../Gpu/Shaders/AstcGpuNaturalFast4x4.hlsl"
+#elif defined(ASTC_FAST_UI_BINARY)
+uint4 UiSrgbBytesExact(float4 color)
+{
+    float3 r = sqrt(sqrt(max(color.rgb, 0.0)));
+    float3 nl = (((20.751915 * r - 85.588181) * r + 286.319427) * r + 49.999340) * r - 16.473646;
+    float3 rgb = floor((color.rgb <= 0.0031308 ? color.rgb * 3294.6 : nl) + 0.5);
+    return uint4((uint3)min(rgb, 255.0), (uint)floor(color.a * 255.0 + 0.5));
+}
+
+[numthreads(16, 8, 1)]
+void EncodeFastUiBinary(uint2 tile : SV_DispatchThreadID)
+{
+    if (any(tile >= uint2(_AstcBlockCountX, _AstcBlockCountY)))
+        return;
+
+#if defined(SHADER_API_GLES3)
+    uint2 origin = tile * 4u;
+    uint4 u0 = asuint(_AstcSourceTex.Load(int3(origin, 0)));
+    uint4 u1 = u0;
+    uint4 masks = 0u;
+    bool allTwoVal = true;
+    [loop] for (uint j = 1u; j < 16u; ++j)
+    {
+        uint4 u = asuint(_AstcSourceTex.Load(int3(origin + uint2(j & 3u, j >> 2u), 0)));
+        bool4 d = (u != u0);
+        u1 = (d && (masks == 0u)) ? u : u1;
+        allTwoVal = allTwoVal && all(!d || (u == u1));
+        masks |= (uint4)d << j;
+    }
+    if (!allTwoVal)
+    {
+        QueueGradientFallback(tile);
+        return;
+    }
+
+    uint4 firstBytes = UiSrgbBytesExact(asfloat(u0));
+    [branch] if ((masks.x | masks.y | masks.z | masks.w) == 0u)
+    {
+        _AstcDestTex[tile] = AstcEncodeVoidExtentLDR(firstBytes * 257u);
+        return;
+    }
+    bool4 v = masks != 0u;
+    uint c0 = v.x ? 0u : (v.y ? 1u : (v.z ? 2u : 3u));
+    uint m0 = v.x ? masks.x : (v.y ? masks.y : (v.z ? masks.z : masks.w));
+    bool4 diff0 = v && (masks != m0);
+    uint diffCount = (uint)diff0.x + (uint)diff0.y + (uint)diff0.z + (uint)diff0.w;
+
+    uint sep = 4u;
+    uint sharedMask = m0;
+    uint indepMask = m0;
+    [branch] if (diffCount != 0u)
+    {
+        if (diffCount == 1u)
+        {
+            sep = diff0.x ? 0u : (diff0.y ? 1u : (diff0.z ? 2u : 3u));
+            indepMask = diff0.x ? masks.x : (diff0.y ? masks.y : (diff0.z ? masks.z : masks.w));
+        }
+        else
+        {
+            uint m1 = diff0.x ? masks.x : (diff0.y ? masks.y : (diff0.z ? masks.z : masks.w));
+            if (!all(!v || (masks == m1) || (uint4(0u, 1u, 2u, 3u) == c0)))
+            {
+                QueueGradientFallback(tile);
+                return;
+            }
+            sep = c0;
+            sharedMask = m1;
+            indepMask = m0;
+        }
+    }
+
+    uint weights = SpreadWeights(sharedMask);
+    [branch] if (sep < 4u)
+        weights |= SpreadWeights(indepMask) << 1u;
+    else
+        weights *= 3u;
+
+    uint4 secondBytes = UiSrgbBytesExact(asfloat(u1));
+    [branch] if (sep < 4u)
+    {
+        firstBytes.rgb = UiRoundQ160Exact(firstBytes.rgb);
+        secondBytes.rgb = UiRoundQ160Exact(secondBytes.rgb);
+    }
+#else
+    uint2 origin = tile * 4u;
+    float4 p0 = _AstcSourceTex.Load(int3(origin, 0));
+    uint4 u0 = asuint(p0);
+    uint4 diffOr = 0u;
+    [unroll] for (uint i = 1u; i < 16u; ++i)
+        diffOr |= asuint(_AstcSourceTex.Load(int3(origin + uint2(i & 3u, i >> 2u), 0))) ^ u0;
+
+    [branch] if ((diffOr.x | diffOr.y | diffOr.z | diffOr.w) == 0u)
+    {
+        _AstcDestTex[tile] = AstcEncodeVoidExtentLDR(UiSrgbBytesExact(p0) * 257u);
+        return;
+    }
+
+    float4 p1 = asfloat(u0 ^ diffOr);
+    uint4 chMasks = 0u;
+    bool4 ok = true;
+    [unroll] for (uint j = 1u; j < 16u; ++j)
+    {
+        float4 p = _AstcSourceTex.Load(int3(origin + uint2(j & 3u, j >> 2u), 0));
+        bool4 isSecond = (p == p1);
+        ok = ok && ((p == p0) || isSecond);
+        chMasks |= isSecond ? (1u << j) : 0u;
+    }
+    if (!all(ok))
+    {
+        QueueGradientFallback(tile);
+        return;
+    }
+
+    bool4 v = (p0 != p1);
+    uint m0 = v.x ? chMasks.x : (v.y ? chMasks.y : (v.z ? chMasks.z : chMasks.w));
+    bool4 diff0 = v && (chMasks != m0);
+    uint4 firstBytes = UiSrgbBytesExact(p0);
+    uint4 secondBytes = UiSrgbBytesExact(p1);
+    uint weights = SpreadWeights(m0) * 3u;
+    uint sep = 4u;
+    [branch] if (any(diff0))
+    {
+        uint c0 = v.x ? 0u : (v.y ? 1u : (v.z ? 2u : 3u));
+        uint diffCount = (uint)diff0.x + (uint)diff0.y + (uint)diff0.z + (uint)diff0.w;
+        uint sharedMask = m0;
+        uint indepMask = diff0.x ? chMasks.x : (diff0.y ? chMasks.y : (diff0.z ? chMasks.z : chMasks.w));
+        if (diffCount == 1u)
+        {
+            sep = diff0.x ? 0u : (diff0.y ? 1u : (diff0.z ? 2u : 3u));
+        }
+        else
+        {
+            if (!all(!v || (chMasks == indepMask) || (uint4(0u, 1u, 2u, 3u) == c0)))
+            {
+                QueueGradientFallback(tile);
+                return;
+            }
+            sep = c0;
+            sharedMask = indepMask;
+            indepMask = m0;
+        }
+        weights = SpreadWeights(sharedMask) | (SpreadWeights(indepMask) << 1u);
+        firstBytes.rgb = UiRoundQ160Exact(firstBytes.rgb);
+        secondBytes.rgb = UiRoundQ160Exact(secondBytes.rgb);
+    }
+#endif
+    if (firstBytes.r + firstBytes.g + firstBytes.b > secondBytes.r + secondBytes.g + secondBytes.b)
+    {
+        uint4 temp = firstBytes;
+        firstBytes = secondBytes;
+        secondBytes = temp;
+        weights = ~weights;
+    }
+    uint4 block = AstcFitPackLiteralQ256(firstBytes, secondBytes, true);
+    if (sep < 4u)
+    {
+        block.x = (block.x & ~2047u) | 0x441u;
+        block.z |= sep << 30u;
+    }
+    block.w = AstcReverseBits32(weights);
+    _AstcDestTex[tile] = block;
+}
+#elif defined(ASTC_FAST_GRADIENT_ENCODE)
+#include "../Gpu/Shaders/AstcPopCount16Gles.hlsl"
+#if defined(ASTC_FAST_GRADIENT_INDIRECT)
+ByteAddressBuffer _FastGradientRoutesRead;
+#include "../Gpu/Shaders/AstcGpuAlphaFastAxis4x4.hlsl"
+#endif
+#if !defined(ASTC_FAST_GRADIENT_INDIRECT)
+RWTexture2D<uint> _GradientGateWrite;
+RWTexture2D<uint4> _AstcFastGradientWork;
+
+void QueueGradientFallback(uint2 block)
+{
+    uint index;
+    InterlockedAdd(_GradientGateWrite[uint2(1, 0)], 1u, index);
+    _AstcFastGradientWork[uint2(index % _AstcBlockCountX, index / _AstcBlockCountX)] = uint4(block, 0u, 0u);
+}
+#endif
+SamplerState sampler_PointClamp;
+
+void PickPair(uint3 masks, uint3 low, uint3 high, uint a, uint b, uint separate,
+              inout uint error, inout uint plane, inout uint ranks, inout uint3 start, inout uint3 finish)
+{
+    uint diff = AstcPopCount16(masks[a] ^ masks[b]);
+    uint score = min(diff, 16u - diff);
+    if (score < error)
+    {
+        error = score;
+        plane = separate;
+        ranks = masks[a];
+        start = low;
+        finish = high;
+        if (diff > 8u)
+        {
+            start[b] = high[b];
+            finish[b] = low[b];
+        }
+    }
+}
+
+uint4 EncodeQ2(uint3 start, uint3 finish, uint separate, uint sharedMask, uint independent)
+{
+    if (dot(start,1u) > dot(finish,1u))
+    {
+        uint3 swap = start;
+        start = finish;
+        finish = swap;
+        sharedMask ^= 65535u;
+        independent ^= 65535u;
+    }
+    uint4 block = AstcFitPackLiteralQ256(uint4(start, 255u), uint4(finish, 255u), true);
+    block.x = (block.x & ~2047u) | 0x441u;
+    block.z |= separate << 30u;
+    block.w = reversebits(SpreadWeights(sharedMask) | (SpreadWeights(independent) << 1u));
+    return block;
+}
+
+void InsertMean(uint3 a, uint3 b, uint3 c, uint divisor, uint index, inout uint3 lower, inout uint3 upper)
+{
+    uint3 total = a + b + c;
+    lower |= (uint3)(total * 2u >= divisor) << index;
+    upper |= (uint3)(total * 2u >= 3u * divisor) << index;
+}
+
+uint3 CountMaskBits(uint3 masks)
+{
+    return uint3(AstcPopCount16(masks.x), AstcPopCount16(masks.y), AstcPopCount16(masks.z));
+}
+
+#if defined(ASTC_FAST_GRADIENT_INDIRECT)
+[numthreads(16,8,1)]
+#else
+[numthreads(8,8,1)]
+#endif
+#if defined(ASTC_FIT_STRIP)
+void EncodeFastGradientStrip(uint3 id : SV_DispatchThreadID)
+#elif defined(ASTC_FAST_GRADIENT_INDIRECT)
+void EncodeFastGradientIndirect(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
+#else
+void EncodeFastGradient(uint3 id : SV_DispatchThreadID)
+#endif
+{
+#if defined(ASTC_FAST_GRADIENT_INDIRECT)
+    [branch] if (_FastGradientRoutesRead.Load(0u) != 0u)
+    {
+        bool needsFallback = false;
+        if (all(id.xy < uint2(_AstcBlockCountX, _AstcBlockCountY)))
+        {
+            uint4 axisBlock;
+            if (AstcTryFastAlphaAxisRampStreaming(id.xy, axisBlock))
+                _AstcDestTex[id.xy] = axisBlock;
+            else
+                needsFallback = true;
+        }
+        QueueGradientFallbackCompact(needsFallback, id.xy, lane);
+        return;
+    }
+#endif
+    if (any(id.xy >= uint2(_AstcBlockCountX, _AstcBlockCountY)))
+        return;
+#if !defined(ASTC_FAST_GRADIENT_INDIRECT) && !defined(FAST_SPATIAL_FORCE_ON)
+    if (_GradientGateWrite[uint2(0, 0)] != k_FastRouteGradient)
+        return;
+#endif
+#if defined(ASTC_FAST_GRADIENT_INDIRECT) && !defined(SHADER_API_GLES3)
+    uint2 origin = id.xy * 4u + uint2(0u, _AstcSrcYOffset);
+    float3 points[16];
+    float4 bottom = 1.0, top = 0.0;
+    [unroll] for (uint i = 0u; i < 16u; ++i)
+    {
+        float4 rgba = _AstcSourceTex.Load(int3(origin + uint2(i & 3u, i >> 2u), 0));
+        points[i] = rgba.rgb;
+        bottom = min(bottom, rgba);
+        top = max(top, rgba);
+    }
+    if (bottom.a != 1.0)
+    {
+        QueueGradientFallback(id.xy);
+        return;
+    }
+    uint3 low = AlphaAxisSrgbBytes4(bottom).rgb;
+    [branch] if (all(top == bottom))
+    {
+        _AstcDestTex[id.xy] = AstcEncodeVoidExtentLDR(uint4(low, 255u) * 257u);
+        return;
+    }
+    if (any(top.rgb - bottom.rgb > 0.018))
+    {
+        QueueGradientFallback(id.xy);
+        return;
+    }
+    uint3 high = AlphaAxisSrgbBytes4(top).rgb;
+    uint3 span = high - low;
+    if (any(span > 2u))
+    {
+        QueueGradientFallback(id.xy);
+        return;
+    }
+
+    uint3 lower = 0u;
+    [unroll] for (uint i = 0u; i < 16u; ++i)
+        lower |= (uint3)(points[i] > bottom.rgb) << i;
+    uint3 masks = lower;
+    [branch] if (any(span == 2u))
+    {
+        uint3 upper = 0u;
+        [unroll] for (uint i = 0u; i < 16u; ++i)
+            upper |= (uint3)(points[i] == top.rgb) << i;
+        uint3 lowerCount = CountMaskBits(lower);
+        uint3 n0 = 16u - lowerCount;
+        uint3 n2 = CountMaskBits(upper);
+        uint3 n1 = lowerCount - n2;
+        bool3 dropFirst = (span == 2u) && (n0 < n1) && (n0 <= n2);
+        bool3 dropLast = (span == 2u) && (n2 < n1) && (n2 < n0);
+        low += (uint3)dropFirst;
+        high -= (uint3)dropLast;
+        masks = dropFirst ? upper : lower;
+    }
+#else
+    uint2 origin = id.xy * 4u + uint2(0u, _AstcSrcYOffset);
+    float3 points[16];
+    float4 bottom = 1.0, top = 0.0;
+    [unroll] for (uint i = 0u; i < 16u; ++i)
+    {
+        float4 rgba = _AstcSourceTex.Load(int3(origin + uint2(i & 3u, i >> 2u), 0));
+        points[i] = rgba.rgb;
+        bottom = min(bottom, rgba);
+        top = max(top, rgba);
+    }
+    if (bottom.a != 1.0)
+    {
+        QueueGradientFallback(id.xy);
+        return;
+    }
+    uint3 low = (uint3)AstcFitSourceToBytes(bottom).rgb;
+    if (all(top == bottom))
+    {
+        _AstcDestTex[id.xy] = AstcEncodeVoidExtentLDR(uint4(low,255u) * 257u);
+        return;
+    }
+    if (any(top.rgb - bottom.rgb > 0.018))
+    {
+        QueueGradientFallback(id.xy);
+        return;
+    }
+    uint3 high = (uint3)AstcFitSourceToBytes(top).rgb;
+    uint3 span = high-low;
+    if (any(span > 2u))
+    {
+        QueueGradientFallback(id.xy);
+        return;
+    }
+
+    uint3 lower = 0u, upper = 0u;
+    [unroll] for (uint i = 0u; i < 16u; ++i)
+    {
+        lower |= (uint3)(points[i] > bottom.rgb) << i;
+        upper |= (uint3)((points[i] == top.rgb) && (span == 2u)) << i;
+    }
+    uint3 masks = lower;
+    // A range of one byte already provides both encoded endpoints.
+    [branch] if (any(span == 2u))
+    {
+        uint3 lowerCount = CountMaskBits(lower);
+        uint3 n0 = 16u - lowerCount;
+        uint3 n2 = CountMaskBits(upper);
+        uint3 n1 = lowerCount - n2;
+        bool3 dropFirst = (span == 2u) && (n0 < n1) && (n0 <= n2);
+        bool3 dropLast = (span == 2u) && (n2 < n1) && (n2 < n0);
+        low += (uint3)dropFirst;
+        high -= (uint3)dropLast;
+        masks = dropFirst ? upper : lower;
+    }
+#endif
+    uint plane, jointMask;
+    uint3 a = low, b = high;
+    if (all(low != high))
+    {
+        uint error = 17u;
+        plane = 0u;
+        jointMask = 0u;
+        PickPair(masks,low,high,0u,1u,2u,error,plane,jointMask,a,b);
+        PickPair(masks,low,high,1u,2u,0u,error,plane,jointMask,a,b);
+        PickPair(masks,low,high,2u,0u,1u,error,plane,jointMask,a,b);
+    }
+    else
+    {
+        uint constantChannel = low.r == high.r ? 0u : (low.g == high.g ? 1u : 2u);
+        plane = (constantChannel + 2u) % 3u;
+        jointMask = masks[(constantChannel + 1u) % 3u];
+    }
+    _AstcDestTex[id.xy] = EncodeQ2(a,b,plane,jointMask,masks[plane]);
+}
+
+#else
+#if defined(ASTC_FAST_GRADIENT_INDIRECT)
+ByteAddressBuffer _FastGradientFallbackRead;
+Texture2D<uint> _AstcFastGradientWork;
+#else
+Texture2D<uint> _GradientGateRead;
+Texture2D<uint4> _AstcFastGradientWork;
+#endif
+
+#if defined(ASTC_FAST_GRADIENT_INDIRECT) && defined(ASTC_FIT_ALWAYS_SRGB)
+float4 ResolveSrgbBytesExact(float4 color)
+{
+    float3 r = sqrt(sqrt(max(color.rgb, 0.0)));
+    float3 nl = (((20.751915 * r - 85.588181) * r + 286.319427) * r + 49.999340) * r - 16.473646;
+    float3 rgb = min(floor((color.rgb <= 0.0031308 ? color.rgb * 3294.6 : nl) + 0.5), 255.0);
+    return float4(rgb, floor(color.a * 255.0 + 0.5));
+}
+
+bool ResolveLoadSrgb4x4(uint2 blockIndex, out float4 pixels[16],
+                        out float4 low, out float4 high, out float4 sum, out uint4 exactBlock)
+{
+    sum = 0.0;
+    exactBlock = 0u;
+    low = 255.0;
+    high = 0.0;
+    uint2 blockOrigin = blockIndex * 4u;
+    [unroll] for (uint i = 0u; i < 16u; ++i)
+    {
+        uint2 pos = blockOrigin + uint2(i & 3u, i >> 2u);
+        float4 color = saturate(_AstcSourceTex.Load(int3(pos, 0)));
+        float4 byteColor = ResolveSrgbBytesExact(color);
+        pixels[i] = byteColor;
+        low = min(low, byteColor);
+        high = max(high, byteColor);
+        sum += byteColor;
+    }
+
+    [branch] if (all(low == high))
+    {
+        exactBlock = AstcEncodeVoidExtentLDR((uint4)low * 257u);
+        return true;
+    }
+
+    float4 first = pixels[0];
+    float4 second = float4(first.r == low.r ? high.r : low.r,
+                           first.g == low.g ? high.g : low.g,
+                           first.b == low.b ? high.b : low.b,
+                           first.a == low.a ? high.a : low.a);
+    uint weights = 0u;
+    bool binary = true;
+    [unroll] for (uint j = 1u; j < 16u; ++j)
+    {
+        bool isSecond = all(pixels[j] == second);
+        binary = binary && (isSecond || all(pixels[j] == first));
+        weights |= (uint)isSecond * (3u << (2u * j));
+    }
+    [branch] if (binary)
+    {
+        uint4 firstBytes = (uint4)first;
+        uint4 secondBytes = (uint4)second;
+        if (firstBytes.r + firstBytes.g + firstBytes.b > secondBytes.r + secondBytes.g + secondBytes.b)
+        {
+            uint4 temp = firstBytes;
+            firstBytes = secondBytes;
+            secondBytes = temp;
+            weights = ~weights;
+        }
+        exactBlock = AstcFitPackLiteralQ256(firstBytes, secondBytes, true);
+        exactBlock.w = AstcReverseBits32(weights);
+        return true;
+    }
+    return false;
+}
+#endif
+
+void AstcFitDispatch4x4(uint2 blockIndex, bool thorough, uint3 group, uint lane)
+{
+#if defined(ASTC_FIT_GRADIENT_RESOLVE)
+    if (GradientGateOn())
+    {
+        uint4 ready = _AstcFastGradientWork.Load(int3(blockIndex, 0));
+        if (ready.x != 0u)
+        {
+            _AstcDestTex[blockIndex] = ready;
+            return;
+        }
+    }
+#endif
+#if defined(ASTC_FAST_GRADIENT_INDIRECT)
+    uint index = group.x * 64u + lane;
+    uint rawCount = _FastGradientFallbackRead.Load(12u);
+    bool directStock = (rawCount & 0x80000000u) != 0u;
+    uint count = rawCount & 0x7fffffffu;
+    if (index >= count)
+        return;
+    if (directStock)
+        blockIndex = uint2(index % _AstcBlockCountX, index / _AstcBlockCountX);
+    else
+    {
+        uint packedTile = _AstcFastGradientWork.Load(int3(index % _AstcBlockCountX, index / _AstcBlockCountX, 0));
+        blockIndex = uint2(packedTile & 0xffffu, packedTile >> 16u);
+    }
+#else
+    uint route = _GradientGateRead.Load(int3(0, 0, 0));
+    if (route > k_FastRouteGradient)
+        return;
+    [branch] if (route == k_FastRouteGradient)
+    {
+        uint groupsX = (_AstcBlockCountX + 7u) / 8u;
+        uint index = (group.y * groupsX + group.x) * 64u + lane;
+        if (index >= _GradientGateRead.Load(int3(1, 0, 0)))
+            return;
+        blockIndex = _AstcFastGradientWork.Load(int3(index % _AstcBlockCountX, index / _AstcBlockCountX, 0)).xy;
+    }
+#endif
+    if (blockIndex.x >= _AstcBlockCountX || blockIndex.y >= _AstcBlockCountY)
+        return;
+    float4 pixels[16], low, high, sum;
+    uint4 exactBlock;
+#if defined(ASTC_FAST_GRADIENT_INDIRECT) && defined(ASTC_FIT_ALWAYS_SRGB)
+    if (ResolveLoadSrgb4x4(blockIndex, pixels, low, high, sum, exactBlock))
+#else
+    if (AstcLoadFit4x4(blockIndex, _AstcMode != 0u, pixels, low, high, sum, exactBlock))
+#endif
+    {
+        _AstcDestTex[blockIndex] = exactBlock;
+        return;
+    }
+    uint2 extent = min(4u, uint2(_AstcSrcWidth, _AstcSrcHeight) - blockIndex * 4u);
+#if defined(ASTC_FIT_TIERS)
+    _AstcDestTex[blockIndex] = AstcFitTier4x4(pixels, low, high, sum, extent, thorough);
+#else
+    uint2 unusedError;
+    _AstcDestTex[blockIndex] = AstcFitFast4x4(pixels, low, high, sum, extent, unusedError);
+#endif
+}
+
+
+#if defined(ASTC_FAST_GRADIENT_INDIRECT)
+[numthreads(64, 1, 1)]
+#else
+[numthreads(8, 8, 1)]
+#endif
+#if defined(ASTC_FIT_STRIP) && defined(ASTC_FIT_ALWAYS_SRGB)
+void ResolveFastGradientStripSrgb(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+#elif defined(ASTC_FIT_STRIP)
+void ResolveFastGradientStrip(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+#elif defined(ASTC_FAST_GRADIENT_INDIRECT) && defined(ASTC_FIT_ALWAYS_SRGB)
+void ResolveFastGradientIndirectSrgb(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+#elif defined(ASTC_FAST_GRADIENT_INDIRECT)
+void ResolveFastGradientIndirect(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+#elif defined(ASTC_FIT_ALWAYS_SRGB)
+void ResolveFastGradientSrgb(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+#else
+void ResolveFastGradient(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+#endif
+{
+    AstcFitDispatch4x4(id.xy, false, group, lane);
+}
+
+#endif
+#endif

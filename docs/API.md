@@ -14,7 +14,8 @@ All compression methods accept `EncodeBackend` (default `EncodeBackend.Auto`: pr
 | :--- | :--- |
 | `Encoder.IsCpuSupported` | Returns `true` if a native `astc-encoder` binary is available on the current platform |
 | `Encoder.IsGpuSupported` | Returns `true` if the device supports Compute Shaders and `R32G32B32A32_UInt` UAV writes |
-| `Encoder.SupportsGpuDirectCopy(blockSize, srgb, isHdr)` | Checks whether the GPU supports zero-readback `CopyTexture` into the target ASTC format |
+| `Encoder.SupportsGpuDirectCopy(blockSize, srgb, isHdr)` | Checks the device capability and target format, not the dimensions |
+| `Encoder.SupportsGpuDirectCopy(source, options)` | Checks whether a GPU 2D encode can use direct copy for this source, format and effective mip chain. On Android every mip must be block-aligned |
 | `Encoder.IsSupport(Texture texture, EncodeBackend backend = EncodeBackend.Auto)` | Validates texture compatibility for the given backend (GPU accepts non-readable `Texture2D` and non-MSAA `RenderTexture`) |
 | `Encoder.GetTargetAstcFormat(sourceFormat, blockSize, textureType)` | Resolves the target ASTC `GraphicsFormat` (`TextureType.Normal` always resolves to linear `_UNorm`) |
 | `Encoder.PreloadGpu(blockSize)` | Warms up the LDR and HDR Fast, Medium, and Full GPU kernels for both output types, plus the GPU mipmap generator |
@@ -25,12 +26,12 @@ All compression methods accept `EncodeBackend` (default `EncodeBackend.Auto`: pr
 
 | Method | Description |
 | :--- | :--- |
-| `Texture.CompressToTexture(..., backend = EncodeBackend.Auto)` | Compresses a 2D `Texture` / `RenderTexture` into a newly allocated ASTC `Texture2D`. Uses zero-readback `CopyTexture` on GPU (including non-multiple dimensions, full mip chains, and `AstcCompressOptions.GenerateMipmaps`) |
+| `Texture.CompressToTexture(..., backend = EncodeBackend.Auto)` | Compresses a 2D `Texture` / `RenderTexture` into a newly allocated ASTC `Texture2D`. The GPU uses direct copy when eligible and otherwise reads back and uploads the encoded blocks |
 | `Texture.CompressToTextureAsync(..., backend = EncodeBackend.Auto)` | Non-blocking version using `AsyncGPUReadback` or background CPU worker threads (supports `CancellationToken`) |
 | `Texture2D.Compress(..., backend = EncodeBackend.Auto)` | In-place compression via `Reinitialize` (requires `isReadable == true`; uses GPU zero-readback when `makeNoLongerReadable == true`) |
 | `Encoder.Encode(CommandBuffer cmd, source, destination, ...)` | Records GPU ASTC encoding + `CopyTexture` into a `CommandBuffer` (`sourceSlice` / `destSlice`, `sourceMip` / `destMip`, block-aligned `destX` / `destY`) for batching, Async Compute, or Virtual Texture / atlas updates |
 | `Texture.CompressTexture(...)` / `CompressTextureAsync(...)` | Compresses all mip levels into unmanaged memory and returns `AstcRaw` (caller must `Dispose()`) |
-| `Encoder.CompressCubemap(...)` / `CompressTexture2DArray(...)` | Compresses multi-slice `Cubemap` or `Texture2DArray` assets |
+| `Encoder.CompressCubemap(...)` / `CompressTexture2DArray(...)` | Compresses multi-slice assets. Requires direct copy for all requested mips; returns null otherwise |
 | `Encoder.CompressRawPixels(...)` / `CompressRawPixelsAsync(...)` | Compresses raw `NativeArray<byte>` or `byte[]` pixel buffers directly on CPU |
 | `Encoder.CompressRawPixelsInto(..., NativeArray<byte> destination)` | Zero-allocation CPU compression directly into a caller-owned `NativeArray<byte>` (uses pooled `AstcContext`) |
 | `Texture.EncodeToASTC(...)` / `EncodeToASTCAsync(...)` | Encodes mip 0 only and prepends the standard 16-byte `.astc` file header, returning `byte[]` |

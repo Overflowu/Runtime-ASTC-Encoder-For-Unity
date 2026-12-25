@@ -1,0 +1,173 @@
+#pragma only_renderers vulkan gles3
+#pragma use_dxc
+#pragma kernel TenHdrMipEncode1To4       T10HM_BIG=1
+#pragma kernel TenHdrMipEncode1To4_Tail  T10HM_BIG=1 T10HM_TAIL=1
+#pragma kernel TenHdrMipEncode5To10      T10HM_SMALL=1
+
+#include "../Gpu/Shaders/AstcGpuTenHdrTile.hlsl"
+
+#if defined(T10HM_TAIL)
+Texture2D<uint4> _TenMipSrcBlocks;
+RWTexture2D<uint4> _TenMipBlockAtlas;
+RWStructuredBuffer<uint4> _TenMipTailBlocks;
+#else
+#if defined(T10HM_BIG)
+RWTexture2D<uint4> _TenMipBlk1;
+RWTexture2D<uint4> _TenMipBlk2;
+RWTexture2D<uint4> _TenMipBlk3;
+RWTexture2D<uint4> _TenMipBlk4;
+#endif
+#if defined(T10HM_SMALL)
+RWTexture2D<uint4> _TenMipBlk5;
+RWTexture2D<uint4> _TenMipBlk6;
+RWTexture2D<uint4> _TenMipBlk7;
+RWTexture2D<uint4> _TenMipBlk8;
+RWTexture2D<uint4> _TenMipBlk9;
+RWTexture2D<uint4> _TenMipBlk10;
+#endif
+#endif
+
+uint4 EncodeQuickHdrVoid10(float3 c)
+{
+    float3 avg = max(c, 0.0);
+    return AstcEncodeVoidExtentHDR(uint4(
+        FloatToHalfU16_10(avg.r),
+        FloatToHalfU16_10(avg.g),
+        FloatToHalfU16_10(avg.b),
+        0x3C00u));
+}
+
+void WriteHdrMipBlock10(uint mip, uint2 tile, uint4 blk)
+{
+#if defined(T10HM_TAIL)
+    uint fullCols = (mip == 1u) ? 51u : ((mip == 2u) ? 25u : ((mip == 3u) ? 12u : ((mip == 4u) ? 6u
+                  : ((mip == 5u) ? 3u : ((mip == 6u) ? 1u : 0u)))));
+    if (tile.x < fullCols && tile.y < fullCols)
+    {
+        uint2 atlasOrg = (mip == 1u) ? uint2(0u, 0u) : ((mip == 2u) ? uint2(0u, 51u) : ((mip == 3u) ? uint2(25u, 51u)
+                       : ((mip == 4u) ? uint2(37u, 51u) : ((mip == 5u) ? uint2(43u, 51u) : uint2(46u, 51u)))));
+        _TenMipBlockAtlas[atlasOrg + tile] = blk;
+    }
+    else
+    {
+        uint mipOff = (mip == 1u) ? 205u : ((mip == 2u) ? 308u : ((mip == 3u) ? 359u : ((mip == 4u) ? 384u
+                    : ((mip == 5u) ? 397u : ((mip == 6u) ? 404u : (400u + mip))))));
+        uint edgeIdx = (tile.x == fullCols && tile.y < fullCols) ? tile.y
+                     : ((tile.y == fullCols && tile.x < fullCols) ? (fullCols + tile.x) : (2u * fullCols));
+        _TenMipTailBlocks[mipOff + edgeIdx] = blk;
+    }
+#elif defined(T10HM_BIG)
+    if (mip == 1u)      _TenMipBlk1[tile] = blk;
+    else if (mip == 2u) _TenMipBlk2[tile] = blk;
+    else if (mip == 3u) _TenMipBlk3[tile] = blk;
+    else                _TenMipBlk4[tile] = blk;
+#else
+    if (mip == 5u)      _TenMipBlk5[tile] = blk;
+    else if (mip == 6u) _TenMipBlk6[tile] = blk;
+    else if (mip == 7u) _TenMipBlk7[tile] = blk;
+    else if (mip == 8u) _TenMipBlk8[tile] = blk;
+    else if (mip == 9u) _TenMipBlk9[tile] = blk;
+    else                _TenMipBlk10[tile] = blk;
+#endif
+}
+
+uint4 EncodeHdrMipTile10(uint mip, uint2 tile)
+{
+    uint mipSide = max(1u, 1024u >> mip);
+    float scale = (float)(1u << mip);
+    uint lastS = mipSide - 1u;
+    float2 center = min((float2)(tile * 10u) + 4.5, float2((float)lastS, (float)lastS));
+    uint2 srcPx = min((uint2)(center * scale + 0.5 * scale), uint2(1023u, 1023u));
+    float3 c = _AstcSourceTex.Load(int3(srcPx, 0)).rgb;
+    return EncodeQuickHdrVoid10(c);
+}
+
+#if defined(T10HM_BIG)
+void TenHdrMipEncode1To4_Impl(uint2 id)
+{
+    uint mip = 0u;
+    uint2 tile = 0u;
+
+    if (id.y < 52u && id.x < 52u)
+    {
+        mip = 1u; tile = id;
+    }
+    else if (id.y >= 52u && id.y < 78u && id.x < 26u)
+    {
+        mip = 2u; tile = uint2(id.x, id.y - 52u);
+    }
+    else if (id.y >= 52u && id.y < 65u && id.x >= 26u && id.x < 39u)
+    {
+        mip = 3u; tile = uint2(id.x - 26u, id.y - 52u);
+    }
+    else if (id.y >= 52u && id.y < 59u && id.x >= 39u && id.x < 46u)
+    {
+        mip = 4u; tile = uint2(id.x - 39u, id.y - 52u);
+    }
+#if defined(T10HM_TAIL)
+    else if (id.y >= 52u && id.y < 56u && id.x >= 46u && id.x < 50u)
+    {
+        mip = 5u; tile = uint2(id.x - 46u, id.y - 52u);
+    }
+    else if (id.y >= 56u && id.y < 58u && id.x >= 46u && id.x < 48u)
+    {
+        mip = 6u; tile = uint2(id.x - 46u, id.y - 56u);
+    }
+    else if (id.y == 58u && id.x >= 46u && id.x <= 49u)
+    {
+        mip = 7u + (id.x - 46u); tile = uint2(0u, 0u);
+    }
+    else if (id.y >= 65u && id.y < 78u && id.x >= 26u && id.x < 52u)
+    {
+        uint slot = (id.y - 65u) * 26u + (id.x - 26u);
+        if (slot < 205u)
+        {
+            int2 coord = (slot < 102u) ? int2(102, (int)slot)
+                       : ((slot < 204u) ? int2((int)(slot - 102u), 102) : int2(102, 102));
+            _TenMipTailBlocks[slot] = _TenMipSrcBlocks.Load(int3(coord, 0));
+        }
+        return;
+    }
+#endif
+    else
+    {
+        return;
+    }
+
+    WriteHdrMipBlock10(mip, tile, EncodeHdrMipTile10(mip, tile));
+}
+
+#if defined(T10HM_TAIL)
+[numthreads(8, 8, 1)]
+void TenHdrMipEncode1To4_Tail(uint3 id : SV_DispatchThreadID) { TenHdrMipEncode1To4_Impl(id.xy); }
+#else
+[numthreads(8, 8, 1)]
+void TenHdrMipEncode1To4(uint3 id : SV_DispatchThreadID)      { TenHdrMipEncode1To4_Impl(id.xy); }
+#endif
+#endif
+
+#if defined(T10HM_SMALL)
+[numthreads(8, 8, 1)]
+void TenHdrMipEncode5To10(uint3 id : SV_DispatchThreadID)
+{
+    uint mip = 0u;
+    uint2 tile = 0u;
+    if (id.x < 4u && id.y < 4u)
+    {
+        mip = 5u; tile = id.xy;
+    }
+    else if (id.x >= 4u && id.x < 6u && id.y < 2u)
+    {
+        mip = 6u; tile = uint2(id.x - 4u, id.y);
+    }
+    else if (id.y == 2u && id.x >= 4u && id.x <= 7u)
+    {
+        mip = 7u + (id.x - 4u); tile = uint2(0u, 0u);
+    }
+    else
+    {
+        return;
+    }
+    WriteHdrMipBlock10(mip, tile, EncodeHdrMipTile10(mip, tile));
+}
+#endif

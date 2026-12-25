@@ -1,0 +1,152 @@
+#pragma only_renderers vulkan gles3
+#pragma use_dxc
+#pragma kernel EightHdrMipEncode1To4       E8HM_BIG=1
+#pragma kernel EightHdrMipEncode1To4_Tail  E8HM_BIG=1 E8HM_TAIL=1
+#pragma kernel EightHdrMipEncode5To10      E8HM_SMALL=1
+#pragma kernel EightHdrMipEncode5To10_Tail E8HM_SMALL=1 E8HM_TAIL=1
+
+#include "../Gpu/Shaders/AstcGpuEightHdrTile.hlsl"
+
+#if defined(E8HM_TAIL)
+RWTexture2D<uint4> _EightMipBlockAtlas;
+RWStructuredBuffer<uint4> _EightMipTailBlocks;
+#else
+#if defined(E8HM_BIG)
+RWTexture2D<uint4> _EightMipBlk1;
+RWTexture2D<uint4> _EightMipBlk2;
+RWTexture2D<uint4> _EightMipBlk3;
+RWTexture2D<uint4> _EightMipBlk4;
+#else
+RWTexture2D<uint4> _EightMipBlk5;
+RWTexture2D<uint4> _EightMipBlk6;
+RWTexture2D<uint4> _EightMipBlk7;
+RWTexture2D<uint4> _EightMipBlk8;
+RWTexture2D<uint4> _EightMipBlk9;
+RWTexture2D<uint4> _EightMipBlk10;
+#endif
+#endif
+
+uint4 EncodeQuickHdrVoid8(uint mip, uint bx, uint by)
+{
+    uint mipSide = max(1u, 1024u >> mip);
+    float scale = (float)(1u << mip);
+    uint lastS = mipSide - 1u;
+    float2 center = min((float2)(uint2(bx, by) * 8u) + 3.5, float2((float)lastS, (float)lastS));
+    uint2 srcPx = min((uint2)(center * scale + 0.5 * scale), uint2(1023u, 1023u));
+    float3 avg = max(_AstcSourceTex.Load(int3(srcPx, 0)).rgb, 0.0);
+    return AstcEncodeVoidExtentHDR(uint4(
+        FloatToHalfU16_8(avg.r),
+        FloatToHalfU16_8(avg.g),
+        FloatToHalfU16_8(avg.b),
+        0x3C00u));
+}
+
+#if defined(E8HM_SMALL) || defined(E8HM_TAIL)
+void EightHdrMipEncode5To10_Impl(uint lane)
+{
+    if (lane >= 24u) return;
+    uint mip = 0u, bx = 0u, by = 0u;
+    uint2 dst = 0u;
+    uint tailIdx = 0xFFFFFFFFu;
+    if (lane < 16u)
+    {
+        mip = 5u; bx = lane & 3u; by = lane >> 2u; dst = uint2(56u + bx, 64u + by);
+    }
+    else if (lane < 20u)
+    {
+        uint li = lane - 16u;
+        mip = 6u; bx = li & 1u; by = li >> 1u; dst = uint2(56u + bx, 68u + by);
+    }
+    else if (lane == 20u)
+    {
+        mip = 7u; bx = 0u; by = 0u; dst = uint2(58u, 68u);
+    }
+    else
+    {
+        mip = 8u + (lane - 21u);
+        bx = 0u; by = 0u;
+        tailIdx = lane - 21u;
+    }
+
+    uint4 blk = EncodeQuickHdrVoid8(mip, bx, by);
+
+#if defined(E8HM_TAIL)
+    if (tailIdx != 0xFFFFFFFFu)
+        _EightMipTailBlocks[tailIdx] = blk;
+    else
+        _EightMipBlockAtlas[dst] = blk;
+#else
+    if (mip == 5u)      _EightMipBlk5[uint2(bx, by)] = blk;
+    else if (mip == 6u) _EightMipBlk6[uint2(bx, by)] = blk;
+    else if (mip == 7u) _EightMipBlk7[uint2(bx, by)] = blk;
+    else if (mip == 8u) _EightMipBlk8[uint2(bx, by)] = blk;
+    else if (mip == 9u) _EightMipBlk9[uint2(bx, by)] = blk;
+    else                _EightMipBlk10[uint2(bx, by)] = blk;
+#endif
+}
+#endif
+
+#if defined(E8HM_BIG)
+void EightHdrMipEncode1To4_Impl(uint2 id)
+{
+    uint mip = 0u, bx = 0u, by = 0u;
+    if (id.y < 64u)
+    {
+        if (id.x >= 64u) return;
+        mip = 1u; bx = id.x; by = id.y;
+    }
+    else if (id.x < 32u)
+    {
+        if (id.y >= 96u) return;
+        mip = 2u; bx = id.x; by = id.y - 64u;
+    }
+    else if (id.x < 48u && id.y < 80u)
+    {
+        mip = 3u; bx = id.x - 32u; by = id.y - 64u;
+    }
+    else if (id.x >= 48u && id.x < 56u && id.y < 72u)
+    {
+        mip = 4u; bx = id.x - 48u; by = id.y - 64u;
+    }
+#if defined(E8HM_TAIL)
+    else if (id.x >= 56u && id.x < 64u && id.y >= 64u && id.y < 72u)
+    {
+        EightHdrMipEncode5To10_Impl((id.y - 64u) * 8u + (id.x - 56u));
+        return;
+    }
+#endif
+    else
+    {
+        return;
+    }
+
+    uint4 blk = EncodeQuickHdrVoid8(mip, bx, by);
+
+#if defined(E8HM_TAIL)
+    _EightMipBlockAtlas[id] = blk;
+#else
+    if (mip == 1u)      _EightMipBlk1[uint2(bx, by)] = blk;
+    else if (mip == 2u) _EightMipBlk2[uint2(bx, by)] = blk;
+    else if (mip == 3u) _EightMipBlk3[uint2(bx, by)] = blk;
+    else                _EightMipBlk4[uint2(bx, by)] = blk;
+#endif
+}
+
+#if defined(E8HM_TAIL)
+[numthreads(8, 8, 1)]
+void EightHdrMipEncode1To4_Tail(uint3 id : SV_DispatchThreadID) { EightHdrMipEncode1To4_Impl(id.xy); }
+#else
+[numthreads(8, 8, 1)]
+void EightHdrMipEncode1To4(uint3 id : SV_DispatchThreadID)      { EightHdrMipEncode1To4_Impl(id.xy); }
+#endif
+#endif
+
+#if defined(E8HM_SMALL)
+#if defined(E8HM_TAIL)
+[numthreads(64, 1, 1)]
+void EightHdrMipEncode5To10_Tail(uint lane : SV_GroupIndex) { EightHdrMipEncode5To10_Impl(lane); }
+#else
+[numthreads(64, 1, 1)]
+void EightHdrMipEncode5To10(uint lane : SV_GroupIndex)      { EightHdrMipEncode5To10_Impl(lane); }
+#endif
+#endif

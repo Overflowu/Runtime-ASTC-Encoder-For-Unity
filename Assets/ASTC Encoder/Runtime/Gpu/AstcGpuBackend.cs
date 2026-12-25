@@ -11,7 +11,7 @@ using UnityEngine.Rendering;
 
 namespace Aperture.Astcenc.Runtime
 {
-    internal static class AstcGpuBackend
+    internal static partial class AstcGpuBackend
     {
         private const string k_CopyShaderResourcePath = "AstcGpuBufferCopy";
         private const string k_MipShaderResourcePath = "AstcGpuMipGenerator";
@@ -96,11 +96,17 @@ namespace Aperture.Astcenc.Runtime
         private static readonly int s_PropSrcBlockTex = Shader.PropertyToID("_AstcSrcBlockTex");
         private static readonly int s_PropDestBuffer = Shader.PropertyToID("_AstcDestBuffer");
         private static readonly int s_PropSrcWidth = Shader.PropertyToID("_AstcSrcWidth");
+        private static readonly int s_PropSrcYOffset = Shader.PropertyToID("_AstcSrcYOffset");
         private static readonly int s_PropSrcHeight = Shader.PropertyToID("_AstcSrcHeight");
         private static readonly int s_PropMipLevel = Shader.PropertyToID("_AstcMipLevel");
         private static readonly int s_PropBlockCountX = Shader.PropertyToID("_AstcBlockCountX");
         private static readonly int s_PropBlockCountY = Shader.PropertyToID("_AstcBlockCountY");
         private static readonly int s_PropBufferBlockOffset = Shader.PropertyToID("_AstcBufferBlockOffset");
+        private static readonly int s_PropFullCols = Shader.PropertyToID("_AstcFullCols");
+        private static readonly int s_PropFullRows = Shader.PropertyToID("_AstcFullRows");
+        private static readonly int s_PropHasRight = Shader.PropertyToID("_AstcHasRight");
+        private static readonly int s_PropHasBottom = Shader.PropertyToID("_AstcHasBottom");
+        private static readonly int s_PropHasCorner = Shader.PropertyToID("_AstcHasCorner");
         private static readonly int s_PropMode = Shader.PropertyToID("_AstcMode");
         private static readonly int s_PropIsSRGB = Shader.PropertyToID("_AstcIsSRGB");
         private static readonly int s_PropUseAlphaWeight = Shader.PropertyToID("_AstcUseAlphaWeight");
@@ -117,6 +123,18 @@ namespace Aperture.Astcenc.Runtime
         private static readonly int s_PropMipIsAlphaWeighted = Shader.PropertyToID("_MipIsAlphaWeighted");
         private static readonly int s_PropMipIsHdr = Shader.PropertyToID("_MipIsHdr");
 
+        private static readonly ComputeShader[] s_SpecializedFourShaders = new ComputeShader[2];
+        private static readonly int[,] s_SpecializedFourKernels = new int[2, 3];
+        private static int s_VulkanSrgbFastFourKernel = -1;
+        private static int s_MobileLinearFastFourKernel = -1;
+        private static int s_VulkanNormalGatherKernel = -1;
+        private static int s_VulkanNormalFastGatherKernel = -1;
+        private static readonly int s_NormalGatherInvSize = Shader.PropertyToID("_NormalGatherInvSize");
+        private static int s_NormalMipZeroThoroughAlignedKernel = -1;
+        private static readonly int[] s_MobileNormalAlignedKernels = { -1, -1, -1 };
+        private static int s_NormalGeneratedThoroughKernel = -1;
+        private static int s_NormalGeneratedThoroughAlignedKernel = -1;
+
         private static readonly ComputeShader[] s_LdrShaders = new ComputeShader[6];
         private static readonly bool[] s_LdrLoadAttempted = new bool[6];
         private static readonly int[,] s_LdrKernels = new int[6, 3];
@@ -128,11 +146,21 @@ namespace Aperture.Astcenc.Runtime
         private static ComputeShader s_CopyShader;
         private static bool s_CopyShaderLoadAttempted;
         private static int s_CopyKernel;
+        private static int s_CopyEdgeKernel = -1;
+        private static ComputeShader s_FullGridWeights;
+        private static int s_RefineFiveKernel;
+        private static int s_RefineSixKernel;
+        private static readonly int s_PropTempRefinedBlocks = Shader.PropertyToID("_AstcTempRefinedBlocks");
 
         private static ComputeShader s_MipShader;
         private static bool s_MipShaderLoadAttempted;
+        private static ComputeShader s_HdrMipPairShader;
+        private static int s_HdrMipPairKernel = -1;
+        private static bool s_HdrMipPairLoadAttempted;
+        private static readonly int s_PropMipSecondDstTex = Shader.PropertyToID("_MipSecondDstTex");
         private static int s_MipKernelColor;
         private static int s_MipKernelNormal;
+        private static int s_MipKernelNormal2x2 = -1;
 
         private static readonly int s_PropTempBlocksRT = Shader.PropertyToID("_AstcTempBlocksRT");
         private static readonly int s_PropTempSliceRT = Shader.PropertyToID("_AstcTempSliceRT");
@@ -264,14 +292,45 @@ namespace Aperture.Astcenc.Runtime
             if (!IsSampleSupported(astcFormat))
                 return false;
 
-            if (!Encoder.GetBlockSize(blockSize, out _, out _, out _))
+            if (!Encoder.GetBlockSize(blockSize, out uint bx, out uint by, out _))
                 return false;
 
-            // CommandBuffer.CopyTexture from R32G32B32A32_UInt (ceil(mipW/bx) x ceil(mipH/by)) to ASTC
-            // operates on physical block dimensions on Metal, Vulkan, D3D12, and OpenGL ES 3.1+,
-            // supporting ASTC_6x6 on POT textures and full mip chains down to 1x1 without CPU readback.
+            if (RequiresAlignedDirectCopy)
+            {
+                for (int mip = 0; mip < mipCount; mip++)
+                {
+                    int mipWidth = Math.Max(1, width >> mip);
+                    int mipHeight = Math.Max(1, height >> mip);
+                    if ((mipWidth % (int)bx != 0 || mipHeight % (int)by != 0) &&
+                        !CanCopyAndroidMipTail(mipWidth, mipHeight, blockSize))
+                        return false;
+                }
+            }
+
             return true;
         }
+
+        // Android's region copy checks the rounded ASTC block extent against the logical mip size.
+        private static bool RequiresAlignedDirectCopy => Application.platform == RuntimePlatform.Android;
+
+        // Vulkan's whole-subresource copy accepts non-block-aligned extents for all ASTC mip dimensions.
+        private static bool CanCopyAndroidMipTail(int width, int height, BlockSize blockSize) =>
+            SystemInfo.graphicsDeviceType == GraphicsDeviceType.Vulkan;
+
+        private static bool CanUseGlesEdgeTransfer(int width, int height, int mipCount, BlockSize blockSize, GraphicsFormat format)
+        {
+            return width > 0 && height > 0 && mipCount > 0 &&
+                (SystemInfo.copyTextureSupport & CopyTextureSupport.RTToTexture) != 0 &&
+                IsSampleSupported(format) &&
+                AstcGlesMipTailTransfer.NeedsTransfer(width, height, mipCount, blockSize, format) &&
+                EnsureCopyShaderLoaded() && s_CopyEdgeKernel >= 0;
+        }
+
+        internal static AstcGlesMipTailTransfer CreateGlesTailTransfer(Texture2D destination, BlockSize blockSize) =>
+            CanUseGlesEdgeTransfer(destination.width, destination.height, destination.mipmapCount,
+                blockSize, destination.graphicsFormat)
+                ? new AstcGlesMipTailTransfer(destination, blockSize)
+                : null;
 
         internal static GraphicsFormat ResolveTargetAstcFormat(GraphicsFormat sourceFormat, TextureType textureType, BlockSize blockSize, out bool isSRGB, out bool isHdr)
         {
@@ -375,9 +434,25 @@ namespace Aperture.Astcenc.Runtime
 
         private static int GetDispatchGroupsY(int blockCountY, BlockSize blockSize)
         {
-            return (blockSize == AstcEnumValues.Block8x8 || blockSize == AstcEnumValues.Block10x10 || blockSize == AstcEnumValues.Block12x12)
+            return (blockSize == AstcEnumValues.Block6x6
+                || blockSize == AstcEnumValues.Block8x8
+                || blockSize == AstcEnumValues.Block10x10
+                || blockSize == AstcEnumValues.Block12x12)
                 ? (blockCountY + 3) >> 2
                 : (blockCountY + 7) >> 3;
+        }
+
+        private static Vector3Int GetEncoderDispatchSize(int columns, int rows, BlockSize blockSize, bool isHdr, uint qualityTier)
+        {
+            if (blockSize == AstcEnumValues.Block8x8 && !isHdr && qualityTier == 2u &&
+                SystemInfo.graphicsDeviceType == GraphicsDeviceType.OpenGLES3)
+            {
+                // Keep the linear group coordinates in sync with EncodeFull.
+                const int groupsPerRow = 32768;
+                int groups = (columns * rows + 31) / 32;
+                return new Vector3Int(Math.Min(groups, groupsPerRow), (groups + groupsPerRow - 1) / groupsPerRow, 1);
+            }
+            return new Vector3Int((columns + 7) / 8, GetDispatchGroupsY(rows, blockSize), 1);
         }
 
         private static bool EnsureCopyShaderLoaded()
@@ -397,10 +472,12 @@ namespace Aperture.Astcenc.Runtime
             }
 
             s_CopyKernel = s_CopyShader.FindKernel("CopyTexToBuf");
+            s_CopyEdgeKernel = s_CopyShader.HasKernel("CopyEdgeBlocks") ? s_CopyShader.FindKernel("CopyEdgeBlocks") : -1;
             return true;
         }
 
-        private static bool TryGetEncoderShader(int slot, bool isHdr, uint qualityTier, out ComputeShader shader, out int kernel)
+        private static bool TryGetEncoderShader(int slot, bool isHdr, uint qualityTier, out ComputeShader shader, out int kernel,
+            bool useLdrFour = false, bool useNormalFour = false, bool isSrgb = false)
         {
             shader = null;
             kernel = -1;
@@ -428,6 +505,91 @@ namespace Aperture.Astcenc.Runtime
                            : AstcStripConfig.DefineStripFull;
                 Debug.LogError($"ASTC quality tier {qualityTier} is disabled by Scripting Define Symbol '{def}'.");
                 return false;
+            }
+
+            // LDR Fast for 8x8..12x12: one thread per block with fixed sampled grids.
+            // These kernels only read _AstcMode, so they are limited to linear default-type RGBA8 input.
+            // 5x5/6x6 keep the generic Fast search, which measured 1.6-1.9 dB better on Xiaomi 14.
+            if (useLdrFour && !isHdr && qualityTier == 0u && slot >= 3)
+            {
+                if (TryGetLdrFastLarge(slot, out shader, out kernel))
+                    return true;
+            }
+
+            if ((useLdrFour || useNormalFour) && blockSize == AstcEnumValues.Block4x4)
+            {
+                int variant = useNormalFour ? 1 : 0;
+                shader = s_SpecializedFourShaders[variant];
+                if (shader == null)
+                {
+                    string resource = useNormalFour ? "AstcGpuEncoder_4x4Normal" : "AstcGpuEncoder_4x4Ldr";
+                    shader = Resources.Load<ComputeShader>(resource);
+                    if (shader == null)
+                    {
+                        Debug.LogError($"Failed to load {resource}.");
+                        return false;
+                    }
+
+                    s_SpecializedFourShaders[variant] = shader;
+                    s_SpecializedFourKernels[variant, 0] = AstcStripConfig.IsFastQualityEnabled ? shader.FindKernel("EncodeFast") : -1;
+                    s_SpecializedFourKernels[variant, 1] = AstcStripConfig.IsMediumQualityEnabled ? shader.FindKernel("EncodeMed") : -1;
+                    s_SpecializedFourKernels[variant, 2] = AstcStripConfig.IsFullQualityEnabled ? shader.FindKernel("EncodeFull") : -1;
+                    if (useNormalFour && Application.platform == RuntimePlatform.Android &&
+                        (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Vulkan ||
+                         SystemInfo.graphicsDeviceType == GraphicsDeviceType.OpenGLES3))
+                    {
+                        if (AstcStripConfig.IsFastQualityEnabled)
+                        {
+                            s_MobileNormalAlignedKernels[0] = FindSupportedHdrKernel(shader, "EncodeFastQ5");
+                            if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Vulkan)
+                                s_VulkanNormalFastGatherKernel = FindSupportedHdrKernel(shader, "EncodeFastQ5Gather");
+                        }
+                        if (s_MobileNormalAlignedKernels[0] >= 0)
+                        {
+                            if (AstcStripConfig.IsMediumQualityEnabled)
+                            {
+                                s_MobileNormalAlignedKernels[1] = FindSupportedHdrKernel(shader, "EncodeMedAligned");
+                                if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Vulkan)
+                                    s_VulkanNormalGatherKernel = FindSupportedHdrKernel(shader, "EncodeMedGather");
+                            }
+                            if (AstcStripConfig.IsFullQualityEnabled)
+                                s_MobileNormalAlignedKernels[2] = FindSupportedHdrKernel(shader, "EncodeFullAligned");
+                            // Fast adds a candidate that the higher enabled tiers must also consider.
+                            if ((AstcStripConfig.IsMediumQualityEnabled && s_MobileNormalAlignedKernels[1] < 0) ||
+                                (AstcStripConfig.IsFullQualityEnabled && s_MobileNormalAlignedKernels[2] < 0))
+                                ResetMobileNormalAlignedKernels();
+                        }
+                        if (AstcStripConfig.IsFullQualityEnabled &&
+                            SystemInfo.graphicsDeviceType == GraphicsDeviceType.OpenGLES3)
+                        {
+                            if (SupportsGuardedMediumEnvironment())
+                                s_NormalMipZeroThoroughAlignedKernel = FindSupportedHdrKernel(shader, "EncodeFullAlignedMoments");
+                            s_NormalGeneratedThoroughKernel = FindSupportedHdrKernel(shader, "EncodeFullGenerated");
+                            s_NormalGeneratedThoroughAlignedKernel = FindSupportedHdrKernel(shader, "EncodeFullGeneratedAligned");
+                        }
+                    }
+                    if (!useNormalFour && AstcStripConfig.IsFastQualityEnabled &&
+                        SystemInfo.graphicsDeviceType == GraphicsDeviceType.Vulkan)
+                    {
+                        s_VulkanSrgbFastFourKernel = FindSupportedHdrKernel(shader, "EncodeFastSrgb");
+                    }
+                    if (!useNormalFour && AstcStripConfig.IsFastQualityEnabled &&
+                        Application.platform == RuntimePlatform.Android &&
+                        (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Vulkan ||
+                         SystemInfo.graphicsDeviceType == GraphicsDeviceType.OpenGLES3))
+                    {
+                        s_MobileLinearFastFourKernel = FindSupportedHdrKernel(shader, "EncodeFastLinear");
+                    }
+                }
+
+                kernel = s_SpecializedFourKernels[variant, qualityTier];
+                if (!useNormalFour && qualityTier == 0u)
+                {
+                    int specializedFast = isSrgb ? s_VulkanSrgbFastFourKernel : s_MobileLinearFastFourKernel;
+                    if (specializedFast >= 0)
+                        kernel = specializedFast;
+                }
+                return kernel >= 0;
             }
 
             ComputeShader[] shaders = isHdr ? s_HdrShaders : s_LdrShaders;
@@ -461,6 +623,154 @@ namespace Aperture.Astcenc.Runtime
             int tierIdx = qualityTier == 0u ? 0 : (qualityTier == 1u ? 1 : 2);
             kernel = kernels[slot, tierIdx];
             return kernel >= 0;
+        }
+
+        private static readonly ComputeShader[] s_LdrFastLarge = new ComputeShader[6];
+        private static readonly int[] s_LdrFastLargeKernels = { -1, -1, -1, -1, -1, -1 };
+        private static readonly bool[] s_LdrFastLargeAttempted = new bool[6];
+
+        private static bool TryGetLdrFastLarge(int slot, out ComputeShader shader, out int kernel)
+        {
+            shader = null;
+            kernel = -1;
+            if (!s_LdrFastLargeAttempted[slot])
+            {
+                s_LdrFastLargeAttempted[slot] = true;
+                string resource, entry;
+                switch (slot)
+                {
+                    case 1: resource = "AstcGpuEncoder_ShortFullGrid"; entry = "EncodeFixedRefit5"; break;
+                    case 2: resource = "AstcGpuEncoder_ShortFullGrid"; entry = "EncodeFixedRefit6"; break;
+                    case 3: resource = "AstcGpuEncoder_SampledEight"; entry = "EncodeFast"; break;
+                    case 4: resource = "AstcGpuEncoder_Trial10packed"; entry = "EncodeLargeGrid"; break;
+                    case 5: resource = "AstcGpuEncoder_Trial12packed"; entry = "EncodeLargeGrid"; break;
+                    default: return false;
+                }
+                var loaded = Resources.Load<ComputeShader>(resource);
+                if (loaded != null && loaded.HasKernel(entry))
+                {
+                    s_LdrFastLarge[slot] = loaded;
+                    s_LdrFastLargeKernels[slot] = loaded.FindKernel(entry);
+                }
+            }
+            shader = s_LdrFastLarge[slot];
+            kernel = s_LdrFastLargeKernels[slot];
+            return shader != null && kernel >= 0;
+        }
+
+        internal static bool TryGetLdrFourStrip(Texture2D source, AstcCompressOptions options,
+            out ComputeShader shader, out int kernel)
+        {
+            shader = null;
+            kernel = -1;
+            if (SystemInfo.graphicsDeviceType != GraphicsDeviceType.Vulkan ||
+                MapQualityTier(options.Quality) != 2u || options.BlockSize != AstcEnumValues.Block4x4 ||
+                !UseLdrFour(source.graphicsFormat, options.TextureType, options.UseAlphaWeight, options.BlockSize) ||
+                !TryGetEncoderShader(0, false, 2u, out shader, out _, useLdrFour: true) ||
+                !shader.HasKernel("EncodeFullStrip") ||
+                SupportsOrmFour(source.graphicsFormat, options.TextureType, options.UseAlphaWeight,
+                    options.BlockSize, 2u, source.width, source.height))
+                return false;
+            kernel = shader.FindKernel("EncodeFullStrip");
+            return shader.IsSupported(kernel);
+        }
+
+        internal static void RecordLdrFourStrip(CommandBuffer cmd, Texture2D source, Texture2D destination,
+            AstcCompressOptions options, ComputeShader shader, int kernel, int y, int height,
+            ComputeBuffer capture = null)
+        {
+            const int blockSize = 4;
+            int columns = source.width / blockSize;
+            int rows = height / blockSize;
+            uint mode = ResolveShaderMode(source.graphicsFormat, options.TextureType, out bool isSrgb, out _);
+            var blocks = new RenderTargetIdentifier(s_PropTempBlocksRT);
+            cmd.GetTemporaryRT(s_PropTempBlocksRT, CreateBlockRTDescriptor(columns, rows), FilterMode.Point);
+            SetCommonUniforms(cmd, shader, source.width, height, 0, columns, rows, mode, isSrgb, false, 2u);
+            cmd.SetComputeIntParam(shader, s_PropSrcYOffset, y);
+            cmd.SetComputeTextureParam(shader, kernel, s_PropSourceTex, source);
+            cmd.SetComputeTextureParam(shader, kernel, s_PropDestTex, blocks);
+            cmd.DispatchCompute(shader, kernel, (columns + 7) / 8, (rows + 3) / 4, 1);
+            if (capture != null && !EnsureCopyShaderLoaded())
+                throw new InvalidOperationException("Could not load the ASTC strip capture shader.");
+            CopyEncodedMip(cmd, -1, source, blocks, source.width, height, 0, columns, rows, mode,
+                destination, 0, 0, 0, y, captureBlocks: capture,
+                refineEndpoint: SupportsAlphaEndpointFour(source.graphicsFormat, options.TextureType,
+                    options.UseAlphaWeight, options.BlockSize, 2u, mode, source.width, height), sourceYOffset: y);
+            cmd.ReleaseTemporaryRT(s_PropTempBlocksRT);
+        }
+
+        private static bool UseLdrFour(GraphicsFormat format, TextureType textureType, bool useAlphaWeight, BlockSize blockSize)
+        {
+            if (textureType != TextureType.Default || useAlphaWeight)
+                return false;
+
+            switch (format)
+            {
+                case GraphicsFormat.R8G8B8_SRGB:
+                case GraphicsFormat.B8G8R8_SRGB:
+                case GraphicsFormat.R8G8B8A8_SRGB:
+                case GraphicsFormat.B8G8R8A8_SRGB:
+                    return blockSize == AstcEnumValues.Block4x4;
+                case GraphicsFormat.R8_UNorm:
+                case GraphicsFormat.R8G8_UNorm:
+                case GraphicsFormat.R8G8B8_UNorm:
+                case GraphicsFormat.B8G8R8_UNorm:
+                case GraphicsFormat.R8G8B8A8_UNorm:
+                case GraphicsFormat.B8G8R8A8_UNorm:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        private static bool UseNormalFour(GraphicsFormat format, TextureType textureType, BlockSize blockSize)
+        {
+            if (textureType != TextureType.Normal || blockSize != AstcEnumValues.Block4x4)
+                return false;
+
+            return format == GraphicsFormat.R8G8_UNorm ||
+                format == GraphicsFormat.R8G8B8_UNorm ||
+                format == GraphicsFormat.R8G8B8A8_UNorm ||
+                format == GraphicsFormat.B8G8R8_UNorm ||
+                format == GraphicsFormat.B8G8R8A8_UNorm;
+        }
+
+        private static int GetNormalAlignedKernel(ComputeShader shader, int kernel, uint qualityTier, int width, int height)
+        {
+            if (s_MobileNormalAlignedKernels[qualityTier] >= 0 &&
+                shader == s_SpecializedFourShaders[1] && ((width | height) & 3) == 0)
+                return s_MobileNormalAlignedKernels[qualityTier];
+            return kernel;
+        }
+
+        private static void ResetMobileNormalAlignedKernels()
+        {
+            s_VulkanNormalGatherKernel = -1;
+            s_VulkanNormalFastGatherKernel = -1;
+            s_NormalMipZeroThoroughAlignedKernel = -1;
+            s_NormalGeneratedThoroughKernel = -1;
+            s_NormalGeneratedThoroughAlignedKernel = -1;
+            for (int tier = 0; tier < s_MobileNormalAlignedKernels.Length; tier++)
+                s_MobileNormalAlignedKernels[tier] = -1;
+        }
+
+        private static bool CanGatherNormalFour(ComputeShader shader, Texture source, int kernel, int sourceMip, out int gatherKernel)
+        {
+            gatherKernel = -1;
+            if (shader != s_SpecializedFourShaders[1] || sourceMip != 0 ||
+                source is not Texture2D || source.graphicsFormat != GraphicsFormat.R8G8B8A8_UNorm)
+                return false;
+            if (kernel == s_MobileNormalAlignedKernels[0] && s_VulkanNormalFastGatherKernel >= 0)
+            {
+                gatherKernel = s_VulkanNormalFastGatherKernel;
+                return true;
+            }
+            if (kernel == s_MobileNormalAlignedKernels[1] && s_VulkanNormalGatherKernel >= 0)
+            {
+                gatherKernel = s_VulkanNormalGatherKernel;
+                return true;
+            }
+            return false;
         }
 
         private static uint ResolveShaderMode(GraphicsFormat sourceFormat, TextureType textureType, out bool isSRGB, out bool isHdr)
@@ -532,6 +842,8 @@ namespace Aperture.Astcenc.Runtime
                         if (!AstcStripConfig.IsQualityTierEnabled(tier))
                             continue;
 
+                        if (TryDispatchHdrFourTiers(dummySrc, rt, 4, 4, 0, 1, 1, blockSize, tier, mode))
+                            continue;
                         if (!TryGetEncoderShader(slot, isHdr, tier, out ComputeShader shader, out int kernel))
                             continue;
 
@@ -539,6 +851,32 @@ namespace Aperture.Astcenc.Runtime
                         shader.SetTexture(kernel, s_PropSourceTex, dummySrc);
                         shader.SetTexture(kernel, s_PropDestTex, rt);
                         shader.Dispatch(kernel, 1, 1, 1);
+                        if (!isHdr && blockSize == AstcEnumValues.Block4x4 && TryGetEncoderShader(slot, false, tier,
+                                out var ldrFour, out int ldrKernel, useLdrFour: true))
+                        {
+                            SetCommonUniforms(ldrFour, 4, 4, 0, 1, 1, mode, false, false, tier);
+                            ldrFour.SetTexture(ldrKernel, s_PropSourceTex, dummySrc);
+                            ldrFour.SetTexture(ldrKernel, s_PropDestTex, rt);
+                            ldrFour.Dispatch(ldrKernel, 1, 1, 1);
+                        }
+                        if (!isHdr && blockSize == AstcEnumValues.Block4x4 && TryGetEncoderShader(slot, false, tier,
+                                out var normalFour, out int normalKernel, useNormalFour: true))
+                        {
+                            SetCommonUniforms(normalFour, 4, 4, 0, 1, 1, k_ModeLdrNormal, false, false, tier);
+                            normalFour.SetTexture(normalKernel, s_PropSourceTex, dummySrc);
+                            normalFour.SetTexture(normalKernel, s_PropDestTex, rt);
+                            normalFour.Dispatch(normalKernel, 1, 1, 1);
+                            int alignedKernel = GetNormalAlignedKernel(normalFour, normalKernel, tier, 4, 4);
+                            if (alignedKernel != normalKernel)
+                            {
+                                normalFour.SetTexture(alignedKernel, s_PropSourceTex, dummySrc);
+                                normalFour.SetTexture(alignedKernel, s_PropDestTex, rt);
+                                normalFour.Dispatch(alignedKernel, 1, 1, 1);
+                            }
+                        }
+                        int refinementKernel = GetRefinementKernel(blockSize, tier, mode, false, false);
+                        if (refinementKernel >= 0)
+                            rt = RefineBlocks(refinementKernel, dummySrc, rt, 4, 4, 0, mode);
                     }
                 }
 
@@ -619,7 +957,42 @@ namespace Aperture.Astcenc.Runtime
 
             s_MipKernelColor = s_MipShader.FindKernel("DownsampleColor");
             s_MipKernelNormal = s_MipShader.FindKernel("DownsampleNormal");
+            if (Application.platform == RuntimePlatform.Android &&
+                (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Vulkan ||
+                 SystemInfo.graphicsDeviceType == GraphicsDeviceType.OpenGLES3))
+                s_MipKernelNormal2x2 = FindSupportedHdrKernel(s_MipShader, "DownsampleNormal2x2");
             return true;
+        }
+
+        private static bool CanBatchHdrMipPair(Texture source, TextureType textureType, BlockSize blockSize,
+            uint qualityTier, int mipCount, bool useAlphaWeight, bool selectiveMedium)
+        {
+            if (Application.platform != RuntimePlatform.Android || blockSize != AstcEnumValues.Block4x4 ||
+                textureType != TextureType.Default || (qualityTier != 0u && !selectiveMedium) || mipCount < 3 || useAlphaWeight ||
+                source.dimension != TextureDimension.Tex2D ||
+                source.graphicsFormat != GraphicsFormat.R16G16B16A16_SFloat ||
+                source.width < 16 || source.height < 16 || (source.width & 15) != 0 || (source.height & 15) != 0)
+                return false;
+
+            if (!s_HdrMipPairLoadAttempted)
+            {
+                s_HdrMipPairLoadAttempted = true;
+                // The second level must use the same FP16 rounding as the first UAV store.
+                // This driver has verified round-toward-zero stores on both APIs.
+                string version = SystemInfo.graphicsDeviceVersion;
+                bool verified = SystemInfo.deviceModel == "Xiaomi 23127PN0CC" &&
+                    (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Vulkan
+                        ? version == "Vulkan 1.1.0 [512.762.30]"
+                        : SystemInfo.graphicsDeviceType == GraphicsDeviceType.OpenGLES3 &&
+                          version == "OpenGL ES 3.2 V@0762.30 (GIT@0c7c4b37d5, I3988f0db60, 1729254319) (Date:10/18/24)");
+                if (verified && IsLoadStoreSupported(GraphicsFormat.R16G16B16A16_SFloat))
+                {
+                    s_HdrMipPairShader = Resources.Load<ComputeShader>("AstcGpuHdrMipPair");
+                    s_HdrMipPairKernel = FindSupportedHdrKernel(s_HdrMipPairShader, "DownsampleHdrMipPair");
+                }
+            }
+
+            return s_HdrMipPairKernel >= 0;
         }
 
         internal static int CalculateFullMipCount(int width, int height)
@@ -760,6 +1133,39 @@ namespace Aperture.Astcenc.Runtime
 
         internal static void ReleaseCache()
         {
+            ReleaseBlockSelection();
+            ReleaseFiveLdr();
+            ReleaseFiveHdr();
+            ReleaseSixLdr();
+            ReleaseSixHdr();
+            ReleaseEightLdr();
+            ReleaseEightHdr();
+            ReleaseTenLdr();
+            ReleaseTenHdr();
+            ReleaseTwelveLdr();
+            ReleaseTwelveHdr();
+            ReleaseHdrFourTiers();
+            ReleaseHdrFastQueue();
+            ReleaseCommandLocalHdr();
+            ReleaseHdrMediumStrip();
+            ReleaseHdrArguments();
+            ReleaseOrmFour();
+            ReleaseAlphaFour();
+            ReleaseNaturalMedium();
+            ReleaseNaturalThorough();
+            ReleaseUiPaletteThorough();
+            ReleaseNaturalGenerated();
+            ReleaseGradientFour();
+            ResetNormalTerminal();
+            ResetNormalSuffix();
+            ResetNormalFusedLoads();
+            ResetHdrTerminal();
+            ReleaseFastMipAtlas();
+            ReleaseHdrFastSuffix();
+            ReleaseLdrMipAtlas();
+            ReleaseLdrMediumSuffix();
+            ReleaseLinearFastMipAtlas();
+            ReleaseGeneratedFourTrials();
             unchecked { s_BufferPoolGeneration++; }
             for (int i = 0; i < s_BufferPool.Count; i++)
             {
@@ -768,14 +1174,24 @@ namespace Aperture.Astcenc.Runtime
             }
             s_BufferPool.Clear();
 
+            s_FullGridWeights = null;
+            Array.Clear(s_SpecializedFourShaders, 0, s_SpecializedFourShaders.Length);
+            s_VulkanSrgbFastFourKernel = -1;
+            s_MobileLinearFastFourKernel = -1;
+            ResetMobileNormalAlignedKernels();
             Array.Clear(s_LdrShaders, 0, s_LdrShaders.Length);
             Array.Clear(s_LdrLoadAttempted, 0, s_LdrLoadAttempted.Length);
             Array.Clear(s_HdrShaders, 0, s_HdrShaders.Length);
             Array.Clear(s_HdrLoadAttempted, 0, s_HdrLoadAttempted.Length);
             s_CopyShader = null;
+            s_CopyEdgeKernel = -1;
             s_CopyShaderLoadAttempted = false;
             s_MipShader = null;
+            s_MipKernelNormal2x2 = -1;
             s_MipShaderLoadAttempted = false;
+            s_HdrMipPairShader = null;
+            s_HdrMipPairKernel = -1;
+            s_HdrMipPairLoadAttempted = false;
         }
 
         private static void SetCommonUniforms(
@@ -811,6 +1227,132 @@ namespace Aperture.Astcenc.Runtime
             cmd.SetComputeIntParam(shader, s_PropIsSRGB, isSRGB ? 1 : 0);
             cmd.SetComputeIntParam(shader, s_PropUseAlphaWeight, useAlphaWeight ? 1 : 0);
             cmd.SetComputeIntParam(shader, s_PropQuality, (int)qualityTier);
+        }
+
+        private static int GetRefinementKernel(BlockSize size, uint tier, uint mode, bool srgb, bool alphaWeight)
+        {
+            if (tier != 2u || mode > k_ModeLdrRgba || srgb || alphaWeight ||
+                (size != AstcEnumValues.Block5x5 && size != AstcEnumValues.Block6x6))
+                return -1;
+            if (s_FullGridWeights == null)
+            {
+                s_FullGridWeights = Resources.Load<ComputeShader>("AstcGpuEncoder_FullGridWeights");
+                if (s_FullGridWeights == null)
+                    throw new InvalidOperationException("Missing ASTC full-grid weight refinement shader.");
+                s_RefineFiveKernel = AstcStripConfig.IsBlockSizeEnabled(AstcEnumValues.Block5x5)
+                    ? s_FullGridWeights.FindKernel("RefineFive") : -1;
+                s_RefineSixKernel = AstcStripConfig.IsBlockSizeEnabled(AstcEnumValues.Block6x6)
+                    ? s_FullGridWeights.FindKernel("RefineSix") : -1;
+            }
+            return size == AstcEnumValues.Block5x5 ? s_RefineFiveKernel : s_RefineSixKernel;
+        }
+
+        private static void RecordRefineBlocks(CommandBuffer cmd, int kernel, RenderTargetIdentifier source,
+            RenderTargetIdentifier blocks, RenderTargetIdentifier result, int width, int height, int mip,
+            int columns, int rows, uint mode)
+        {
+            var shader = s_FullGridWeights;
+            cmd.SetComputeTextureParam(shader, kernel, s_PropSourceTex, source);
+            cmd.SetComputeTextureParam(shader, kernel, s_PropSrcBlockTex, blocks);
+            cmd.SetComputeTextureParam(shader, kernel, s_PropDestTex, result);
+            cmd.SetComputeIntParam(shader, s_PropSrcWidth, width);
+            cmd.SetComputeIntParam(shader, s_PropSrcHeight, height);
+            cmd.SetComputeIntParam(shader, s_PropMipLevel, mip);
+            cmd.SetComputeIntParam(shader, s_PropBlockCountX, columns);
+            cmd.SetComputeIntParam(shader, s_PropBlockCountY, rows);
+            cmd.SetComputeIntParam(shader, s_PropMode, (int)mode);
+            cmd.DispatchCompute(shader, kernel, (columns + 7) / 8, (rows + 7) / 8, 1);
+        }
+
+        // Transfer ownership of the refined RT only after its dispatch succeeds.
+        private static RenderTexture RefineBlocks(int kernel, Texture source, RenderTexture blocks,
+            int width, int height, int mip, uint mode)
+        {
+            var result = RenderTexture.GetTemporary(blocks.descriptor);
+            try
+            {
+                if (!result.Create())
+                    throw new InvalidOperationException("Could not create the ASTC refinement target.");
+                using var cmd = new CommandBuffer { name = "ASTC full-grid weight refinement" };
+                RecordRefineBlocks(cmd, kernel, source, blocks, result, width, height, mip,
+                    blocks.width, blocks.height, mode);
+                Graphics.ExecuteCommandBuffer(cmd);
+            }
+            catch
+            {
+                RenderTexture.ReleaseTemporary(result);
+                throw;
+            }
+
+            RenderTexture.ReleaseTemporary(blocks);
+            return result;
+        }
+
+        private static void CopyEncodedBlocks(CommandBuffer cmd, RenderTargetIdentifier blocks, int columns, int rows,
+            Texture dst, int slice, int mip, int x, int y)
+        {
+            int w = Math.Max(1, dst.width >> mip), h = Math.Max(1, dst.height >> mip);
+            uint bx = GraphicsFormatUtility.GetBlockWidth(dst.graphicsFormat);
+            uint by = GraphicsFormatUtility.GetBlockHeight(dst.graphicsFormat);
+            if (x == 0 && y == 0 && columns == (w + bx - 1) / bx && rows == (h + by - 1) / by &&
+                (w % bx != 0 || h % by != 0))
+                cmd.CopyTexture(blocks, 0, 0, dst, slice, mip);
+            else
+                cmd.CopyTexture(blocks, 0, 0, 0, 0, columns, rows, dst, slice, mip, x, y);
+        }
+
+        private static void CopyEncodedMip(CommandBuffer cmd, int refinementKernel, RenderTargetIdentifier source,
+            RenderTargetIdentifier blocks, int width, int height, int sourceMip, int columns, int rows, uint mode,
+            Texture destination, int destinationSlice, int destinationMip, int x, int y,
+            AstcGpuTimestamp timestamp = null, ComputeBuffer captureBlocks = null,
+            AstcGlesMipTailTransfer glesTail = null, bool refineEndpoint = false, int sourceYOffset = 0)
+        {
+            if (refinementKernel >= 0 || refineEndpoint)
+            {
+                cmd.GetTemporaryRT(s_PropTempRefinedBlocks, CreateBlockRTDescriptor(columns, rows), FilterMode.Point);
+                var result = new RenderTargetIdentifier(s_PropTempRefinedBlocks);
+                if (refineEndpoint)
+                    RecordAlphaEndpointFour(cmd, source, blocks, result, width, height, sourceMip, columns, rows, sourceYOffset);
+                else
+                    RecordRefineBlocks(cmd, refinementKernel, source, blocks, result, width, height, sourceMip, columns, rows, mode);
+                blocks = result;
+            }
+            if (timestamp != null && timestamp.MeasureCopyPhase)
+                timestamp.RecordBeforeCopy(cmd);
+            bool copyToTailBuffer = glesTail != null && glesTail.IncludesMip(destinationMip);
+            if (!copyToTailBuffer)
+            {
+                CopyEncodedBlocks(cmd, blocks, columns, rows, destination, destinationSlice, destinationMip, x, y);
+            }
+            else
+            {
+                int fullCols = glesTail.FullCols(destinationMip);
+                int fullRows = glesTail.FullRows(destinationMip);
+                int edgeCount = glesTail.EdgeCount(destinationMip);
+                cmd.SetComputeTextureParam(s_CopyShader, s_CopyEdgeKernel, s_PropSrcBlockTex, blocks);
+                cmd.SetComputeBufferParam(s_CopyShader, s_CopyEdgeKernel, s_PropDestBuffer, glesTail.Buffer);
+                cmd.SetComputeIntParam(s_CopyShader, s_PropBufferBlockOffset, glesTail.BlockOffset(destinationMip));
+                cmd.SetComputeIntParam(s_CopyShader, s_PropFullCols, fullCols);
+                cmd.SetComputeIntParam(s_CopyShader, s_PropFullRows, fullRows);
+                cmd.SetComputeIntParam(s_CopyShader, s_PropHasRight, glesTail.HasRight(destinationMip) ? 1 : 0);
+                cmd.SetComputeIntParam(s_CopyShader, s_PropHasBottom, glesTail.HasBottom(destinationMip) ? 1 : 0);
+                cmd.SetComputeIntParam(s_CopyShader, s_PropHasCorner, glesTail.HasCorner(destinationMip) ? 1 : 0);
+                cmd.DispatchCompute(s_CopyShader, s_CopyEdgeKernel, (edgeCount + 63) / 64, 1, 1);
+                if (fullCols > 0 && fullRows > 0)
+                    cmd.CopyTexture(blocks, 0, 0, 0, 0, fullCols, fullRows, destination, destinationSlice, destinationMip, x, y);
+            }
+            timestamp?.RecordEnd(cmd);
+            if (captureBlocks != null)
+            {
+                cmd.SetComputeTextureParam(s_CopyShader, s_CopyKernel, s_PropSrcBlockTex, blocks);
+                cmd.SetComputeBufferParam(s_CopyShader, s_CopyKernel, s_PropDestBuffer, captureBlocks);
+                cmd.SetComputeIntParam(s_CopyShader, s_PropBlockCountX, columns);
+                cmd.SetComputeIntParam(s_CopyShader, s_PropBlockCountY, rows);
+                cmd.SetComputeIntParam(s_CopyShader, s_PropBufferBlockOffset, 0);
+                cmd.DispatchCompute(s_CopyShader, s_CopyKernel, (columns + 7) / 8, (rows + 7) / 8, 1);
+            }
+            if (refinementKernel >= 0 || refineEndpoint)
+                cmd.ReleaseTemporaryRT(s_PropTempRefinedBlocks);
         }
 
         private static int CalculateTotalBlocks(int width, int height, int mipCount, uint blockX, uint blockY)
@@ -856,12 +1398,15 @@ namespace Aperture.Astcenc.Runtime
                 return null;
 
             uint qualityTier = MapQualityTier(quality);
-            if (!TryGetEncoderShader(slot, isHdr, qualityTier, out ComputeShader shader, out int kernel))
+            if (!TryGetEncoderShader(slot, isHdr, qualityTier, out ComputeShader shader, out int kernel,
+                    useLdrFour: UseLdrFour(source.graphicsFormat, textureType, useAlphaWeight, blockSize),
+                    useNormalFour: UseNormalFour(source.graphicsFormat, textureType, blockSize), isSrgb: isSRGB))
                 return null;
 
             bool useFloat16Mip = (isHdr || isSRGB) && textureType != TextureType.Normal;
             int mipKernel = textureType == TextureType.Normal ? s_MipKernelNormal : s_MipKernelColor;
 
+            int refinementKernel = GetRefinementKernel(blockSize, qualityTier, mode, isSRGB, useAlphaWeight);
             ComputeBuffer buffer = AcquireBlockBuffer(totalBlocks);
             RenderTexture prevMipRT = null;
             RenderTexture currMipRT = null;
@@ -918,20 +1463,58 @@ namespace Aperture.Astcenc.Runtime
                     blockRT = RenderTexture.GetTemporary(CreateBlockRTDescriptor(blockCountX, blockCountY));
                     blockRT.Create();
 
-                    shader.SetTexture(kernel, s_PropSourceTex, encodeSrc);
-                    shader.SetTexture(kernel, s_PropDestTex, blockRT);
-                    SetCommonUniforms(shader, mipW, mipH, encodeSrcMip, blockCountX, blockCountY, mode, encodeIsSRGB, useAlphaWeight, qualityTier);
+                    bool sixLdr = false;
+                    bool alphaFour = false;
+                    bool weathered = mip == 0 && TryDispatchOwnedWeatheredFour(source, blockRT, textureType, blockSize,
+                        qualityTier, mode, useAlphaWeight);
+                    if (!weathered && !(sixLdr = TryDispatchFiveLdr(encodeSrc, encodeSrcMip, blockRT, mipW, mipH,
+                        blockCountX, blockCountY, blockSize, qualityTier, mode, encodeIsSRGB, useAlphaWeight) ||
+                        TryDispatchFiveHdr(encodeSrc, encodeSrcMip, blockRT, mipW, mipH,
+                        blockCountX, blockCountY, blockSize, qualityTier, mode, useAlphaWeight) ||
+                        TryDispatchSixLdr(encodeSrc, encodeSrcMip, blockRT, mipW, mipH,
+                        blockCountX, blockCountY, blockSize, qualityTier, mode, encodeIsSRGB, useAlphaWeight) ||
+                        TryDispatchTenLdr(encodeSrc, encodeSrcMip, blockRT, mipW, mipH,
+                        blockCountX, blockCountY, blockSize, qualityTier, mode, encodeIsSRGB, useAlphaWeight) ||
+                        TryDispatchTenHdr(encodeSrc, encodeSrcMip, blockRT, mipW, mipH,
+                        blockCountX, blockCountY, blockSize, qualityTier, mode, useAlphaWeight) ||
+                        TryDispatchTwelveLdr(encodeSrc, encodeSrcMip, blockRT, mipW, mipH,
+                        blockCountX, blockCountY, blockSize, qualityTier, mode, encodeIsSRGB, useAlphaWeight) ||
+                        TryDispatchTwelveHdr(encodeSrc, encodeSrcMip, blockRT, mipW, mipH,
+                        blockCountX, blockCountY, blockSize, qualityTier, mode, useAlphaWeight)) &&
+                        CanSelectBlocks(source.graphicsFormat, textureType, useAlphaWeight, blockSize, qualityTier, mipW, mipH))
+                        SelectBlocksImmediate(encodeSrc, encodeSrcMip, blockRT, mipW, mipH, blockSize, qualityTier, mode, refinementKernel);
+                    else if (!weathered && !sixLdr && !(alphaFour = TryDispatchAlphaFour(encodeSrc, blockRT, mipW, mipH, encodeSrcMip,
+                        blockCountX, blockCountY, textureType, useAlphaWeight, blockSize, qualityTier, mode)) &&
+                        !TryDispatchGradientFour(shader, encodeSrc, blockRT, mipW, mipH, encodeSrcMip,
+                        blockCountX, blockCountY, mode, qualityTier) &&
+                        !TryDispatchHdrFourTiers(encodeSrc, blockRT, mipW, mipH, encodeSrcMip,
+                        blockCountX, blockCountY, blockSize, qualityTier, mode))
+                    {
+                        int mipEncodeKernel = GetNormalAlignedKernel(shader, kernel, qualityTier, mipW, mipH);
+                        if (CanGatherNormalFour(shader, encodeSrc, mipEncodeKernel, encodeSrcMip, out int gatherKernel))
+                        {
+                            mipEncodeKernel = gatherKernel;
+                            shader.SetVector(s_NormalGatherInvSize, new Vector4(1f / mipW, 1f / mipH, 0f, 0f));
+                        }
+                        shader.SetTexture(mipEncodeKernel, s_PropSourceTex, encodeSrc);
+                        shader.SetTexture(mipEncodeKernel, s_PropDestTex, blockRT);
+                        SetCommonUniforms(shader, mipW, mipH, encodeSrcMip, blockCountX, blockCountY, mode, encodeIsSRGB, useAlphaWeight, qualityTier);
 
-                    int groupsX = (blockCountX + 7) >> 3;
-                    int groupsY = GetDispatchGroupsY(blockCountY, blockSize);
-                    shader.Dispatch(kernel, groupsX, groupsY, 1);
+                        var groups = GetEncoderDispatchSize(blockCountX, blockCountY, blockSize, isHdr, qualityTier);
+                        shader.Dispatch(mipEncodeKernel, groups.x, groups.y, groups.z);
 
+                    }
+                    if (!sixLdr && refinementKernel >= 0)
+                        blockRT = RefineBlocks(refinementKernel, encodeSrc, blockRT, mipW, mipH, encodeSrcMip, mode);
+                    if (!weathered && !alphaFour && SupportsAlphaEndpointFour(source.graphicsFormat, textureType,
+                            useAlphaWeight, blockSize, qualityTier, mode, mipW, mipH))
+                        blockRT = RefineAlphaEndpointFour(encodeSrc, blockRT, mipW, mipH, encodeSrcMip);
                     s_CopyShader.SetTexture(s_CopyKernel, s_PropSrcBlockTex, blockRT);
                     s_CopyShader.SetBuffer(s_CopyKernel, s_PropDestBuffer, buffer);
                     s_CopyShader.SetInt(s_PropBlockCountX, blockCountX);
                     s_CopyShader.SetInt(s_PropBlockCountY, blockCountY);
                     s_CopyShader.SetInt(s_PropBufferBlockOffset, blockOffset);
-                    s_CopyShader.Dispatch(s_CopyKernel, groupsX, (blockCountY + 7) >> 3, 1);
+                    s_CopyShader.Dispatch(s_CopyKernel, (blockCountX + 7) >> 3, (blockCountY + 7) >> 3, 1);
 
                     RenderTexture.ReleaseTemporary(blockRT);
                     blockRT = null;
@@ -1185,7 +1768,15 @@ namespace Aperture.Astcenc.Runtime
             int destY,
             bool useAlphaWeight,
             int sourceSlice = 0,
-            int destSlice = 0)
+            int destSlice = 0,
+            AstcGpuTimestamp timestamp = null,
+            ComputeBuffer captureBlocks = null,
+            AstcGlesMipTailTransfer glesTail = null,
+            HdrArguments hdrArguments = null,
+            bool callerOwnsCommand = false,
+            bool generatedFourTrials = false,
+            bool naturalGenerated = false,
+            bool fuseHdrMip1 = false)
         {
             if (cmd == null)
                 throw new ArgumentNullException(nameof(cmd));
@@ -1232,11 +1823,21 @@ namespace Aperture.Astcenc.Runtime
             int mipH = Math.Max(1, source.height >> sourceMip);
             int blockCountX = (mipW + (int)bx - 1) / (int)bx;
             int blockCountY = (mipH + (int)by - 1) / (int)by;
+            if (captureBlocks != null)
+            {
+                if (captureBlocks.stride != 16 || captureBlocks.count < blockCountX * blockCountY)
+                    throw new ArgumentException("Capture buffer must hold one 16-byte element per encoded block.", nameof(captureBlocks));
+                if (!EnsureCopyShaderLoaded())
+                    throw new InvalidOperationException("Could not load the ASTC capture copy shader.");
+            }
 
             int dstMipW = Math.Max(1, destination.width >> destMip);
             int dstMipH = Math.Max(1, destination.height >> destMip);
-            int alignedDstW = ((dstMipW + (int)bx - 1) / (int)bx) * (int)bx;
-            int alignedDstH = ((dstMipH + (int)by - 1) / (int)by) * (int)by;
+            bool canCopyTail = destX == 0 && destY == 0 && mipW == dstMipW && mipH == dstMipH &&
+                (CanCopyAndroidMipTail(dstMipW, dstMipH, blockSize) || (glesTail != null && glesTail.IncludesMip(destMip)));
+            bool allowPartialExtent = !RequiresAlignedDirectCopy || canCopyTail;
+            int alignedDstW = allowPartialExtent ? ((dstMipW + (int)bx - 1) / (int)bx) * (int)bx : dstMipW;
+            int alignedDstH = allowPartialExtent ? ((dstMipH + (int)by - 1) / (int)by) * (int)by : dstMipH;
 
             if (destX < 0 || (destX % (int)bx) != 0 || destX + blockCountX * (int)bx > alignedDstW)
                 throw new ArgumentOutOfRangeException(nameof(destX), destX, $"destX must be a non-negative multiple of {bx} and fit within destination mip width {dstMipW}.");
@@ -1249,14 +1850,28 @@ namespace Aperture.Astcenc.Runtime
                 throw new NotSupportedException(stripError);
 
             uint qualityTier = MapQualityTier(quality);
-            if (!TryGetEncoderShader(slot, isHdr, qualityTier, out ComputeShader shader, out int kernel))
+            if (!TryGetEncoderShader(slot, isHdr, qualityTier, out ComputeShader shader, out int kernel,
+                    useLdrFour: UseLdrFour(source.graphicsFormat, textureType, useAlphaWeight, blockSize),
+                    useNormalFour: UseNormalFour(source.graphicsFormat, textureType, blockSize), isSrgb: isSRGB))
                 throw new InvalidOperationException($"Failed to load GPU ASTC encoder shader for block size {blockSize} (HDR={isHdr}).");
 
+            int refinementKernel = GetRefinementKernel(blockSize, qualityTier, mode, isSRGB, useAlphaWeight);
             // Temp RT lifetime is owned by the CommandBuffer, so it stays valid however late the buffer executes.
+            kernel = GetNormalAlignedKernel(shader, kernel, qualityTier, mipW, mipH);
+            if (s_NormalMipZeroThoroughAlignedKernel >= 0 && qualityTier == 2u &&
+                sourceMip == 0 && mipW == 1024 && mipH == 1024 && shader == s_SpecializedFourShaders[1] &&
+                kernel == s_MobileNormalAlignedKernels[2])
+                kernel = s_NormalMipZeroThoroughAlignedKernel;
+            if (CanGatherNormalFour(shader, source, kernel, sourceMip, out int gatherKernel))
+            {
+                kernel = gatherKernel;
+                cmd.SetComputeVectorParam(shader, s_NormalGatherInvSize, new Vector4(1f / mipW, 1f / mipH, 0f, 0f));
+            }
             var tempRT = new RenderTargetIdentifier(s_PropTempBlocksRT);
             cmd.GetTemporaryRT(s_PropTempBlocksRT, CreateBlockRTDescriptor(blockCountX, blockCountY), FilterMode.Point);
 
             bool needsSliceExtract = source.dimension != TextureDimension.Tex2D;
+            bool legacyBound = needsSliceExtract;
             if (needsSliceExtract)
             {
                 var sliceDesc = new RenderTextureDescriptor(mipW, mipH, source.graphicsFormat, 0)
@@ -1272,19 +1887,90 @@ namespace Aperture.Astcenc.Runtime
                 cmd.SetComputeTextureParam(shader, kernel, s_PropSourceTex, tempSliceRT);
                 SetCommonUniforms(cmd, shader, mipW, mipH, 0, blockCountX, blockCountY, mode, isSRGB, useAlphaWeight, qualityTier);
             }
-            else
+
+            void BindLegacyShaderIfNeeded()
             {
+                if (legacyBound)
+                    return;
+                legacyBound = true;
                 cmd.SetComputeTextureParam(shader, kernel, s_PropSourceTex, source);
                 SetCommonUniforms(cmd, shader, mipW, mipH, sourceMip, blockCountX, blockCountY, mode, isSRGB, useAlphaWeight, qualityTier);
             }
 
-            cmd.SetComputeTextureParam(shader, kernel, s_PropDestTex, tempRT);
+            RenderTargetIdentifier refineSource = needsSliceExtract ? new RenderTargetIdentifier(s_PropTempSliceRT) : new RenderTargetIdentifier(source);
+            bool fullMip = destX == 0 && destY == 0 && mipW == dstMipW && mipH == dstMipH;
+            bool sixLdr = false;
+            bool alphaFour = false;
+            if (hdrArguments?.Weathered == true && fullMip && sourceMip == 0)
+                RecordOrmWeatheredFour(cmd, refineSource, tempRT, mipW, mipH, blockCountX, blockCountY,
+                    qualityTier, timestamp, hdrArguments);
+            else if (TryRecordFiveLdr(cmd, refineSource, needsSliceExtract ? 0 : sourceMip, tempRT, mipW, mipH,
+                blockCountX, blockCountY, blockSize, qualityTier, mode, isSRGB, useAlphaWeight, timestamp) ||
+                TryRecordFiveHdr(cmd, refineSource, needsSliceExtract ? 0 : sourceMip, tempRT, mipW, mipH,
+                blockCountX, blockCountY, blockSize, qualityTier, mode, useAlphaWeight, timestamp) ||
+                TryRecordSixLdr(cmd, refineSource, needsSliceExtract ? 0 : sourceMip, tempRT, mipW, mipH,
+                blockCountX, blockCountY, blockSize, qualityTier, mode, isSRGB, useAlphaWeight, timestamp) ||
+                TryRecordSixHdr(cmd, refineSource, needsSliceExtract ? 0 : sourceMip, tempRT, mipW, mipH,
+                blockCountX, blockCountY, blockSize, qualityTier, mode, useAlphaWeight, timestamp) ||
+                TryRecordEightLdr(cmd, refineSource, needsSliceExtract ? 0 : sourceMip, tempRT, mipW, mipH,
+                blockCountX, blockCountY, blockSize, qualityTier, mode, isSRGB, useAlphaWeight, timestamp) ||
+                TryRecordEightHdr(cmd, refineSource, needsSliceExtract ? 0 : sourceMip, tempRT, mipW, mipH,
+                blockCountX, blockCountY, blockSize, qualityTier, mode, useAlphaWeight, timestamp) ||
+                TryRecordTenLdr(cmd, refineSource, needsSliceExtract ? 0 : sourceMip, tempRT, mipW, mipH,
+                blockCountX, blockCountY, blockSize, qualityTier, mode, isSRGB, useAlphaWeight, timestamp) ||
+                TryRecordTenHdr(cmd, refineSource, needsSliceExtract ? 0 : sourceMip, tempRT, mipW, mipH,
+                blockCountX, blockCountY, blockSize, qualityTier, mode, useAlphaWeight, timestamp) ||
+                TryRecordTwelveLdr(cmd, refineSource, needsSliceExtract ? 0 : sourceMip, tempRT, mipW, mipH,
+                blockCountX, blockCountY, blockSize, qualityTier, mode, isSRGB, useAlphaWeight, timestamp) ||
+                TryRecordTwelveHdr(cmd, refineSource, needsSliceExtract ? 0 : sourceMip, tempRT, mipW, mipH,
+                blockCountX, blockCountY, blockSize, qualityTier, mode, useAlphaWeight, timestamp))
+            {
+                sixLdr = true;
+            }
+            else if (destination is Texture2D && CanSelectBlocks(source.graphicsFormat, textureType, useAlphaWeight, blockSize, qualityTier, mipW, mipH))
+            {
+                BindLegacyShaderIfNeeded();
+                bool useScratchDecode = glesTail != null && glesTail.IncludesMip(destMip);
+                Texture selectTarget = useScratchDecode ? GetSelectionScratch(blockSize, blockCountX, blockCountY) : destination;
+                int selectMip = useScratchDecode ? 0 : destMip;
+                int selectX = useScratchDecode ? 0 : destX;
+                int selectY = useScratchDecode ? 0 : destY;
+                RecordBlockSelection(cmd, refineSource, needsSliceExtract ? 0 : sourceMip, tempRT, selectTarget, selectMip, selectX, selectY,
+                    mipW, mipH, blockCountX, blockCountY, blockSize, qualityTier, mode, refinementKernel, timestamp);
+            }
+            else
+            {
+                BindLegacyShaderIfNeeded();
+                if (!TryRecordOrmFour(cmd, refineSource, source.graphicsFormat, tempRT, mipW, mipH,
+                    needsSliceExtract ? 0 : sourceMip, blockCountX, blockCountY, textureType, useAlphaWeight,
+                    blockSize, qualityTier, mode, timestamp) &&
+                    !(alphaFour = TryRecordAlphaFour(cmd, refineSource, source.graphicsFormat, tempRT, mipW, mipH,
+                    needsSliceExtract ? 0 : sourceMip, blockCountX, blockCountY, textureType, useAlphaWeight,
+                    blockSize, qualityTier, mode, fullMip && sourceMip == 0, timestamp, hdrArguments, generatedFourTrials, naturalGenerated,
+                        callerOwnsCommand && source is Texture2D && destination is Texture2D)) &&
+                    !(fullMip && TryRecordGradientFour(cmd, shader, kernel, refineSource, source.graphicsFormat, tempRT, mipW, mipH,
+                    sourceMip, blockCountX, blockCountY, mode, qualityTier, timestamp, hdrArguments)) &&
+                    !(callerOwnsCommand && hdrArguments == null && fullMip && !needsSliceExtract &&
+                        destination is Texture2D && textureType == TextureType.Default && !useAlphaWeight &&
+                        TryRecordCommandLocalHdr(cmd, refineSource, source.graphicsFormat, tempRT,
+                            mipW, mipH, sourceMip, blockCountX, blockCountY, blockSize, qualityTier, mode, timestamp)) &&
+                    !TryRecordHdrFourTiers(cmd, refineSource, source.graphicsFormat, tempRT, mipW, mipH,
+                    needsSliceExtract ? 0 : sourceMip, blockCountX, blockCountY, blockSize, qualityTier, mode, timestamp, hdrArguments,
+                    fuseMip1: fuseHdrMip1))
+                {
+                    cmd.SetComputeTextureParam(shader, kernel, s_PropDestTex, tempRT);
 
-            int groupsX = (blockCountX + 7) >> 3;
-            int groupsY = GetDispatchGroupsY(blockCountY, blockSize);
-            cmd.DispatchCompute(shader, kernel, groupsX, groupsY, 1);
-
-            cmd.CopyTexture(tempRT, 0, 0, 0, 0, blockCountX, blockCountY, destination, destSlice, destMip, destX, destY);
+                    var groups = GetEncoderDispatchSize(blockCountX, blockCountY, blockSize, isHdr, qualityTier);
+                    timestamp?.RecordStart(cmd);
+                    cmd.DispatchCompute(shader, kernel, groups.x, groups.y, groups.z);
+                }
+            }
+            bool refineEndpoint = !alphaFour && hdrArguments?.Weathered != true &&
+                SupportsAlphaEndpointFour(source.graphicsFormat, textureType, useAlphaWeight, blockSize,
+                    qualityTier, mode, mipW, mipH);
+            CopyEncodedMip(cmd, sixLdr ? -1 : refinementKernel, refineSource, tempRT, mipW, mipH, needsSliceExtract ? 0 : sourceMip,
+                blockCountX, blockCountY, mode, destination, destSlice, destMip, destX, destY, timestamp, captureBlocks,
+                glesTail, refineEndpoint: refineEndpoint);
             cmd.ReleaseTemporaryRT(s_PropTempBlocksRT);
             if (needsSliceExtract)
             {
@@ -1421,14 +2107,21 @@ namespace Aperture.Astcenc.Runtime
             CompressQuality quality,
             int mipCount,
             bool useAlphaWeight,
-            bool willGenMips)
+            bool willGenMips,
+            AstcGlesMipTailTransfer glesTail = null,
+            HdrArguments hdrArguments = null,
+            HdrArguments mediumAtlas = null)
         {
             if (!willGenMips)
             {
+                bool reuseHdrQueue = hdrArguments != null && textureType != TextureType.Normal &&
+                    IsFloatingPointFormat(source.graphicsFormat) && MapQualityTier(quality) <= 1u;
                 for (int mip = 0; mip < mipCount; mip++)
                 {
-                    Encode(cmd, source, dst, textureType, blockSize, quality, mip, mip, 0, 0, useAlphaWeight);
+                    Encode(cmd, source, dst, textureType, blockSize, quality, mip, mip, 0, 0, useAlphaWeight,
+                        glesTail: glesTail, hdrArguments: mip == 0 || reuseHdrQueue ? hdrArguments : null);
                 }
+                glesTail?.RecordUpload(cmd);
                 return;
             }
 
@@ -1438,18 +2131,129 @@ namespace Aperture.Astcenc.Runtime
 
             uint mode = ResolveShaderMode(source.graphicsFormat, textureType, out bool isSRGB, out bool isHdr);
             uint qualityTier = MapQualityTier(quality);
-            if (!TryGetEncoderShader(slot, isHdr, qualityTier, out ComputeShader shader, out int kernel))
+            if (!TryGetEncoderShader(slot, isHdr, qualityTier, out ComputeShader shader, out int kernel,
+                    useLdrFour: UseLdrFour(source.graphicsFormat, textureType, useAlphaWeight, blockSize),
+                    useNormalFour: UseNormalFour(source.graphicsFormat, textureType, blockSize), isSrgb: isSRGB))
                 throw new InvalidOperationException($"Failed to load GPU ASTC encoder shader for block size {blockSize} (HDR={isHdr}).");
             bool useFloat16Mip = (isHdr || isSRGB) && textureType != TextureType.Normal;
             int mipKernel = textureType == TextureType.Normal ? s_MipKernelNormal : s_MipKernelColor;
 
-            // Mip 0: encode directly from source
-            Encode(cmd, source, dst, textureType, blockSize, quality, 0, 0, 0, 0, useAlphaWeight);
+            int terminalStart = GetNormalTerminalStart(source, textureType, blockSize, qualityTier,
+                mipCount, glesTail, shader);
+            if (terminalStart < mipCount && !useAlphaWeight && source.width == 1024 && mipCount == 11 &&
+                s_MipKernelNormal2x2 >= 0 &&
+                TryRecordNormalFusedLoads(cmd, source, dst, terminalStart, glesTail, shader, kernel, mode, qualityTier))
+                return;
 
+            if (TryRecordFiveHdrFullMipGles(cmd, source, dst, blockSize, qualityTier, mode, useAlphaWeight, mipCount, glesTail) ||
+                TryRecordSixHdrFullMipGles(cmd, source, dst, blockSize, qualityTier, mode, useAlphaWeight, mipCount, glesTail) ||
+                TryRecordTenHdrFullMipGles(cmd, source, dst, blockSize, qualityTier, mode, useAlphaWeight, mipCount, glesTail) ||
+                TryRecordTwelveHdrFullMipGles(cmd, source, dst, blockSize, qualityTier, mode, useAlphaWeight, mipCount, glesTail))
+                return;
+
+            // Mip 0: encode directly from source
+            int refinementKernel = GetRefinementKernel(blockSize, qualityTier, mode, isSRGB, useAlphaWeight);
+            bool generatedFourTrials = CanUseGeneratedFourTrials(source, mipCount, glesTail, hdrArguments,
+                qualityTier, mode, textureType, blockSize, useAlphaWeight);
+            bool naturalGenerated = !useAlphaWeight && glesTail != null && mipCount == 11 &&
+                HasGeneratedMediumBuffers(hdrArguments) && blockSize == AstcEnumValues.Block4x4 &&
+                CanRecordNaturalGenerated(source, textureType, qualityTier);
+            bool fuseHdrMip1 = qualityTier == 0u && hdrArguments != null &&
+                CanRecordUnifiedHdrMipAtlas(source, textureType, blockSize, qualityTier, mode, useAlphaWeight, mipCount, glesTail) &&
+                CanFuseHdrFastMip1();
+            if (fuseHdrMip1)
+            {
+                cmd.GetTemporaryRT(s_HdrJoinedMip2, CreateMipRTDescriptor(256, 256, true), FilterMode.Point);
+                cmd.GetTemporaryRT(s_HdrJoinedBlocks, CreateBlockRTDescriptor(128, 255), FilterMode.Point);
+            }
+            s_HdrJoinedFusedMip1 = false;
+            Encode(cmd, source, dst, textureType, blockSize, quality, 0, 0, 0, 0, useAlphaWeight,
+                glesTail: glesTail, hdrArguments: hdrArguments, generatedFourTrials: generatedFourTrials, naturalGenerated: naturalGenerated,
+                fuseHdrMip1: fuseHdrMip1);
+            bool fusedHdrMip1Recorded = s_HdrJoinedFusedMip1;
+            if (fuseHdrMip1 && !fusedHdrMip1Recorded)
+            {
+                cmd.ReleaseTemporaryRT(s_HdrJoinedBlocks);
+                cmd.ReleaseTemporaryRT(s_HdrJoinedMip2);
+            }
+            if (generatedFourTrials)
+            {
+                var counter = new RenderTargetIdentifier(s_AlphaFourCounter);
+                RecordGeneratedRoutePreparation(cmd, hdrArguments.AlphaThoroughRoutes, counter);
+                cmd.ReleaseTemporaryRT(s_AlphaFourCounter);
+            }
+
+            if (TryRecordUnifiedLdrMipAtlas(cmd, source, dst, textureType, blockSize, qualityTier, mode,
+                useAlphaWeight, mipCount, glesTail))
+                return;
+
+            if (TryRecordUnifiedHdrMipAtlas(cmd, source, dst, textureType, blockSize, qualityTier, mode,
+                useAlphaWeight, mipCount, glesTail, skipMip1: fusedHdrMip1Recorded))
+                return;
+
+            if (CanRecordLdrMipAtlas(source, textureType, blockSize, qualityTier, mode, useAlphaWeight, mipCount, glesTail))
+            {
+                RecordLdrMipAtlas(cmd, source, dst, glesTail);
+                return;
+            }
+
+            if (TryRecordLinearFastMipAtlas(cmd, source, dst, blockSize, qualityTier, mode, textureType,
+                useAlphaWeight, mipCount, glesTail))
+                return;
+
+            bool selectiveMedium = isHdr && qualityTier == 1u && hdrArguments?.SelectiveWork != null;
+            bool batchMipPair = CanBatchHdrMipPair(source, textureType, blockSize, qualityTier, mipCount, useAlphaWeight, selectiveMedium);
+            bool useFixedNormalMip = s_MipKernelNormal2x2 >= 0 && !isSRGB && !isHdr &&
+                qualityTier == 0u && mipCount >= 3 &&
+                UseNormalFour(source.graphicsFormat, textureType, blockSize);
             int prevMipId = 0;
             var tempBlocksRT = new RenderTargetIdentifier(s_PropTempBlocksRT);
 
-            for (int mip = 1; mip < mipCount; mip++)
+            bool hdrTerminal = hdrArguments != null && CanRecordHdrTerminal(source, textureType, blockSize,
+                qualityTier, mode, mipCount, useAlphaWeight, batchMipPair, glesTail);
+            if (hdrTerminal)
+                terminalStart = k_HdrTerminalFirstMip;
+            int firstGeneratedMip = 1;
+            if (CanRecordFastMipAtlas(source, mipCount, qualityTier, mode, batchMipPair, hdrArguments))
+            {
+                prevMipId = RecordFastMipAtlas(cmd, source, dst, hdrArguments, mode);
+                if (TryRecordHdrFastSuffix(cmd, prevMipId, dst, glesTail, mode))
+                {
+                    cmd.ReleaseTemporaryRT(prevMipId);
+                    return;
+                }
+                firstGeneratedMip = 5;
+            }
+            else if (mediumAtlas != null)
+            {
+                prevMipId = RecordMediumAtlas(cmd, source, dst, mediumAtlas, mode);
+                if (TryRecordHdrMediumSuffix(cmd, prevMipId, dst, glesTail, mode))
+                {
+                    cmd.ReleaseTemporaryRT(prevMipId);
+                    return;
+                }
+                firstGeneratedMip = 5;
+            }
+            if (TryRecordFiveLdrMipAtlas(cmd, source, dst, textureType, blockSize, mode,
+                isSRGB && textureType != TextureType.Normal, useAlphaWeight, mipCount, glesTail) ||
+                TryRecordFiveHdrMipAtlas(cmd, source, dst, blockSize, mode, useAlphaWeight, mipCount, glesTail) ||
+                TryRecordSixLdrMipAtlas(cmd, source, dst, textureType, blockSize, mode,
+                isSRGB && textureType != TextureType.Normal, useAlphaWeight, mipCount, glesTail) ||
+                TryRecordSixHdrMipAtlas(cmd, source, dst, blockSize, mode, useAlphaWeight, mipCount, glesTail) ||
+                TryRecordEightLdrMipAtlas(cmd, source, dst, textureType, blockSize, mode,
+                isSRGB && textureType != TextureType.Normal, useAlphaWeight, mipCount, glesTail) ||
+                TryRecordEightHdrMipAtlas(cmd, source, dst, blockSize, mode, useAlphaWeight, mipCount, glesTail) ||
+                TryRecordTenLdrMipAtlas(cmd, source, dst, textureType, blockSize, mode,
+                isSRGB && textureType != TextureType.Normal, useAlphaWeight, mipCount, glesTail) ||
+                TryRecordTenHdrMipAtlas(cmd, source, dst, blockSize, mode, useAlphaWeight, mipCount, glesTail) ||
+                TryRecordTwelveLdrMipAtlas(cmd, source, dst, textureType, blockSize, mode,
+                isSRGB && textureType != TextureType.Normal, useAlphaWeight, mipCount, glesTail) ||
+                TryRecordTwelveHdrMipAtlas(cmd, source, dst, blockSize, mode, useAlphaWeight, mipCount, glesTail))
+            {
+                glesTail?.RecordUpload(cmd);
+                return;
+            }
+            for (int mip = firstGeneratedMip; mip < terminalStart; mip++)
             {
                 int prevW = Math.Max(1, source.width >> (mip - 1));
                 int prevH = Math.Max(1, source.height >> (mip - 1));
@@ -1460,23 +2264,38 @@ namespace Aperture.Astcenc.Runtime
 
                 int currMipId = (mip & 1) == 1 ? s_PropTempMipA : s_PropTempMipB;
                 var currMipRT = new RenderTargetIdentifier(currMipId);
-                cmd.GetTemporaryRT(currMipId, CreateMipRTDescriptor(mipW, mipH, useFloat16Mip), FilterMode.Point);
+                var currMipDescriptor = CreateMipRTDescriptor(mipW, mipH, useFloat16Mip);
+                if (!batchMipPair || mip != 2)
+                    cmd.GetTemporaryRT(currMipId, currMipDescriptor, FilterMode.Point);
+                if (batchMipPair && mip == 1)
+                {
+                    cmd.GetTemporaryRT(s_PropTempMipB, CreateMipRTDescriptor(mipW / 2, mipH / 2, true), FilterMode.Point);
+                    cmd.SetComputeTextureParam(s_HdrMipPairShader, s_HdrMipPairKernel, s_PropMipSrcTex, source);
+                    cmd.SetComputeTextureParam(s_HdrMipPairShader, s_HdrMipPairKernel, s_PropMipDstTex, currMipRT);
+                    cmd.SetComputeTextureParam(s_HdrMipPairShader, s_HdrMipPairKernel, s_PropMipSecondDstTex,
+                        new RenderTargetIdentifier(s_PropTempMipB));
+                    cmd.DispatchCompute(s_HdrMipPairShader, s_HdrMipPairKernel, mipW / 8, mipH / 8, 1);
+                }
+                else if (!batchMipPair || mip != 2)
+                {
+                    int downsampleKernel = useFixedNormalMip && mip <= 2 && ((prevW | prevH) & 1) == 0 &&
+                        prevW >= 2 && prevH >= 2 ? s_MipKernelNormal2x2 : mipKernel;
+                    if (mip == 1)
+                        cmd.SetComputeTextureParam(s_MipShader, downsampleKernel, s_PropMipSrcTex, source);
+                    else
+                        cmd.SetComputeTextureParam(s_MipShader, downsampleKernel, s_PropMipSrcTex, new RenderTargetIdentifier(prevMipId));
 
-                if (mip == 1)
-                    cmd.SetComputeTextureParam(s_MipShader, mipKernel, s_PropMipSrcTex, source);
-                else
-                    cmd.SetComputeTextureParam(s_MipShader, mipKernel, s_PropMipSrcTex, new RenderTargetIdentifier(prevMipId));
-
-                cmd.SetComputeTextureParam(s_MipShader, mipKernel, s_PropMipDstTex, currMipRT);
-                cmd.SetComputeIntParam(s_MipShader, s_PropMipSrcWidth, prevW);
-                cmd.SetComputeIntParam(s_MipShader, s_PropMipSrcHeight, prevH);
-                cmd.SetComputeIntParam(s_MipShader, s_PropMipDstWidth, mipW);
-                cmd.SetComputeIntParam(s_MipShader, s_PropMipDstHeight, mipH);
-                cmd.SetComputeIntParam(s_MipShader, s_PropMipSrcLevel, 0);
-                cmd.SetComputeIntParam(s_MipShader, s_PropMipIsSRGBSrc, (mip == 1 && isSRGB) ? 1 : 0);
-                cmd.SetComputeIntParam(s_MipShader, s_PropMipIsAlphaWeighted, useAlphaWeight ? 1 : 0);
-                cmd.SetComputeIntParam(s_MipShader, s_PropMipIsHdr, isHdr ? 1 : 0);
-                cmd.DispatchCompute(s_MipShader, mipKernel, (mipW + 7) >> 3, (mipH + 7) >> 3, 1);
+                    cmd.SetComputeTextureParam(s_MipShader, downsampleKernel, s_PropMipDstTex, currMipRT);
+                    cmd.SetComputeIntParam(s_MipShader, s_PropMipSrcWidth, prevW);
+                    cmd.SetComputeIntParam(s_MipShader, s_PropMipSrcHeight, prevH);
+                    cmd.SetComputeIntParam(s_MipShader, s_PropMipDstWidth, mipW);
+                    cmd.SetComputeIntParam(s_MipShader, s_PropMipDstHeight, mipH);
+                    cmd.SetComputeIntParam(s_MipShader, s_PropMipSrcLevel, 0);
+                    cmd.SetComputeIntParam(s_MipShader, s_PropMipIsSRGBSrc, (mip == 1 && isSRGB) ? 1 : 0);
+                    cmd.SetComputeIntParam(s_MipShader, s_PropMipIsAlphaWeighted, useAlphaWeight ? 1 : 0);
+                    cmd.SetComputeIntParam(s_MipShader, s_PropMipIsHdr, isHdr ? 1 : 0);
+                    cmd.DispatchCompute(s_MipShader, downsampleKernel, (mipW + 7) >> 3, (mipH + 7) >> 3, 1);
+                }
 
                 if (prevMipId != 0)
                 {
@@ -1485,23 +2304,93 @@ namespace Aperture.Astcenc.Runtime
 
                 bool encodeIsSRGB = isSRGB && textureType != TextureType.Normal;
                 cmd.GetTemporaryRT(s_PropTempBlocksRT, CreateBlockRTDescriptor(blockCountX, blockCountY), FilterMode.Point);
-                cmd.SetComputeTextureParam(shader, kernel, s_PropSourceTex, currMipRT);
-                cmd.SetComputeTextureParam(shader, kernel, s_PropDestTex, tempBlocksRT);
-                SetCommonUniforms(cmd, shader, mipW, mipH, 0, blockCountX, blockCountY, mode, encodeIsSRGB, useAlphaWeight, qualityTier);
-                cmd.DispatchCompute(shader, kernel, (blockCountX + 7) >> 3, GetDispatchGroupsY(blockCountY, blockSize), 1);
-                cmd.CopyTexture(tempBlocksRT, 0, 0, 0, 0, blockCountX, blockCountY, dst, 0, mip, 0, 0);
+                bool mipSixLdr = TryRecordFiveLdr(cmd, currMipRT, 0, tempBlocksRT, mipW, mipH,
+                    blockCountX, blockCountY, blockSize, qualityTier, mode, encodeIsSRGB, useAlphaWeight) ||
+                    TryRecordFiveHdr(cmd, currMipRT, 0, tempBlocksRT, mipW, mipH,
+                    blockCountX, blockCountY, blockSize, qualityTier, mode, useAlphaWeight) ||
+                    TryRecordSixLdr(cmd, currMipRT, 0, tempBlocksRT, mipW, mipH,
+                    blockCountX, blockCountY, blockSize, qualityTier, mode, encodeIsSRGB, useAlphaWeight) ||
+                    TryRecordSixHdr(cmd, currMipRT, 0, tempBlocksRT, mipW, mipH,
+                    blockCountX, blockCountY, blockSize, qualityTier, mode, useAlphaWeight) ||
+                    TryRecordEightLdr(cmd, currMipRT, 0, tempBlocksRT, mipW, mipH,
+                    blockCountX, blockCountY, blockSize, qualityTier, mode, encodeIsSRGB, useAlphaWeight) ||
+                    TryRecordEightHdr(cmd, currMipRT, 0, tempBlocksRT, mipW, mipH,
+                    blockCountX, blockCountY, blockSize, qualityTier, mode, useAlphaWeight) ||
+                    TryRecordTenLdr(cmd, currMipRT, 0, tempBlocksRT, mipW, mipH,
+                    blockCountX, blockCountY, blockSize, qualityTier, mode, encodeIsSRGB, useAlphaWeight) ||
+                    TryRecordTenHdr(cmd, currMipRT, 0, tempBlocksRT, mipW, mipH,
+                    blockCountX, blockCountY, blockSize, qualityTier, mode, useAlphaWeight) ||
+                    TryRecordTwelveLdr(cmd, currMipRT, 0, tempBlocksRT, mipW, mipH,
+                    blockCountX, blockCountY, blockSize, qualityTier, mode, encodeIsSRGB, useAlphaWeight) ||
+                    TryRecordTwelveHdr(cmd, currMipRT, 0, tempBlocksRT, mipW, mipH,
+                    blockCountX, blockCountY, blockSize, qualityTier, mode, useAlphaWeight);
+                if (!mipSixLdr && CanSelectBlocks(source.graphicsFormat, textureType, useAlphaWeight, blockSize, qualityTier, mipW, mipH))
+                {
+                    bool useScratchDecode = glesTail != null && glesTail.IncludesMip(mip);
+                    Texture selectTarget = useScratchDecode ? GetSelectionScratch(blockSize, blockCountX, blockCountY) : dst;
+                    int selectMip = useScratchDecode ? 0 : mip;
+                    RecordBlockSelection(cmd, currMipRT, 0, tempBlocksRT, selectTarget, selectMip, 0, 0, mipW, mipH,
+                        blockCountX, blockCountY, blockSize, qualityTier, mode, refinementKernel);
+                }
+                else if (!mipSixLdr && !TryRecordOrmFour(cmd, currMipRT, source.graphicsFormat, tempBlocksRT, mipW, mipH,
+                    0, blockCountX, blockCountY, textureType, useAlphaWeight, blockSize, qualityTier, mode) &&
+                    !TryRecordHdrFourTiers(cmd, currMipRT, currMipDescriptor.graphicsFormat, tempBlocksRT, mipW, mipH, 0,
+                        blockCountX, blockCountY, blockSize, qualityTier, mode,
+                        hdrArguments: isHdr && (qualityTier == 0u || selectiveMedium) ? hdrArguments : null))
+                {
+                    if (generatedFourTrials && mip <= 3)
+                    {
+                        RecordGeneratedFourTrials(cmd, shader, kernel, currMipRT, tempBlocksRT,
+                            hdrArguments.AlphaThoroughRoutes, mip, mipW, mipH, blockCountX, blockCountY, mode);
+                    }
+                    else
+                    {
+                        int mipEncodeKernel = GetNormalAlignedKernel(shader, kernel, qualityTier, mipW, mipH);
+                        if (qualityTier == 2u && shader == s_SpecializedFourShaders[1])
+                        {
+                            int generatedKernel = mipEncodeKernel == s_MobileNormalAlignedKernels[2]
+                                ? s_NormalGeneratedThoroughAlignedKernel : s_NormalGeneratedThoroughKernel;
+                            if (generatedKernel >= 0)
+                                mipEncodeKernel = generatedKernel;
+                        }
+                        cmd.SetComputeTextureParam(shader, mipEncodeKernel, s_PropSourceTex, currMipRT);
+                        cmd.SetComputeTextureParam(shader, mipEncodeKernel, s_PropDestTex, tempBlocksRT);
+                        SetCommonUniforms(cmd, shader, mipW, mipH, 0, blockCountX, blockCountY, mode, encodeIsSRGB, useAlphaWeight, qualityTier);
+                        var groups = GetEncoderDispatchSize(blockCountX, blockCountY, blockSize, isHdr, qualityTier);
+                        if (naturalGenerated && mip <= 3)
+                            RecordNaturalGeneratedMip(cmd, hdrArguments, shader, mipEncodeKernel, currMipRT,
+                                tempBlocksRT, mip, mipW, blockCountX, mode, qualityTier);
+                        else
+                            cmd.DispatchCompute(shader, mipEncodeKernel, groups.x, groups.y, groups.z);
+                    }
+                }
+                CopyEncodedMip(cmd, mipSixLdr ? -1 : refinementKernel, currMipRT, tempBlocksRT, mipW, mipH, 0,
+                    blockCountX, blockCountY, mode, dst, 0, mip, 0, 0, glesTail: glesTail,
+                    refineEndpoint: SupportsAlphaEndpointFour(source.graphicsFormat, textureType, useAlphaWeight,
+                        blockSize, qualityTier, mode, mipW, mipH));
                 cmd.ReleaseTemporaryRT(s_PropTempBlocksRT);
 
                 prevMipId = currMipId;
+                if (mip == 4 && CanRecordLdrMediumSuffix(source, dst, textureType, blockSize, qualityTier, mode,
+                        useAlphaWeight, mipCount, refinementKernel, glesTail))
+                {
+                    RecordLdrMediumSuffix(cmd, currMipRT, dst, glesTail);
+                    break;
+                }
             }
 
+            if (hdrTerminal)
+                RecordHdrTerminal(cmd, new RenderTargetIdentifier(prevMipId), dst, glesTail, qualityTier, mode);
+            else if (terminalStart < mipCount)
+                RecordNormalTerminal(cmd, new RenderTargetIdentifier(prevMipId), dst, glesTail, terminalStart);
             if (prevMipId != 0)
             {
                 cmd.ReleaseTemporaryRT(prevMipId);
             }
+            glesTail?.RecordUpload(cmd);
         }
 
-        internal static bool CanUseDirectCompress(Texture source, TextureType textureType, BlockSize blockSize, bool includeMipmaps, bool generateMipmaps, out GraphicsFormat astcFormat, out int mipCount, out bool willGenMips)
+        internal static bool CanUseDirectCompress(Texture source, TextureType textureType, BlockSize blockSize, bool includeMipmaps, bool generateMipmaps, out GraphicsFormat astcFormat, out int mipCount, out bool willGenMips, bool allowGlesTail = false)
         {
             astcFormat = GraphicsFormat.None;
             mipCount = 1;
@@ -1514,7 +2403,8 @@ namespace Aperture.Astcenc.Runtime
                 return false;
 
             mipCount = ResolveEffectiveMipCount(source, includeMipmaps, generateMipmaps, out willGenMips);
-            return CanUseDirectCopy(source.width, source.height, mipCount, blockSize, astcFormat);
+            return CanUseDirectCopy(source.width, source.height, mipCount, blockSize, astcFormat) ||
+                (allowGlesTail && CanUseGlesEdgeTransfer(source.width, source.height, mipCount, blockSize, astcFormat));
         }
 
         internal static Texture2D CompressToTexture(
@@ -1550,7 +2440,8 @@ namespace Aperture.Astcenc.Runtime
             int mipCount = ResolveEffectiveMipCount(source, includeMipmaps, generateMipmaps, out bool willGenMips);
 
             // Fast zero-readback path (including GPU-generated mipmaps) when all mip dimensions align cleanly and GPU natively samples ASTC
-            if (CanUseDirectCopy(source.width, source.height, mipCount, blockSize, astcFormat))
+            bool needsGlesEdgeTransfer = CanUseGlesEdgeTransfer(source.width, source.height, mipCount, blockSize, astcFormat);
+            if (CanUseDirectCopy(source.width, source.height, mipCount, blockSize, astcFormat) || needsGlesEdgeTransfer)
             {
 #if UNITY_2022_1_OR_NEWER
                 TextureCreationFlags flags = TextureCreationFlags.DontInitializePixels | TextureCreationFlags.DontUploadUponCreate;
@@ -1562,13 +2453,34 @@ namespace Aperture.Astcenc.Runtime
 
                 var dst = new Texture2D(source.width, source.height, astcFormat, mipCount, flags);
                 var cmd = new CommandBuffer { name = "AstcGpuCompressToTexture" };
+                AstcGlesMipTailTransfer glesTail = null;
+                HdrArguments hdrArguments = null;
+                HdrArguments mediumAtlas = null;
+                bool submitted = false;
                 try
                 {
                     dst.name = source.name;
                     dst.Apply(false, true);
 
-                    RecordDirectCompressToTexture(cmd, source, dst, textureType, blockSize, quality, mipCount, useAlphaWeight, willGenMips);
-                    Graphics.ExecuteCommandBuffer(cmd);
+                    if (needsGlesEdgeTransfer)
+                        glesTail = new AstcGlesMipTailTransfer(dst, blockSize);
+                    uint tier = MapQualityTier(quality);
+                    hdrArguments = isHdr
+                        ? (textureType == TextureType.Default && !useAlphaWeight ? RentOwnedHdrArguments(source, blockSize, tier) : null)
+                        : RentOwnedWeatheredArguments(source, textureType, blockSize, tier, useAlphaWeight) ?? (tier == 0u
+                            ? RentOwnedFastGradientArguments(source, textureType, blockSize, tier, useAlphaWeight)
+                            : RentOwnedAlphaMediumArguments(source, textureType, blockSize, tier, useAlphaWeight) ??
+                                RentOwnedUiPaletteArguments(source, textureType, blockSize, tier, useAlphaWeight) ??
+                                RentOwnedAlphaThoroughArguments(source, textureType, blockSize, tier, useAlphaWeight) ??
+                                RentOwnedNaturalThoroughArguments(source, textureType, blockSize, tier, useAlphaWeight));
+                    PrepareOwnedGeneratedMedium(source, textureType, blockSize, tier, useAlphaWeight,
+                        mipCount, willGenMips, glesTail, hdrArguments);
+                    mediumAtlas = RentMediumAtlas(source, textureType, blockSize, tier,
+                        useAlphaWeight, mipCount, willGenMips, glesTail, hdrArguments);
+                    RecordDirectCompressToTexture(cmd, source, dst, textureType, blockSize, quality, mipCount,
+                        useAlphaWeight, willGenMips, glesTail, hdrArguments, mediumAtlas);
+                    ExecuteOwnedCompression(cmd, hdrArguments, mediumAtlas);
+                    submitted = true;
                     return dst;
                 }
                 catch
@@ -1579,6 +2491,12 @@ namespace Aperture.Astcenc.Runtime
                 finally
                 {
                     cmd.Release();
+                    ReleaseUnsubmittedHdrArguments(hdrArguments);
+                    ReleaseUnsubmittedHdrArguments(mediumAtlas);
+                    if (submitted)
+                        glesTail?.Dispose();
+                    else
+                        glesTail?.CancelUnsubmitted();
                 }
             }
 
@@ -1646,7 +2564,8 @@ namespace Aperture.Astcenc.Runtime
             string texName = source.name;
 
             // Zero-readback GPU-only path (including generated mipmaps) is already non-blocking on the CPU.
-            if (CanUseDirectCopy(width, height, mipCount, blockSize, astcFormat))
+            if (CanUseDirectCopy(width, height, mipCount, blockSize, astcFormat) ||
+                CanUseGlesEdgeTransfer(width, height, mipCount, blockSize, astcFormat))
             {
                 return CompressToTexture(source, textureType, blockSize, quality, includeMipmaps, useAlphaWeight, generateMipmaps);
             }
@@ -1730,9 +2649,12 @@ namespace Aperture.Astcenc.Runtime
                 int slot = BlockSizeToSlot(blockSize);
                 uint mode = ResolveShaderMode(inputTexture.graphicsFormat, textureType, out bool isSRGB, out isHdr);
                 uint qualityTier = MapQualityTier(quality);
-                if (!TryGetEncoderShader(slot, isHdr, qualityTier, out ComputeShader shader, out int kernel))
+                if (!TryGetEncoderShader(slot, isHdr, qualityTier, out ComputeShader shader, out int kernel,
+                        useLdrFour: UseLdrFour(inputTexture.graphicsFormat, textureType, useAlphaWeight, blockSize),
+                        useNormalFour: UseNormalFour(inputTexture.graphicsFormat, textureType, blockSize), isSrgb: isSRGB))
                     return false;
 
+                int refinementKernel = GetRefinementKernel(blockSize, qualityTier, mode, isSRGB, useAlphaWeight);
                 var mipRTs = new RenderTexture[mipCount];
                 try
                 {
@@ -1744,13 +2666,49 @@ namespace Aperture.Astcenc.Runtime
                         int blockH = (mipH + (int)by - 1) / (int)by;
 
                         RenderTexture rt = RenderTexture.GetTemporary(CreateBlockRTDescriptor(blockW, blockH));
-                        rt.Create();
                         mipRTs[mip] = rt;
+                        if (!rt.Create())
+                            throw new InvalidOperationException("Could not create the ASTC in-place block target.");
 
-                        shader.SetTexture(kernel, s_PropSourceTex, inputTexture);
-                        shader.SetTexture(kernel, s_PropDestTex, rt);
-                        SetCommonUniforms(shader, mipW, mipH, mip, blockW, blockH, mode, isSRGB, useAlphaWeight, qualityTier);
-                        shader.Dispatch(kernel, (blockW + 7) >> 3, GetDispatchGroupsY(blockH, blockSize), 1);
+                        bool alphaFour = false;
+                        bool dedicatedFive = TryDispatchFiveLdr(inputTexture, mip, rt, mipW, mipH,
+                            blockW, blockH, blockSize, qualityTier, mode, isSRGB, useAlphaWeight) ||
+                            TryDispatchFiveHdr(inputTexture, mip, rt, mipW, mipH,
+                            blockW, blockH, blockSize, qualityTier, mode, useAlphaWeight) ||
+                            TryDispatchTenLdr(inputTexture, mip, rt, mipW, mipH,
+                            blockW, blockH, blockSize, qualityTier, mode, isSRGB, useAlphaWeight) ||
+                            TryDispatchTenHdr(inputTexture, mip, rt, mipW, mipH,
+                            blockW, blockH, blockSize, qualityTier, mode, useAlphaWeight) ||
+                            TryDispatchTwelveLdr(inputTexture, mip, rt, mipW, mipH,
+                            blockW, blockH, blockSize, qualityTier, mode, isSRGB, useAlphaWeight) ||
+                            TryDispatchTwelveHdr(inputTexture, mip, rt, mipW, mipH,
+                            blockW, blockH, blockSize, qualityTier, mode, useAlphaWeight);
+                        if (!dedicatedFive && CanSelectBlocks(inputTexture.graphicsFormat, textureType, useAlphaWeight, blockSize, qualityTier, mipW, mipH))
+                            SelectBlocksImmediate(inputTexture, mip, rt, mipW, mipH, blockSize, qualityTier, mode, refinementKernel);
+                        else if (!dedicatedFive && !(alphaFour = TryDispatchAlphaFour(inputTexture, rt, mipW, mipH, mip,
+                            blockW, blockH, textureType, useAlphaWeight, blockSize, qualityTier, mode)) &&
+                            !TryDispatchGradientFour(shader, inputTexture, rt, mipW, mipH, mip,
+                            blockW, blockH, mode, qualityTier) &&
+                            !TryDispatchHdrFourTiers(inputTexture, rt, mipW, mipH, mip,
+                            blockW, blockH, blockSize, qualityTier, mode))
+                        {
+                            int mipEncodeKernel = GetNormalAlignedKernel(shader, kernel, qualityTier, mipW, mipH);
+                            if (CanGatherNormalFour(shader, inputTexture, mipEncodeKernel, mip, out int gatherKernel))
+                            {
+                                mipEncodeKernel = gatherKernel;
+                                shader.SetVector(s_NormalGatherInvSize, new Vector4(1f / mipW, 1f / mipH, 0f, 0f));
+                            }
+                            shader.SetTexture(mipEncodeKernel, s_PropSourceTex, inputTexture);
+                            shader.SetTexture(mipEncodeKernel, s_PropDestTex, rt);
+                            SetCommonUniforms(shader, mipW, mipH, mip, blockW, blockH, mode, isSRGB, useAlphaWeight, qualityTier);
+                            var groups = GetEncoderDispatchSize(blockW, blockH, blockSize, isHdr, qualityTier);
+                            shader.Dispatch(mipEncodeKernel, groups.x, groups.y, groups.z);
+                        }
+                        if (refinementKernel >= 0)
+                            mipRTs[mip] = RefineBlocks(refinementKernel, inputTexture, rt, mipW, mipH, mip, mode);
+                        else if (!alphaFour && SupportsAlphaEndpointFour(inputTexture.graphicsFormat, textureType,
+                                useAlphaWeight, blockSize, qualityTier, mode, mipW, mipH))
+                            mipRTs[mip] = RefineAlphaEndpointFour(inputTexture, rt, mipW, mipH, mip);
                     }
 
                     if (!inputTexture.Reinitialize(width, height, astcFormat, mipCount > 1))
@@ -1761,7 +2719,12 @@ namespace Aperture.Astcenc.Runtime
                     for (int mip = 0; mip < mipCount; mip++)
                     {
                         RenderTexture rt = mipRTs[mip];
-                        Graphics.CopyTexture(rt, 0, 0, 0, 0, rt.width, rt.height, inputTexture, 0, mip, 0, 0);
+                        int mipWidth = Math.Max(1, width >> mip);
+                        int mipHeight = Math.Max(1, height >> mip);
+                        if (mipWidth % bx != 0 || mipHeight % by != 0)
+                            Graphics.CopyTexture(rt, 0, 0, inputTexture, 0, mip);
+                        else
+                            Graphics.CopyTexture(rt, 0, 0, 0, 0, rt.width, rt.height, inputTexture, 0, mip, 0, 0);
                     }
 
                     return true;

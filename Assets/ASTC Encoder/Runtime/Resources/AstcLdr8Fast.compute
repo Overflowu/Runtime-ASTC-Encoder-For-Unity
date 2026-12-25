@@ -1,0 +1,3098 @@
+#pragma only_renderers vulkan gles3
+#pragma use_dxc
+#pragma kernel Eight8ResetQueues         F8_RESET=1
+#pragma kernel Eight8CompactQueue        F8_COMPACT=1
+#pragma kernel Fast8Opaque_Only_Srgb     F8_OPAQUE_ONLY=1 ASTC8_FAST_ONLY=1 ASTC8_SRGB=1
+#pragma kernel Fast8Opaque_Only_Lin      F8_OPAQUE_ONLY=1 ASTC8_FAST_ONLY=1
+#pragma kernel Fast8Special_Only_Srgb    F8_SPECIAL_ONLY=1 ASTC8_FAST_ONLY=1 ASTC8_SRGB=1
+#pragma kernel Fast8Special_Only_Lin     F8_SPECIAL_ONLY=1 ASTC8_FAST_ONLY=1
+#pragma kernel Fast8Opaque_Srgb          F8_OPAQUE_SEED=1 ASTC8_SRGB=1
+#pragma kernel Fast8Opaque_Lin           F8_OPAQUE_SEED=1
+#pragma kernel Fast8Opaque_Refit_Srgb    F8_OPAQUE_REFIT=1 ASTC8_SRGB=1
+#pragma kernel Fast8Opaque_Refit_Lin     F8_OPAQUE_REFIT=1
+#pragma kernel Fast8Alpha_Only_Srgb      F8_ALPHA_ONLY=1 ASTC8_FAST_ONLY=1 ASTC8_SRGB=1
+#pragma kernel Fast8Alpha_Only_Lin       F8_ALPHA_ONLY=1 ASTC8_FAST_ONLY=1
+#pragma kernel Fast8Alpha_Srgb           F8_ALPHA_SEED=1 ASTC8_SRGB=1
+#pragma kernel Fast8Alpha_Lin            F8_ALPHA_SEED=1
+#pragma kernel Fast8Norm_Only            F8_NORM=1 ASTC8_FAST_ONLY=1
+#pragma kernel Fast8Norm                 F8_NORM=1
+
+#include "../Gpu/Shaders/AstcGpuEightTile.hlsl"
+
+#if defined(F8_RESET)
+[numthreads(1, 1, 1)]
+void Eight8ResetQueues(uint3 id : SV_DispatchThreadID)
+{
+    if (_AstcPassParam == 0u)
+    {
+        _AstcQueueA.Store4(0u, uint4(0u, 1u, 1u, 0u));
+        _AstcQueueB.Store4(0u, uint4(0u, 1u, 1u, 0u));
+        _AstcQueueC.Store4(0u, uint4(0u, 1u, 1u, 0u));
+        _AstcQueueD.Store4(0u, uint4(0u, 1u, 1u, 0u));
+    }
+    else if (_AstcPassParam == 1u)
+    {
+        _AstcQueueA.Store4(0u, uint4(0u, 1u, 1u, 0u));
+    }
+    else
+    {
+        _AstcQueueC.Store4(0u, uint4(0u, 1u, 1u, 0u));
+    }
+}
+#endif
+
+#if defined(F8_COMPACT)
+[numthreads(64, 1, 1)]
+void Eight8CompactQueue(uint3 id : SV_DispatchThreadID)
+{
+    uint tid = id.x;
+    uint cnt = _AstcQueueRead.Load(12u);
+    if (tid >= cnt) return;
+    uint packed = _AstcQueueRead.Load(16u + tid * 4u);
+    uint2 tile = uint2(packed & 0xFFFFu, packed >> 16u);
+    uint prevErr = _AstcErrorTex[tile];
+    if (prevErr == 0u) return;
+
+    uint metaW = _AstcBlockMeta[tile].w;
+    uint minA = metaW & 255u;
+    uint maxA = (metaW >> 8u) & 255u;
+    uint flags = metaW >> 24u;
+    uint hasAlpha = flags & 1u;
+    uint dpLikely = (flags >> 3u) & 1u;
+    uint isSharp  = (flags >> 2u) & 1u;
+    uint isSmooth = (flags >> 4u) & 1u;
+    uint aniso    = (flags >> 5u) & 3u;
+    uint keep = 0u;
+    if (_AstcPassParam == 0u)
+    {
+        uint isZeroA = (hasAlpha != 0u && minA == maxA) ? 1u : 0u;
+        if (hasAlpha == 0u || isZeroA != 0u)
+        {
+            if (_AstcIsSRGB != 0u || _AstcQuality >= 2u || aniso == 0u)
+            {
+                uint gate = (isZeroA != 0u)
+                    ? ((_AstcIsSRGB != 0u) ? ((_AstcQuality >= 2u) ? 15000u : 35000u) : ((_AstcQuality >= 2u) ? 2000u : 12000u))
+                    : ((_AstcIsSRGB != 0u) ? ((_AstcQuality >= 2u) ? ((aniso != 0u) ? 12000u : 25000u) : ((aniso != 0u) ? 85000u : 135000u)) : ((_AstcQuality >= 2u) ? 2000u : 8500u));
+                keep = (prevErr > gate || (_AstcIsSRGB != 0u && _AstcQuality >= 2u && isZeroA == 0u && isSmooth != 0u && prevErr > 0u)) ? 1u : 0u;
+            }
+        }
+    }
+    else if (_AstcPassParam == 3u)
+    {
+        if (hasAlpha != 0u)
+        {
+            if (_AstcQuality >= 2u)
+                keep = (prevErr > 2500u) ? 1u : 0u;
+            else if (minA < maxA)
+                keep = (prevErr > 12000u) ? 1u : 0u;
+        }
+    }
+    else if (_AstcPassParam == 1u)
+    {
+        if (hasAlpha != 0u)
+        {
+            if (_AstcQuality >= 2u)
+            {
+                keep = ((dpLikely != 0u || (minA < maxA && prevErr > 4000u) || prevErr > 18000u) && prevErr > 3500u) ? 1u : 0u;
+            }
+        }
+        else
+        {
+            uint gate = (_AstcQuality >= 2u) ? ((_AstcIsSRGB != 0u) ? 8000u : 2500u) : 12000u;
+            uint errGate = (_AstcIsSRGB != 0u) ? 100000u : 8000u;
+            keep = ((dpLikely != 0u || (_AstcQuality >= 2u && prevErr > errGate)) && prevErr > gate) ? 1u : 0u;
+        }
+    }
+    else
+    {
+        uint isSharpOrDp = (isSharp != 0u || dpLikely != 0u) ? 1u : 0u;
+        uint gate = (hasAlpha != 0u) ? ((_AstcQuality >= 2u) ? 18000u : 55000u)
+                  : ((isSharpOrDp != 0u) ? ((_AstcQuality >= 2u) ? ((_AstcIsSRGB != 0u) ? 10000u : 3500u) : 15000u)
+                                         : ((_AstcQuality >= 2u) ? ((_AstcIsSRGB != 0u) ? ((aniso != 0u) ? 24000u : 60000u) : 45000u) : 180000u));
+        keep = (prevErr > gate) ? 1u : 0u;
+    }
+
+    if (keep != 0u)
+    {
+        ENQUEUE_EIGHT_TILE(_AstcQueueA, tile);
+    }
+}
+#endif
+
+// ---------- FAST-ONLY ULTRA-LEAN PURE-POW2 UNIFIED CONSTANT-ALPHA KERNEL (ZERO LUT, ZERO BISE!) ----------
+
+#if defined(F8_OPAQUE_ONLY)
+#if defined(ASTC8_SRGB)
+float3 ApproxSrgbToExactBytes8(float3 s)
+{
+    float3 u = saturate((sqrt(max(1.29727065 - 0.55694420 * s, 0.0)) - 1.1389779) * (-3.5910239));
+    return ToSrgbBytesTile8(u * u);
+}
+#endif
+
+void Fast8Opaque_Only_Impl(uint2 tile)
+{
+    if (tile.x >= _AstcBlockCountX || tile.y >= _AstcBlockCountY) return;
+    uint2 origin = tile * 8u;
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+
+#if defined(ASTC8_SRGB)
+    float3 minC = float3(1.0, 1.0, 1.0), maxC = 0.0;
+    uint minA = 255u, maxA = 0u;
+    float3 sumC = 0.0, covL = 0.0;
+    float sumL = 0.0, sumL2 = 0.0;
+    float minL = 1e9, maxL = -1.0;
+    uint4 lum8_0 = 0u, lum8_1 = 0u, lum8_2 = 0u, lum8_3 = 0u;
+    uint eqH = 0u;
+
+    [loop] for (uint y = 0u; y < 8u; ++y)
+    {
+        uint lo = 0u, hi = 0u;
+        [unroll] for (uint x = 0u; x < 8u; ++x)
+        {
+            float4 raw = saturate(_AstcSourceTex.Load(int3(min(origin + uint2(x, y), last), (int)_AstcMipLevel)));
+            uint aByte = (uint)floor(raw.a * 255.0 + 0.5);
+            minA = min(minA, aByte);
+            maxA = max(maxA, aByte);
+            float3 cf = saturate(1.1389779 * sqrt(raw.rgb) - 0.13923605 * raw.rgb);
+            minC = min(minC, cf);
+            maxC = max(maxC, cf);
+            float l = cf.r + cf.g + cf.b;
+            sumC += cf; covL += cf * l;
+            sumL += l; sumL2 += l * l;
+            minL = min(minL, l); maxL = max(maxL, l);
+            uint lb = min((uint)floor(l * 85.0 + 0.5), 255u);
+            if (x < 4u) lo |= lb << (x * 8u); else hi |= lb << ((x - 4u) * 8u);
+        }
+        if (((lo ^ (lo >> 8u)) & 255u) == 0u) eqH++;
+        if ((((lo >> 8u) ^ (lo >> 16u)) & 255u) == 0u) eqH++;
+        if ((((lo >> 16u) ^ (lo >> 24u)) & 255u) == 0u) eqH++;
+        if ((((lo >> 24u) ^ hi) & 255u) == 0u) eqH++;
+        if (((hi ^ (hi >> 8u)) & 255u) == 0u) eqH++;
+        if ((((hi >> 8u) ^ (hi >> 16u)) & 255u) == 0u) eqH++;
+        if ((((hi >> 16u) ^ (hi >> 24u)) & 255u) == 0u) eqH++;
+        if (y == 0u)      { lum8_0.x = lo; lum8_0.y = hi; }
+        else if (y == 1u) { lum8_0.z = lo; lum8_0.w = hi; }
+        else if (y == 2u) { lum8_1.x = lo; lum8_1.y = hi; }
+        else if (y == 3u) { lum8_1.z = lo; lum8_1.w = hi; }
+        else if (y == 4u) { lum8_2.x = lo; lum8_2.y = hi; }
+        else if (y == 5u) { lum8_2.z = lo; lum8_2.w = hi; }
+        else if (y == 6u) { lum8_3.x = lo; lum8_3.y = hi; }
+        else              { lum8_3.z = lo; lum8_3.w = hi; }
+    }
+
+    if (_AstcMode != 0u && minA < maxA)
+    {
+        ENQUEUE_EIGHT_TILE(_AstcQueueB, tile);
+        return;
+    }
+
+    uint isZeroA = (_AstcMode != 0u && minA < 255u) ? 1u : 0u;
+    float3 spanC = maxC - minC;
+    float maxSpanC = max(spanC.r, max(spanC.g, spanC.b));
+    if (maxSpanC <= (1.5 / 255.0))
+    {
+        uint3 avg = (uint3)ApproxSrgbToExactBytes8(saturate(sumC * (1.0 / 64.0)));
+        _AstcDestTex[tile] = AstcEncodeVoidExtentLDR(uint4(avg.r * 257u, avg.g * 257u, avg.b * 257u, minA * 257u));
+        return;
+    }
+
+    float3 meanC = sumC * (1.0 / 64.0);
+    float meanL = sumL * (1.0 / 64.0);
+    float varL = sumL2 - sumL * meanL;
+    float3 cL = covL - sumC * meanL;
+    float3 ref0, ref1;
+    if (varL > 1e-4)
+    {
+        float3 slope = cL / varL;
+        ref0 = clamp(meanC + slope * (minL - meanL), minC, maxC);
+        ref1 = clamp(meanC + slope * (maxL - meanL), minC, maxC);
+    }
+    else
+    {
+        ref0 = minC; ref1 = maxC;
+    }
+    if (dot(ref1 - ref0, ref1 - ref0) < (1.0 / 65025.0)) { ref0 = minC; ref1 = maxC; }
+
+    float varLSafe = max(varL, 1e-6);
+    float lumSpan = max(maxL - minL, 1e-4);
+    float bimod = varLSafe / (64.0 * lumSpan * lumSpan);
+    float maxVar = 64.0 * max((maxL - meanL) * (meanL - minL), 1e-6);
+    uint is2Color = (maxSpanC >= (16.0 / 255.0) && (varLSafe >= 0.90 * maxVar || (maxSpanC >= (44.0 / 255.0) && eqH >= 47u))) ? 1u : 0u;
+    if (is2Color != 0u && isZeroA == 0u)
+    {
+        ENQUEUE_EIGHT_TILE(_AstcQueueC, tile);
+        return;
+    }
+    float minL8 = minL * (1.0 / 3.0);
+    float invSpanL8 = 3.0 / lumSpan;
+    uint isSharp  = (maxSpanC >= (44.0 / 255.0) && (bimod > 0.165 || varLSafe > 0.72 * maxVar)) ? 1u : 0u;
+    float smoothLim = (40.0 + 4.0 * (float)isZeroA) * (1.0 / 255.0);
+    uint isSmooth = (maxSpanC <= smoothLim) ? 1u : 0u;
+
+    uint4 pr = 0u;
+    float3 outE0 = ref0, outE1 = ref1;
+    uint bm = 0x108u;
+    uint epQ = (isZeroA != 0u) ? ASTC_QUANT_24 : ASTC_QUANT_80;
+    uint epBits = 4u - isZeroA;
+    uint packKind = 1u - isZeroA;
+    uint wBits = 72u;
+
+    if (isSharp != 0u)
+    {
+        uint midLb = (uint)clamp(floor((minL + maxL) * (0.5 * 85.0) + 0.5), 0.0, 255.0);
+        uint2 w64;
+        w64.x = ThresholdRow8(lum8_0.x, lum8_0.y, midLb)
+              | (ThresholdRow8(lum8_0.z, lum8_0.w, midLb) << 8u)
+              | (ThresholdRow8(lum8_1.x, lum8_1.y, midLb) << 16u)
+              | (ThresholdRow8(lum8_1.z, lum8_1.w, midLb) << 24u);
+        w64.y = ThresholdRow8(lum8_2.x, lum8_2.y, midLb)
+              | (ThresholdRow8(lum8_2.z, lum8_2.w, midLb) << 8u)
+              | (ThresholdRow8(lum8_3.x, lum8_3.y, midLb) << 16u)
+              | (ThresholdRow8(lum8_3.z, lum8_3.w, midLb) << 24u);
+        pr = uint4(w64, 0u, 0u);
+        bm = 0x544u;
+        epQ = (isZeroA != 0u) ? ASTC_QUANT_48 : ASTC_QUANT_192;
+        epBits = (isZeroA != 0u) ? 4u : 6u;
+        packKind = 0u; wBits = 64u;
+    }
+    else if (isSmooth != 0u)
+    {
+        uint isQ256 = (isZeroA == 0u && maxSpanC <= (20.0 / 255.0)) ? 1u : 0u;
+        uint qS = (isZeroA != 0u || isQ256 != 0u) ? ASTC_QUANT_8 : ASTC_QUANT_16;
+        uint bprS = (isZeroA != 0u || isQ256 != 0u) ? 3u : 4u;
+        [loop] for (uint gy = 0u; gy < 4u; ++gy)
+        {
+            uint4 rowPair = (gy == 0u) ? lum8_0 : ((gy == 1u) ? lum8_1 : ((gy == 2u) ? lum8_2 : lum8_3));
+            float4 a0 = 0.5 * (UnpackBytes4_8(rowPair.x) + UnpackBytes4_8(rowPair.z));
+            float4 a1 = 0.5 * (UnpackBytes4_8(rowPair.y) + UnpackBytes4_8(rowPair.w));
+            float4 g4 = float4(0.5 * (a0.x + a0.y), 0.5 * (a0.z + a0.w), 0.5 * (a1.x + a1.y), 0.5 * (a1.z + a1.w));
+            [unroll] for (uint gx = 0u; gx < 4u; ++gx)
+            {
+                float v = (PickF4_8(g4, gx) - minL8) * invSpanL8;
+                WriteBits4_8(pr, (gy * 4u + gx) * bprS, bprS, QuantW8(saturate(v), qS));
+            }
+        }
+        bm = (isZeroA != 0u || isQ256 != 0u) ? 0x053u : 0x242u;
+        epQ = ASTC_QUANT_192; epBits = 6u; packKind = (isQ256 != 0u) ? 2u : 0u;
+        wBits = (isZeroA != 0u || isQ256 != 0u) ? 48u : 64u;
+    }
+    else
+    {
+        [loop] for (uint gx = 0u; gx < 6u; ++gx)
+        {
+            uint4 w01 = (gx < 3u) ? uint4(lum8_0.x, lum8_0.z, lum8_1.x, lum8_1.z) : uint4(lum8_0.y, lum8_0.w, lum8_1.y, lum8_1.w);
+            uint4 w23 = (gx < 3u) ? uint4(lum8_2.x, lum8_2.z, lum8_3.x, lum8_3.z) : uint4(lum8_2.y, lum8_2.w, lum8_3.y, lum8_3.w);
+            float4 col0 = float4(P6HalfDot8(gx, UnpackBytes4_8(w01.x)), P6HalfDot8(gx, UnpackBytes4_8(w01.y)),
+                                 P6HalfDot8(gx, UnpackBytes4_8(w01.z)), P6HalfDot8(gx, UnpackBytes4_8(w01.w)));
+            float4 col1 = float4(P6HalfDot8(gx, UnpackBytes4_8(w23.x)), P6HalfDot8(gx, UnpackBytes4_8(w23.y)),
+                                 P6HalfDot8(gx, UnpackBytes4_8(w23.z)), P6HalfDot8(gx, UnpackBytes4_8(w23.w)));
+            [loop] for (uint gy = 0u; gy < 6u; ++gy)
+            {
+                float v = (P6HalfDot8(gy, (gy < 3u) ? col0 : col1) - minL8) * invSpanL8;
+                WriteBits4_8(pr, (gy * 6u + gx) * 2u, 2u, QuantW8(saturate(v), ASTC_QUANT_4));
+            }
+        }
+    }
+
+    uint4 ep0 = 0u; uint2 ep1 = 0u; uint3 u0, u1; uint fl = 0u;
+    float3 exE0 = ApproxSrgbToExactBytes8(outE0);
+    float3 exE1 = ApproxSrgbToExactBytes8(outE1);
+    uint3 c0p = 0u, c1p = 0u;
+    if (packKind == 2u)
+    {
+        c0p = (uint3)clamp(floor(exE0 + 0.5), 0.0, 255.0);
+        c1p = (uint3)clamp(floor(exE1 + 0.5), 0.0, 255.0);
+        if (c0p.r + c0p.g + c0p.b > c1p.r + c1p.g + c1p.b) { uint3 t = c0p; c0p = c1p; c1p = t; fl = 1u; }
+    }
+    else
+    {
+        QuantConstAlphaFast4_8(exE0, exE1, minA, isZeroA, epQ, ep0, ep1, u0, u1, fl);
+    }
+    uint4 wRev = AstcReverse128(PackW_Pow2_8(pr, wBits, fl));
+    uint cem = (isZeroA != 0u) ? 12u : 8u;
+    uint4 hdr = uint4(bm | (cem << 13u), 0u, 0u, 0u);
+    if (packKind == 2u)
+    {
+        uint lo32 = c0p.r | (c1p.r << 8u) | (c0p.g << 16u) | (c1p.g << 24u);
+        uint hi16 = c0p.b | (c1p.b << 8u);
+        hdr.x |= lo32 << 17u;
+        hdr.y  = (lo32 >> 15u) | (hi16 << 17u);
+        hdr.z  = hi16 >> 15u;
+    }
+    else
+    {
+        uint epCnt = (isZeroA != 0u) ? 8u : 6u;
+        if (packKind == 0u) PackEpTrit_8(hdr, 17u, epBits, epCnt, ep0, ep1);
+        else                PackEpQuint_8(hdr, 17u, epBits, epCnt, ep0, ep1);
+    }
+    _AstcDestTex[tile] = hdr | wRev;
+#else
+    if (tile.x >= _AstcBlockCountX || tile.y >= _AstcBlockCountY) return;
+    uint3 minC = uint3(255u, 255u, 255u), maxC = 0u;
+    uint minA = 255u, maxA = 0u;
+    float3 sumC = 0.0, covL = 0.0;
+#if !defined(ASTC8_SRGB)
+    float3 sumSq = 0.0;
+#endif
+    float sumL = 0.0, sumL2 = 0.0;
+    float minL = 1e9, maxL = -1.0;
+
+    uint3 c0_2 = 0u, c1_2 = 0u;
+    uint hasC0 = 0u, hasC1 = 0u, outCount = 0u;
+    uint2 w64_2 = 0u;
+    uint4 lum8_0 = 0u, lum8_1 = 0u, lum8_2 = 0u, lum8_3 = 0u;
+    uint eqH = 0u;
+#if !defined(ASTC8_SRGB)
+    uint prevLo = 0u, prevHi = 0u;
+    float gxSum = 0.0, gySum = 0.0;
+#endif
+
+    [loop] for (uint y = 0u; y < 8u; ++y)
+    {
+        uint lo = 0u, hi = 0u, rb = 0u;
+#if !defined(ASTC8_SRGB)
+        uint prevLb = 0u;
+#endif
+        [unroll] for (uint x = 0u; x < 8u; ++x)
+        {
+            uint4 p4 = LoadPxRgba8(origin, last, x, y);
+            uint3 p = p4.rgb;
+            minA = min(minA, p4.a);
+            maxA = max(maxA, p4.a);
+            minC = min(minC, p);
+            maxC = max(maxC, p);
+            uint b2 = 0u;
+            if (outCount <= 2u)
+            {
+                if (hasC0 == 0u) { c0_2 = p; hasC0 = 1u; }
+                else
+                {
+                    int3 d0 = (int3)p - (int3)c0_2;
+                    if (max(abs(d0.r), max(abs(d0.g), abs(d0.b))) > 3)
+                    {
+                        b2 = 1u;
+                        if (hasC1 == 0u) { c1_2 = p; hasC1 = 1u; }
+                        else
+                        {
+                            int3 d1 = (int3)p - (int3)c1_2;
+                            if (max(abs(d1.r), max(abs(d1.g), abs(d1.b))) > 3) outCount++;
+                        }
+                    }
+                }
+            }
+            rb |= b2 << x;
+            float3 cf = (float3)p;
+            float l = cf.r + cf.g + cf.b;
+            sumC += cf; covL += cf * l;
+#if !defined(ASTC8_SRGB)
+            sumSq += cf * cf;
+#endif
+            sumL += l; sumL2 += l * l;
+            minL = min(minL, l); maxL = max(maxL, l);
+            uint lb = min(((p.r + p.g + p.b) * 85u + 128u) >> 8u, 255u);
+#if !defined(ASTC8_SRGB)
+            if (x > 0u) gxSum += abs((float)lb - (float)prevLb);
+            prevLb = lb;
+            if (y > 0u)
+            {
+                uint aboveW = (x < 4u) ? prevLo : prevHi;
+                uint aboveLb = (aboveW >> ((x & 3u) * 8u)) & 255u;
+                gySum += abs((float)lb - (float)aboveLb);
+            }
+#endif
+            if (x < 4u) lo |= lb << (x * 8u); else hi |= lb << ((x - 4u) * 8u);
+        }
+#if !defined(ASTC8_SRGB)
+        prevLo = lo; prevHi = hi;
+#endif
+        if (y < 4u) w64_2.x |= rb << (y * 8u); else w64_2.y |= rb << ((y - 4u) * 8u);
+        if (y == 0u)      { lum8_0.x = lo; lum8_0.y = hi; }
+        else if (y == 1u) { lum8_0.z = lo; lum8_0.w = hi; }
+        else if (y == 2u) { lum8_1.x = lo; lum8_1.y = hi; }
+        else if (y == 3u) { lum8_1.z = lo; lum8_1.w = hi; }
+        else if (y == 4u) { lum8_2.x = lo; lum8_2.y = hi; }
+        else if (y == 5u) { lum8_2.z = lo; lum8_2.w = hi; }
+        else if (y == 6u) { lum8_3.x = lo; lum8_3.y = hi; }
+        else              { lum8_3.z = lo; lum8_3.w = hi; }
+    }
+
+    if (_AstcMode != 0u && minA < maxA)
+    {
+        ENQUEUE_EIGHT_TILE(_AstcQueueB, tile);
+        return;
+    }
+
+    uint isZeroA = (_AstcMode != 0u && minA < 255u) ? 1u : 0u;
+    uint3 span = maxC - minC;
+    uint maxSpan = max(span.r, max(span.g, span.b));
+    if (maxSpan <= 1u)
+    {
+        uint3 avg = (uint3)floor(sumC * (1.0 / 64.0) + 0.5);
+        _AstcDestTex[tile] = AstcEncodeVoidExtentLDR(uint4(avg.r * 257u, avg.g * 257u, avg.b * 257u, minA * 257u));
+        return;
+    }
+
+    // Exact 1D 2-color Q256 Pow2 path (0x006/0x00a, 100% spec-legal Pow2 b=8!)
+    if (hasC1 != 0u && isZeroA == 0u && outCount == 0u)
+    {
+        uint m0 = (w64_2.x ^ (w64_2.x >> 1u)) & 0x7F7F7F7Fu;
+        uint m1 = (w64_2.y ^ (w64_2.y >> 1u)) & 0x7F7F7F7Fu;
+        uint r0 = w64_2.x & 255u;
+        uint eqRow0 = (((w64_2.x >> 8u) & 255u) ^ r0) | (((w64_2.x >> 16u) & 255u) ^ r0) | (((w64_2.x >> 24u) & 255u) ^ r0);
+        uint eqRow1 = ((w64_2.y & 255u) ^ r0) | (((w64_2.y >> 8u) & 255u) ^ r0) | (((w64_2.y >> 16u) & 255u) ^ r0) | (((w64_2.y >> 24u) & 255u) ^ r0);
+        if ((eqRow0 | eqRow1) == 0u || (m0 == 0u && m1 == 0u))
+        {
+            uint4 prEx = 0u;
+            if ((eqRow0 | eqRow1) == 0u)
+            {
+                [unroll] for (uint gx = 0u; gx < 8u; ++gx)
+                {
+                    uint w = ((r0 >> gx) & 1u) * 3u;
+                    WriteBits4_8(prEx, gx * 2u, 2u, w);
+                    WriteBits4_8(prEx, (8u + gx) * 2u, 2u, w);
+                }
+            }
+            else
+            {
+                [unroll] for (uint gy = 0u; gy < 8u; ++gy)
+                {
+                    uint b = (gy < 4u) ? ((w64_2.x >> (gy * 8u)) & 1u) : ((w64_2.y >> ((gy - 4u) * 8u)) & 1u);
+                    uint w = b * 3u;
+                    WriteBits4_8(prEx, (gy * 2u) * 2u, 2u, w);
+                    WriteBits4_8(prEx, (gy * 2u + 1u) * 2u, 2u, w);
+                }
+            }
+            uint4 ep0 = 0u; uint2 ep1 = 0u; uint3 u0, u1; uint fl = 0u;
+            QuantRgbPow2_8((float3)c0_2, (float3)c1_2, 8u, 0u, ep0, ep1, u0, u1, fl);
+            _AstcDestTex[tile] = Finalize1P_Pow2_8(((eqRow0 | eqRow1) == 0u) ? 0x006u : 0x00au, 8u, 8u, 6u, ep0, ep1, prEx, 32u, fl);
+            return;
+        }
+    }
+
+    float3 meanC = sumC * (1.0 / 64.0);
+    float meanL = sumL * (1.0 / 64.0);
+#if !defined(ASTC8_SRGB)
+    float3 varC = max(sumSq - sumC * meanC, 0.0);
+#endif
+    float varL = max(sumL2 - sumL * meanL, 1e-4);
+    float3 cL = covL - sumC * meanL;
+    float3 slope = cL / varL;
+    float3 ref0 = clamp(meanC + slope * (minL - meanL), 0.0, 255.0);
+    float3 ref1 = clamp(meanC + slope * (maxL - meanL), 0.0, 255.0);
+    if (dot(ref1 - ref0, ref1 - ref0) < 1.0) { ref0 = (float3)minC; ref1 = (float3)maxC; }
+
+    float lumSpan = max(maxL - minL, 1.0);
+    float bimod = varL / (64.0 * lumSpan * lumSpan);
+    float maxVar = 64.0 * max((maxL - meanL) * (meanL - minL), 1e-4);
+    float minL8 = minL * (1.0 / 765.0);
+    float invSpanL8 = 765.0 / lumSpan;
+    uint isEx2    = (hasC1 != 0u && outCount == 0u && maxSpan >= 16u) ? 1u : 0u;
+    uint isSharp  = (maxSpan >= 44u && (bimod > 0.165 || (maxSpan >= 64u && varL > 0.55 * maxVar) || varL > 0.72 * maxVar)) ? 1u : 0u;
+    uint smoothLim = (isZeroA != 0u) ? 44u : 40u;
+    uint isSmooth = (maxSpan <= smoothLim) ? 1u : 0u;
+    uint aniso    = (maxSpan > 12u) ? ((gxSum > 1.8 * gySum) ? 1u : ((gySum > 1.8 * gxSum) ? 2u : 0u)) : 0u;
+#if !defined(ASTC8_SRGB)
+    float3 residLin = max(varC - (cL * cL) / varL, 0.0);
+    float maxResidLin = max(residLin.r, max(residLin.g, residLin.b));
+    float totVarLin = varC.r + varC.g + varC.b + 1.0;
+    uint dpLikely = (maxResidLin > 600.0 && maxResidLin > 0.08 * totVarLin) ? 1u : 0u;
+#endif
+
+    uint4 pr = 0u;
+    float3 outE0 = ref0, outE1 = ref1;
+    uint bm = 0x108u;
+    uint epQ = (isZeroA != 0u) ? ASTC_QUANT_24 : ASTC_QUANT_80;
+    uint epBits = 4u - isZeroA;
+    uint packKind = 1u - isZeroA; // 0=TritEp, 1=QuintEp
+    uint wBits = 72u;
+
+    if (isEx2 != 0u)
+    {
+        pr = uint4(w64_2, 0u, 0u);
+        outE0 = (float3)c0_2; outE1 = (float3)c1_2;
+        bm = 0x544u;
+        epQ = (isZeroA != 0u) ? ASTC_QUANT_48 : ASTC_QUANT_192;
+        epBits = (isZeroA != 0u) ? 4u : 6u;
+        packKind = 0u; wBits = 64u;
+    }
+#if !defined(ASTC8_SRGB)
+    else if (dpLikely != 0u)
+    {
+        ENQUEUE_EIGHT_TILE(_AstcQueueC, tile);
+        return;
+    }
+#endif
+    else if (isSharp != 0u)
+    {
+        uint midLb = (uint)clamp(floor((minL + maxL) * (0.5 / 3.0) + 0.5), 0.0, 255.0);
+        uint2 w64;
+        w64.x = ThresholdRow8(lum8_0.x, lum8_0.y, midLb)
+              | (ThresholdRow8(lum8_0.z, lum8_0.w, midLb) << 8u)
+              | (ThresholdRow8(lum8_1.x, lum8_1.y, midLb) << 16u)
+              | (ThresholdRow8(lum8_1.z, lum8_1.w, midLb) << 24u);
+        w64.y = ThresholdRow8(lum8_2.x, lum8_2.y, midLb)
+              | (ThresholdRow8(lum8_2.z, lum8_2.w, midLb) << 8u)
+              | (ThresholdRow8(lum8_3.x, lum8_3.y, midLb) << 16u)
+              | (ThresholdRow8(lum8_3.z, lum8_3.w, midLb) << 24u);
+        pr = uint4(w64, 0u, 0u);
+        bm = 0x544u;
+        epQ = (isZeroA != 0u) ? ASTC_QUANT_48 : ASTC_QUANT_192;
+        epBits = (isZeroA != 0u) ? 4u : 6u;
+        packKind = 0u; wBits = 64u;
+    }
+#if !defined(ASTC8_SRGB)
+    else if (aniso != 0u)
+    {
+        float2 invSrc = float2(1.0 / (float)_AstcSrcWidth, 1.0 / (float)_AstcSrcHeight);
+        float2 maxUv = (float2(last) + 0.5) * invSrc;
+        float3 dv = ref1 - ref0; float3 proj = dv / max(dot(dv, dv), 1e-4);
+        float sw = 0.0, sw2 = 0.0; float3 sp = 0.0, swp = 0.0;
+        [loop] for (uint s = 0u; s < 2u; ++s)
+        {
+            float c2 = (s == 0u) ? 2.0 : 6.0;
+            [unroll] for (uint k = 0u; k < 8u; ++k)
+            {
+                float2 pxPos = (aniso == 1u) ? float2((float)(origin.x + k) + 0.5, (float)origin.y + c2)
+                                             : float2((float)origin.x + c2, (float)(origin.y + k) + 0.5);
+                float2 uv = min(pxPos * invSrc, maxUv);
+                float3 avg = floor(saturate(_AstcSourceTex.SampleLevel(sampler_LinearClamp, uv, (float)_AstcMipLevel).rgb) * 255.0 + 0.5);
+                uint rk = QuantW8(saturate(dot(avg - ref0, proj)), ASTC_QUANT_16);
+                uint wIdx = (aniso == 1u) ? (s * 8u + k) : (k * 2u + s);
+                WriteBits4_8(pr, wIdx * 4u, 4u, rk);
+                float wf = (float)UnquantW8(rk, ASTC_QUANT_16) * (1.0 / 64.0);
+                float3 dp = avg - ref0;
+                sw += wf; sw2 += wf * wf; sp += dp; swp += dp * wf;
+            }
+        }
+        float dt = 16.0 * sw2 - sw * sw;
+        if (dt > 1e-4) { float3 d = (16.0 * swp - sw * sp) / dt; outE0 = clamp(ref0 + (sp - d * sw) * (1.0 / 16.0), 0.0, 255.0); outE1 = clamp(outE0 + d, 0.0, 255.0); }
+        bm = (aniso == 1u) ? 0x206u : 0x20au;
+        epQ = (isZeroA != 0u) ? ASTC_QUANT_48 : ASTC_QUANT_192;
+        epBits = (isZeroA != 0u) ? 4u : 6u;
+        packKind = 0u; wBits = 64u;
+    }
+#endif
+    else if (isSmooth != 0u)
+    {
+        uint isQ256 = (isZeroA == 0u && maxSpan <= 20u) ? 1u : 0u;
+        uint qS = (isZeroA != 0u || isQ256 != 0u) ? ASTC_QUANT_8 : ASTC_QUANT_16;
+        uint bprS = (isZeroA != 0u || isQ256 != 0u) ? 3u : 4u;
+        [loop] for (uint gx = 0u; gx < 4u; ++gx)
+        {
+            float4 col0 = float4(P4Dot8(gx, UnpackBytes4_8(lum8_0.x), UnpackBytes4_8(lum8_0.y)),
+                                 P4Dot8(gx, UnpackBytes4_8(lum8_0.z), UnpackBytes4_8(lum8_0.w)),
+                                 P4Dot8(gx, UnpackBytes4_8(lum8_1.x), UnpackBytes4_8(lum8_1.y)),
+                                 P4Dot8(gx, UnpackBytes4_8(lum8_1.z), UnpackBytes4_8(lum8_1.w)));
+            float4 col1 = float4(P4Dot8(gx, UnpackBytes4_8(lum8_2.x), UnpackBytes4_8(lum8_2.y)),
+                                 P4Dot8(gx, UnpackBytes4_8(lum8_2.z), UnpackBytes4_8(lum8_2.w)),
+                                 P4Dot8(gx, UnpackBytes4_8(lum8_3.x), UnpackBytes4_8(lum8_3.y)),
+                                 P4Dot8(gx, UnpackBytes4_8(lum8_3.z), UnpackBytes4_8(lum8_3.w)));
+            [unroll] for (uint gy = 0u; gy < 4u; ++gy)
+            {
+                float v = (P4Dot8(gy, col0, col1) - minL8) * invSpanL8;
+                WriteBits4_8(pr, (gy * 4u + gx) * bprS, bprS, QuantW8(saturate(v), qS));
+            }
+        }
+        bm = (isZeroA != 0u || isQ256 != 0u) ? 0x053u : 0x242u;
+        epQ = ASTC_QUANT_192; epBits = 6u; packKind = (isQ256 != 0u) ? 2u : 0u;
+        wBits = (isZeroA != 0u || isQ256 != 0u) ? 48u : 64u;
+    }
+    else
+    {
+        [loop] for (uint gx = 0u; gx < 6u; ++gx)
+        {
+            uint4 w01 = (gx < 3u) ? uint4(lum8_0.x, lum8_0.z, lum8_1.x, lum8_1.z) : uint4(lum8_0.y, lum8_0.w, lum8_1.y, lum8_1.w);
+            uint4 w23 = (gx < 3u) ? uint4(lum8_2.x, lum8_2.z, lum8_3.x, lum8_3.z) : uint4(lum8_2.y, lum8_2.w, lum8_3.y, lum8_3.w);
+            float4 col0 = float4(P6HalfDot8(gx, UnpackBytes4_8(w01.x)), P6HalfDot8(gx, UnpackBytes4_8(w01.y)),
+                                 P6HalfDot8(gx, UnpackBytes4_8(w01.z)), P6HalfDot8(gx, UnpackBytes4_8(w01.w)));
+            float4 col1 = float4(P6HalfDot8(gx, UnpackBytes4_8(w23.x)), P6HalfDot8(gx, UnpackBytes4_8(w23.y)),
+                                 P6HalfDot8(gx, UnpackBytes4_8(w23.z)), P6HalfDot8(gx, UnpackBytes4_8(w23.w)));
+            [loop] for (uint gy = 0u; gy < 6u; ++gy)
+            {
+                float v = (P6HalfDot8(gy, (gy < 3u) ? col0 : col1) - minL8) * invSpanL8;
+                WriteBits4_8(pr, (gy * 6u + gx) * 2u, 2u, QuantW8(saturate(v), ASTC_QUANT_4));
+            }
+        }
+    }
+
+    uint4 ep0 = 0u; uint2 ep1 = 0u; uint3 u0, u1; uint fl = 0u;
+    if (packKind == 2u)
+    {
+        QuantRgbPow2_8(outE0, outE1, 8u, 0u, ep0, ep1, u0, u1, fl);
+        _AstcDestTex[tile] = Finalize1P_Pow2_8(0x053u, 8u, 8u, 6u, ep0, ep1, pr, 48u, fl);
+    }
+    else
+    {
+        QuantConstAlphaFast4_8(outE0, outE1, minA, isZeroA, epQ, ep0, ep1, u0, u1, fl);
+        uint cem = (isZeroA != 0u) ? 12u : 8u;
+        uint epCnt = (isZeroA != 0u) ? 8u : 6u;
+        _AstcDestTex[tile] = (packKind == 0u)
+            ? Finalize1P_TritEp_Pow2W_8(bm, cem, epBits, epCnt, ep0, ep1, pr, wBits, fl)
+            : Finalize1P_QuintEp_Pow2W_8(bm, cem, epBits, epCnt, ep0, ep1, pr, wBits, fl);
+    }
+#endif
+}
+
+#if defined(ASTC8_SRGB)
+[numthreads(8, 8, 1)] void Fast8Opaque_Only_Srgb(uint3 id : SV_DispatchThreadID) { Fast8Opaque_Only_Impl(id.xy); }
+#else
+[numthreads(8, 8, 1)] void Fast8Opaque_Only_Lin(uint3 id : SV_DispatchThreadID)  { Fast8Opaque_Only_Impl(id.xy); }
+#endif
+#endif
+
+// ---------- FAST-ONLY SPECIAL KERNEL (handles BOTH opaque & alpha DP, 2-color Q256, sharp, smooth!) ----------
+
+#if defined(F8_SPECIAL_ONLY)
+uint PickCell16Sp_8(uint4 c0, uint4 c1, uint4 c2, uint4 c3, uint idx)
+{
+    uint4 v = (idx < 4u) ? c0 : ((idx < 8u) ? c1 : ((idx < 12u) ? c2 : c3));
+    return PickU4_8(v, idx & 3u);
+}
+
+void TryFast2PHvRgb8(uint2 origin, uint2 last, float3 sumAll64, inout uint4 bestBlk, inout uint bestErr)
+{
+    uint bestHy = 4u, bestVx = 4u;
+    float bestScH = -1.0, bestScV = -1.0;
+    float3 prefY = 0.0;
+    [loop] for (uint y = 0u; y < 7u; ++y)
+    {
+        float3 rs = 0.0;
+        [unroll] for (uint x = 0u; x < 8u; ++x) rs += (float3)LoadPxRgb8(origin, last, x, y);
+        prefY += rs;
+        float3 rem = sumAll64 - prefY;
+        float sc = dot(prefY, prefY) / (float)((y + 1u) * 8u) + dot(rem, rem) / (float)((7u - y) * 8u);
+        if (sc > bestScH) { bestScH = sc; bestHy = y + 1u; }
+    }
+    float3 prefX = 0.0;
+    [loop] for (uint x = 0u; x < 7u; ++x)
+    {
+        float3 cs = 0.0;
+        [unroll] for (uint y = 0u; y < 8u; ++y) cs += (float3)LoadPxRgb8(origin, last, x, y);
+        prefX += cs;
+        float3 rem = sumAll64 - prefX;
+        float sc = dot(prefX, prefX) / (float)((x + 1u) * 8u) + dot(rem, rem) / (float)((7u - x) * 8u);
+        if (sc > bestScV) { bestScV = sc; bestVx = x + 1u; }
+    }
+
+    uint dir = (bestScH >= bestScV) ? 0u : 1u;
+    {
+        uint seed = (dir == 0u) ? GetExactHSeed8(bestHy) : GetExactVSeed8(bestVx);
+        uint gw = (dir == 0u) ? 8u : 4u;
+        uint gh = (dir == 0u) ? 4u : 8u;
+        uint bm = (dir == 0u) ? 0x045u : 0x049u;
+        AstcPart2Params8 pp = AstcPreparePartition2_8(seed);
+
+        float minL0 = 1e9, maxL0 = -1.0, minL1 = 1e9, maxL1 = -1.0;
+        float3 cMin0 = 0.0, cMax0 = 0.0, cMin1 = 0.0, cMax1 = 0.0;
+        float3 s0 = 0.0, s1 = 0.0; float n0 = 0.0, n1 = 0.0;
+        [loop] for (uint y = 0u; y < 8u; ++y)
+        {
+            [unroll] for (uint x = 0u; x < 8u; ++x)
+            {
+                float3 cf = (float3)LoadPxRgb8(origin, last, x, y);
+                float l = cf.r + cf.g + cf.b;
+                uint pt = AstcEvalPartition2_8(pp, x, y);
+                if (pt == 0u)
+                {
+                    s0 += cf; n0 += 1.0;
+                    if (l < minL0) { minL0 = l; cMin0 = cf; }
+                    if (l > maxL0) { maxL0 = l; cMax0 = cf; }
+                }
+                else
+                {
+                    s1 += cf; n1 += 1.0;
+                    if (l < minL1) { minL1 = l; cMin1 = cf; }
+                    if (l > maxL1) { maxL1 = l; cMax1 = cf; }
+                }
+            }
+        }
+        if (n0 < 1.0 || n1 < 1.0) return;
+        float3 e0_0 = cMin0, e1_0 = cMax0;
+        float3 e0_1 = cMin1, e1_1 = cMax1;
+        float3 d0 = e1_0 - e0_0, d1 = e1_1 - e0_1;
+        float dd0 = dot(d0, d0), dd1 = dot(d1, d1);
+        uint flat0 = (dd0 < 4.0) ? 1u : 0u;
+        uint flat1 = (dd1 < 4.0) ? 1u : 0u;
+        if (flat0 != 0u) { e0_0 = s0 / n0; e1_0 = e0_0; d0 = 0.0; dd0 = 0.0; }
+        if (flat1 != 0u) { e0_1 = s1 / n1; e1_1 = e0_1; d1 = 0.0; dd1 = 0.0; }
+
+        uint4 pr2 = 0u;
+        [loop] for (uint gy = 0u; gy < gh; ++gy)
+        {
+            [loop] for (uint gx = 0u; gx < gw; ++gx)
+            {
+                uint xA = (dir == 0u) ? gx : (gx * 2u);
+                uint yA = (dir == 0u) ? (gy * 2u) : gy;
+                uint xB = (dir == 0u) ? gx : (gx * 2u + 1u);
+                uint yB = (dir == 0u) ? (gy * 2u + 1u) : gy;
+                uint pA = AstcEvalPartition2_8(pp, xA, yA);
+                uint pB = AstcEvalPartition2_8(pp, xB, yB);
+                float3 cA = (float3)LoadPxRgb8(origin, last, xA, yA);
+                float3 cB = (float3)LoadPxRgb8(origin, last, xB, yB);
+                uint rk = 0u;
+                if (pA == pB)
+                {
+                    float3 avg = 0.5 * (cA + cB);
+                    if (pA == 0u && flat0 == 0u)      rk = (dot(avg - e0_0, d0) * 2.0 >= dd0) ? 1u : 0u;
+                    else if (pA == 1u && flat1 == 0u) rk = (dot(avg - e0_1, d1) * 2.0 >= dd1) ? 1u : 0u;
+                }
+                else if (flat0 != 0u && flat1 == 0u)
+                {
+                    float3 cUse = (pA == 1u) ? cA : cB;
+                    rk = (dot(cUse - e0_1, d1) * 2.0 >= dd1) ? 1u : 0u;
+                }
+                else if (flat1 != 0u && flat0 == 0u)
+                {
+                    float3 cUse = (pA == 0u) ? cA : cB;
+                    rk = (dot(cUse - e0_0, d0) * 2.0 >= dd0) ? 1u : 0u;
+                }
+                else
+                {
+                    float3 a0 = (pA == 0u) ? e0_0 : e0_1;
+                    float3 a1 = (pA == 0u) ? e1_0 : e1_1;
+                    float3 b0 = (pB == 0u) ? e0_0 : e0_1;
+                    float3 b1 = (pB == 0u) ? e1_0 : e1_1;
+                    float err0 = dot(cA - a0, cA - a0) + dot(cB - b0, cB - b0);
+                    float err1 = dot(cA - a1, cA - a1) + dot(cB - b1, cB - b1);
+                    rk = (err1 < err0) ? 1u : 0u;
+                }
+                WriteBits4_8(pr2, gy * gw + gx, 1u, rk);
+            }
+        }
+
+        LsStatsRgb8 st0 = (LsStatsRgb8)0;
+        LsStatsRgb8 st1 = (LsStatsRgb8)0;
+        [loop] for (uint y2 = 0u; y2 < 8u; ++y2)
+        {
+            uint gt2 = (gh == 8u) ? (y2 << 4u) : GsCoord8(y2, gh);
+            uint jt2 = gt2 >> 4u, ft2 = gt2 & 15u, jt21 = min(jt2 + 1u, gh - 1u);
+            uint r0B = jt2 * gw, r1B = jt21 * gw;
+            [loop] for (uint x2 = 0u; x2 < 8u; ++x2)
+            {
+                float wf = (float)EvalUpsample1P_Row8(pr2, 1u, ASTC_QUANT_2, gw, x2, r0B, r1B, ft2) * (1.0 / 64.0);
+                float3 cf = (float3)LoadPxRgb8(origin, last, x2, y2);
+                if (AstcEvalPartition2_8(pp, x2, y2) == 0u)
+                {
+                    float3 dp = cf - e0_0;
+                    st0.sw += wf; st0.sw2 += wf * wf; st0.sp += dp; st0.swp += dp * wf; st0.sp2 += dot(dp, dp);
+                }
+                else
+                {
+                    float3 dp = cf - e0_1;
+                    st1.sw += wf; st1.sw2 += wf * wf; st1.sp += dp; st1.swp += dp * wf; st1.sp2 += dot(dp, dp);
+                }
+            }
+        }
+        float3 ne0_0 = e0_0, ne1_0 = e1_0, ne0_1 = e0_1, ne1_1 = e1_1;
+        float dt0 = n0 * st0.sw2 - st0.sw * st0.sw;
+        if (dt0 > 1e-4)
+        {
+            float3 rd = (n0 * st0.swp - st0.sw * st0.sp) / dt0;
+            float3 r0 = clamp(e0_0 + (st0.sp - rd * st0.sw) / n0, 0.0, 255.0);
+            float3 r1 = clamp(r0 + rd, 0.0, 255.0);
+            if (r0.r + r0.g + r0.b <= r1.r + r1.g + r1.b) { ne0_0 = r0; ne1_0 = r1; }
+        }
+        float dt1 = n1 * st1.sw2 - st1.sw * st1.sw;
+        if (dt1 > 1e-4)
+        {
+            float3 rd = (n1 * st1.swp - st1.sw * st1.sp) / dt1;
+            float3 r0 = clamp(e0_1 + (st1.sp - rd * st1.sw) / n1, 0.0, 255.0);
+            float3 r1 = clamp(r0 + rd, 0.0, 255.0);
+            if (r0.r + r0.g + r0.b <= r1.r + r1.g + r1.b) { ne0_1 = r0; ne1_1 = r1; }
+        }
+        uint4 qep0 = 0u; uint2 qep1 = 0u; uint3 u0_0, u1_0, u0_1, u1_1;
+        QuantRgbLut_8_NoSwap(ne0_0, ne1_0, ASTC_QUANT_40, 0u, qep0, qep1, u0_0, u1_0);
+        QuantRgbLut_8_NoSwap(ne0_1, ne1_1, ASTC_QUANT_40, 6u, qep0, qep1, u0_1, u1_1);
+        uint sse = EvalLsSseRgb8(st0, n0, e0_0, u0_0, u1_0, 0u) + EvalLsSseRgb8(st1, n1, e0_1, u0_1, u1_1, 0u);
+        if (sse < bestErr)
+        {
+            bestErr = sse;
+            bestBlk = Finalize2P_QuintEp_8(bm, seed, 8u, 3u, 12u, qep0, qep1, pr2);
+        }
+    }
+}
+
+void Fast8Special_Only_Impl(uint tid)
+{
+    if (tid >= _AstcQueueRead.Load(12u)) return;
+    uint packed = _AstcQueueRead.Load(16u + tid * 4u);
+    uint2 tile = uint2(packed & 0xFFFFu, packed >> 16u);
+    uint2 origin = tile * 8u;
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+
+#if !defined(ASTC8_SRGB)
+    // Linear Fast Special: exact integer 2x2 LoadPxRgba8 averaging packed in c0..c3 (100% VK==GLES3 bit-identical!)
+    uint4 c0 = 0u, c1 = 0u, c2 = 0u, c3 = 0u;
+    uint4 minC = uint4(255u, 255u, 255u, 255u), maxC = 0u;
+    float4 sumC = 0.0, sumSq = 0.0, covL = 0.0;
+    float sumL = 0.0, sumL2 = 0.0, minL = 1e9, maxL = -1.0;
+    float4 cMinL = 0.0, cMaxL = 0.0;
+    [loop] for (uint gy = 0u; gy < 4u; ++gy)
+    {
+        uint4 rowPk = 0u;
+        [unroll] for (uint gx = 0u; gx < 4u; ++gx)
+        {
+            uint4 p00 = LoadPxRgba8(origin, last, gx * 2u,      gy * 2u);
+            uint4 p10 = LoadPxRgba8(origin, last, gx * 2u + 1u, gy * 2u);
+            uint4 p01 = LoadPxRgba8(origin, last, gx * 2u,      gy * 2u + 1u);
+            uint4 p11 = LoadPxRgba8(origin, last, gx * 2u + 1u, gy * 2u + 1u);
+            minC = min(minC, min(min(p00, p10), min(p01, p11)));
+            maxC = max(maxC, max(max(p00, p10), max(p01, p11)));
+            uint4 p = (p00 + p10 + p01 + p11 + 2u) >> 2u;
+            float4 cf = (float4)p;
+            float l = cf.r + cf.g + cf.b;
+            sumC += cf; sumSq += cf * cf; covL += cf * l;
+            sumL += l; sumL2 += l * l;
+            if (l < minL) { minL = l; cMinL = cf; }
+            if (l > maxL) { maxL = l; cMaxL = cf; }
+            uint pk = PackU4Bytes8(p);
+            if (gx == 0u) rowPk.x = pk; else if (gx == 1u) rowPk.y = pk; else if (gx == 2u) rowPk.z = pk; else rowPk.w = pk;
+        }
+        if (gy == 0u) c0 = rowPk; else if (gy == 1u) c1 = rowPk; else if (gy == 2u) c2 = rowPk; else c3 = rowPk;
+    }
+
+    float4 meanC = sumC * (1.0 / 16.0);
+    float meanL = sumL * (1.0 / 16.0);
+    float4 varC = max(sumSq - sumC * meanC, 0.0);
+    float varL = max(sumL2 - sumL * meanL, 1e-4);
+    float4 cL = covL - sumC * meanL;
+    float3 slope = cL.rgb / varL;
+
+    if (minC.a < maxC.a)
+    {
+        // Alpha 4x4 Q4 DP (0x442, CCS=3 Alpha, Q48) with inline 16-cell LS refit directly from c0..c3
+        float3 de0 = clamp(meanC.rgb + slope * (minL - meanL), 0.0, 255.0);
+        float3 de1 = clamp(meanC.rgb + slope * (maxL - meanL), 0.0, 255.0);
+        if (dot(de1 - de0, de1 - de0) < 1.0) { de0 = cMinL.rgb; de1 = cMaxL.rgb; }
+        float3 dv0 = de1 - de0; float3 proj0 = dv0 / max(dot(dv0, dv0), 1e-4);
+        float aMin = (float)minC.a, aMax = (float)maxC.a;
+        float invA = (aMax > aMin) ? (1.0 / (aMax - aMin)) : 0.0;
+        uint4 pr = 0u;
+        float sw0 = 0.0, sw20 = 0.0, sw1 = 0.0, sw21 = 0.0, swp1A = 0.0;
+        float4 sp = 0.0; float3 swp0 = 0.0;
+        [loop] for (uint i = 0u; i < 16u; ++i)
+        {
+            float4 avg = (float4)UnpackU4Bytes8(PickCell16Sp_8(c0, c1, c2, c3, i));
+            uint rk0 = QuantW8(saturate(dot(avg.rgb - de0, proj0)), ASTC_QUANT_4);
+            uint rk1 = QuantW8(saturate((avg.a - aMin) * invA), ASTC_QUANT_4);
+            WriteBits4_8(pr, (i * 2u) * 2u, 2u, rk0);
+            WriteBits4_8(pr, (i * 2u + 1u) * 2u, 2u, rk1);
+            float w0 = (float)UnquantW8(rk0, ASTC_QUANT_4) * (1.0 / 64.0);
+            float w1 = (float)UnquantW8(rk1, ASTC_QUANT_4) * (1.0 / 64.0);
+            float4 dp = avg - float4(de0, aMin);
+            sw0 += w0; sw20 += w0 * w0; swp0 += dp.rgb * w0;
+            sw1 += w1; sw21 += w1 * w1; swp1A += dp.a * w1;
+            sp += dp;
+        }
+        float4 ne0 = float4(de0, aMin), ne1 = float4(de1, aMax);
+        float dt0 = 16.0 * sw20 - sw0 * sw0;
+        if (dt0 > 1e-4) { float3 d0 = (16.0 * swp0 - sw0 * sp.rgb) / dt0; ne0.rgb = clamp(de0 + (sp.rgb - d0 * sw0) * (1.0 / 16.0), 0.0, 255.0); ne1.rgb = clamp(ne0.rgb + d0, 0.0, 255.0); }
+        float dt1 = 16.0 * sw21 - sw1 * sw1;
+        if (dt1 > 1e-4) { float d1 = (16.0 * swp1A - sw1 * sp.a) / dt1; ne0.a = clamp(aMin + (sp.a - d1 * sw1) * (1.0 / 16.0), 0.0, 255.0); ne1.a = clamp(ne0.a + d1, 0.0, 255.0); }
+        uint4 ep0 = 0u, u0, u1; uint2 ep1 = 0u; uint fl = 0u;
+        QuantRgbaLut_8(ne0, ne1, ASTC_QUANT_48, 0u, ep0, ep1, u0, u1, fl);
+        if (fl != 0u) pr = InvertBits4_8(pr, 64u);
+        _AstcDestTex[tile] = Finalize1P_DP_TritEp_8(0x442u, 12u, 3u, 4u, 8u, ep0, ep1, pr, 64u);
+        return;
+    }
+
+    float3 resid = max(varC.rgb - (cL.rgb * cL.rgb) / varL, 0.0);
+    float3 residScore = resid + varC.rgb * 1e-3;
+    uint bestCcs = (residScore.g >= residScore.r && residScore.g >= residScore.b) ? 1u : ((residScore.b >= residScore.r) ? 2u : 0u);
+
+    uint isZeroA = (_AstcMode != 0u && minC.a < 255u) ? 1u : 0u;
+    {
+        float3 mask0 = float3((bestCcs != 0u) ? 1.0 : 0.0, (bestCcs != 1u) ? 1.0 : 0.0, (bestCcs != 2u) ? 1.0 : 0.0);
+        float3 de0 = clamp(meanC.rgb + slope * (minL - meanL), 0.0, 255.0);
+        float3 de1 = clamp(meanC.rgb + slope * (maxL - meanL), 0.0, 255.0);
+        float cMin1 = (float)PickU4_8(minC, bestCcs);
+        float cMax1 = (float)PickU4_8(maxC, bestCcs);
+        SetF3_8(de0, bestCcs, cMin1); SetF3_8(de1, bestCcs, cMax1);
+        float3 dv0 = (de1 - de0) * mask0;
+        float3 proj0 = dv0 / max(dot(dv0, dv0), 1e-4);
+        float invSpan1 = (cMax1 > cMin1) ? (1.0 / (cMax1 - cMin1)) : 0.0;
+
+        uint4 pr = 0u;
+        float sw0 = 0.0, sw20 = 0.0, sw1 = 0.0, sw21 = 0.0, swp1C = 0.0;
+        float3 sp = 0.0, swp0 = 0.0;
+        [loop] for (uint i = 0u; i < 16u; ++i)
+        {
+            float3 avg = (float3)UnpackU4Bytes8(PickCell16Sp_8(c0, c1, c2, c3, i)).rgb;
+            uint rk0 = QuantW8(saturate(dot((avg - de0) * mask0, proj0)), ASTC_QUANT_4);
+            uint rk1 = QuantW8(saturate((PickF3_8(avg, bestCcs) - cMin1) * invSpan1), ASTC_QUANT_4);
+            WriteBits4_8(pr, (i * 2u) * 2u, 2u, rk0);
+            WriteBits4_8(pr, (i * 2u + 1u) * 2u, 2u, rk1);
+            float w0 = (float)UnquantW8(rk0, ASTC_QUANT_4) * (1.0 / 64.0);
+            float w1 = (float)UnquantW8(rk1, ASTC_QUANT_4) * (1.0 / 64.0);
+            float3 dp = avg - de0;
+            sw0 += w0; sw20 += w0 * w0; swp0 += dp * w0;
+            sw1 += w1; sw21 += w1 * w1; swp1C += PickF3_8(dp, bestCcs) * w1;
+            sp += dp;
+        }
+        float3 ne0 = de0, ne1 = de1;
+        float dt0 = 16.0 * sw20 - sw0 * sw0;
+        if (dt0 > 1e-4) { float3 d0 = (16.0 * swp0 - sw0 * sp) / dt0; ne0 = clamp(de0 + (sp - d0 * sw0) * (1.0 / 16.0), 0.0, 255.0); ne1 = clamp(ne0 + d0, 0.0, 255.0); }
+        float dt1 = 16.0 * sw21 - sw1 * sw1;
+        if (dt1 > 1e-4)
+        {
+            float spC = PickF3_8(sp, bestCcs);
+            float d1 = (16.0 * swp1C - sw1 * spC) / dt1;
+            float a1 = clamp(cMin1 + (spC - d1 * sw1) * (1.0 / 16.0), 0.0, 255.0);
+            float b1 = clamp(a1 + d1, 0.0, 255.0);
+            SetF3_8(ne0, bestCcs, a1); SetF3_8(ne1, bestCcs, b1);
+        }
+        uint4 ep0 = 0u; uint2 ep1 = 0u; uint3 u0, u1; uint fl = 0u;
+        uint epQ = (isZeroA != 0u) ? ASTC_QUANT_48 : ASTC_QUANT_160;
+        QuantConstAlphaLut_8(ne0, ne1, minC.a, isZeroA, epQ, ep0, ep1, u0, u1, fl);
+        if (fl != 0u) pr = InvertBits4_8(pr, 64u);
+        uint4 bestBlk = (isZeroA != 0u)
+            ? Finalize1P_DP_TritEp_8(0x442u, 12u, bestCcs, 4u, 8u, ep0, ep1, pr, 64u)
+            : Finalize1P_DP_QuintEp_8(0x442u, 8u, bestCcs, 5u, 6u, ep0, ep1, pr, 64u);
+
+        uint3 spSpan = maxC.rgb - minC.rgb;
+        if (max(spSpan.r, max(spSpan.g, spSpan.b)) >= 128u)
+        {
+            float gxC = 0.0, gyC = 0.0;
+            [loop] for (uint r = 0u; r < 4u; ++r)
+            {
+                [unroll] for (uint c = 0u; c < 3u; ++c)
+                {
+                    float3 a = (float3)UnpackU4Bytes8(PickCell16Sp_8(c0, c1, c2, c3, r * 4u + c)).rgb;
+                    float3 b = (float3)UnpackU4Bytes8(PickCell16Sp_8(c0, c1, c2, c3, r * 4u + c + 1u)).rgb;
+                    float3 d = abs(a - b);
+                    gxC += d.r + d.g + d.b;
+                }
+            }
+            [loop] for (uint r2 = 0u; r2 < 3u; ++r2)
+            {
+                [unroll] for (uint c2 = 0u; c2 < 4u; ++c2)
+                {
+                    float3 a = (float3)UnpackU4Bytes8(PickCell16Sp_8(c0, c1, c2, c3, r2 * 4u + c2)).rgb;
+                    float3 b = (float3)UnpackU4Bytes8(PickCell16Sp_8(c0, c1, c2, c3, (r2 + 1u) * 4u + c2)).rgb;
+                    float3 d = abs(a - b);
+                    gyC += d.r + d.g + d.b;
+                }
+            }
+            uint bestErr = 0u;
+            {
+                float3 fa0 = (float3)((fl != 0u) ? u1 : u0);
+                float3 fd = (float3)((fl != 0u) ? u0 : u1) - fa0;
+                float sseF = 0.0;
+                [loop] for (uint y0 = 0u; y0 < 8u; ++y0)
+                {
+                    uint gt0 = GsCoord8(y0, 4u);
+                    uint jt0 = gt0 >> 4u, ft0 = gt0 & 15u, jt01 = min(jt0 + 1u, 3u);
+                    [loop] for (uint x0 = 0u; x0 < 8u; ++x0)
+                    {
+                        uint w0u, w1u;
+                        EvalUpsampleDP_RowPair8(pr, 2u, ASTC_QUANT_4, 4u, x0, jt0 * 4u, jt01 * 4u, ft0, w0u, w1u);
+                        float3 rec = fa0 + fd * ((float)w0u * (1.0 / 64.0) * mask0 + (float)w1u * (1.0 / 64.0) * (1.0 - mask0));
+                        float3 df = (float3)LoadPxRgb8(origin, last, x0, y0) - rec;
+                        sseF += dot(df, df);
+                    }
+                }
+                bestErr = (uint)max(0.0, floor(sseF + 0.5));
+            }
+            uint dm = (gxC >= gyC) ? 0u : 1u;
+            {
+                uint gw = (dm == 0u) ? 8u : 4u;
+                uint gh = (dm == 0u) ? 4u : 8u;
+                uint bm = (dm == 0u) ? 0x445u : 0x449u;
+                uint4 pr2 = 0u;
+                [loop] for (uint gy = 0u; gy < gh; ++gy)
+                {
+                    [loop] for (uint gx = 0u; gx < gw; ++gx)
+                    {
+                        float3 avg2 = (dm == 0u)
+                            ? 0.5 * ((float3)LoadPxRgb8(origin, last, gx, gy * 2u) + (float3)LoadPxRgb8(origin, last, gx, gy * 2u + 1u))
+                            : 0.5 * ((float3)LoadPxRgb8(origin, last, gx * 2u, gy) + (float3)LoadPxRgb8(origin, last, gx * 2u + 1u, gy));
+                        uint rk0 = (dot((avg2 - de0) * mask0, dv0) * 2.0 >= dot(dv0, dv0)) ? 1u : 0u;
+                        uint rk1 = ((PickF3_8(avg2, bestCcs) - cMin1) * 2.0 >= (cMax1 - cMin1)) ? 1u : 0u;
+                        uint idx = (gy * gw + gx) * 2u;
+                        WriteBits4_8(pr2, idx, 1u, rk0);
+                        WriteBits4_8(pr2, idx + 1u, 1u, rk1);
+                    }
+                }
+                float rsw0 = 0.0, rsw20 = 0.0, rsw1 = 0.0, rsw21 = 0.0, rswp1C = 0.0;
+                float3 rsp = 0.0, rswp0 = 0.0, rsp2 = 0.0;
+                [loop] for (uint y2 = 0u; y2 < 8u; ++y2)
+                {
+                    uint gt2 = (gh == 8u) ? (y2 << 4u) : GsCoord8(y2, gh);
+                    uint jt2 = gt2 >> 4u, ft2 = gt2 & 15u, jt21 = min(jt2 + 1u, gh - 1u);
+                    [loop] for (uint x2 = 0u; x2 < 8u; ++x2)
+                    {
+                        uint w0u, w1u;
+                        EvalUpsampleDP_RowPair8(pr2, 1u, ASTC_QUANT_2, gw, x2, jt2 * gw, jt21 * gw, ft2, w0u, w1u);
+                        float w0 = (float)w0u * (1.0 / 64.0);
+                        float w1 = (float)w1u * (1.0 / 64.0);
+                        float3 dp2 = (float3)LoadPxRgb8(origin, last, x2, y2) - de0;
+                        rsw0 += w0; rsw20 += w0 * w0; rswp0 += dp2 * w0;
+                        rsw1 += w1; rsw21 += w1 * w1; rswp1C += PickF3_8(dp2, bestCcs) * w1;
+                        rsp += dp2; rsp2 += dp2 * dp2;
+                    }
+                }
+                float3 qe0 = de0, qe1 = de1;
+                float rdt0 = 64.0 * rsw20 - rsw0 * rsw0;
+                if (rdt0 > 1e-4) { float3 d0 = (64.0 * rswp0 - rsw0 * rsp) / rdt0; qe0 = clamp(de0 + (rsp - d0 * rsw0) * (1.0 / 64.0), 0.0, 255.0); qe1 = clamp(qe0 + d0, 0.0, 255.0); }
+                float rdt1 = 64.0 * rsw21 - rsw1 * rsw1;
+                if (rdt1 > 1e-4)
+                {
+                    float spC2 = PickF3_8(rsp, bestCcs);
+                    float d1 = (64.0 * rswp1C - rsw1 * spC2) / rdt1;
+                    float a1 = clamp(cMin1 + (spC2 - d1 * rsw1) * (1.0 / 64.0), 0.0, 255.0);
+                    float b1 = clamp(a1 + d1, 0.0, 255.0);
+                    SetF3_8(qe0, bestCcs, a1); SetF3_8(qe1, bestCcs, b1);
+                }
+                uint4 qep0 = 0u; uint2 qep1 = 0u; uint3 qu0, qu1; uint qfl = 0u;
+                QuantConstAlphaLut_8(qe0, qe1, minC.a, isZeroA, epQ, qep0, qep1, qu0, qu1, qfl);
+                uint sse2 = EvalLsSseDpRgb8(rsp2, rsp, rswp0, rsw0, rsw20, rswp1C, rsw1, rsw21, 64.0, de0, mask0, bestCcs, qu0, qu1, qfl);
+                if (sse2 < bestErr)
+                {
+                    bestErr = sse2;
+                    if (qfl != 0u) pr2 = InvertBits4_8(pr2, 64u);
+                    bestBlk = (isZeroA != 0u)
+                        ? Finalize1P_DP_TritEp_8(bm, 12u, bestCcs, 4u, 8u, qep0, qep1, pr2, 64u)
+                        : Finalize1P_DP_QuintEp_8(bm, 8u, bestCcs, 5u, 6u, qep0, qep1, pr2, 64u);
+                }
+            }
+            if (isZeroA == 0u && bestErr > 40000u)
+            {
+                float3 sumAll64 = 0.0;
+                [loop] for (uint yA = 0u; yA < 8u; ++yA)
+                    [unroll] for (uint xA = 0u; xA < 8u; ++xA)
+                        sumAll64 += (float3)LoadPxRgb8(origin, last, xA, yA);
+                uint bestHy = 4u, bestVx = 4u;
+                float bestScH = -1.0, bestScV = -1.0;
+                float3 prefY = 0.0;
+                [loop] for (uint yh = 0u; yh < 7u; ++yh)
+                {
+                    float3 rs = 0.0;
+                    [unroll] for (uint xh = 0u; xh < 8u; ++xh) rs += (float3)LoadPxRgb8(origin, last, xh, yh);
+                    prefY += rs;
+                    float3 rem = sumAll64 - prefY;
+                    float sc = dot(prefY, prefY) / (float)((yh + 1u) * 8u) + dot(rem, rem) / (float)((7u - yh) * 8u);
+                    if (sc > bestScH) { bestScH = sc; bestHy = yh + 1u; }
+                }
+                float3 prefX = 0.0;
+                [loop] for (uint xv = 0u; xv < 7u; ++xv)
+                {
+                    float3 cs = 0.0;
+                    [unroll] for (uint yv = 0u; yv < 8u; ++yv) cs += (float3)LoadPxRgb8(origin, last, xv, yv);
+                    prefX += cs;
+                    float3 rem = sumAll64 - prefX;
+                    float sc = dot(prefX, prefX) / (float)((xv + 1u) * 8u) + dot(rem, rem) / (float)((7u - xv) * 8u);
+                    if (sc > bestScV) { bestScV = sc; bestVx = xv + 1u; }
+                }
+                uint sd = (bestScH >= bestScV) ? GetExactHSeed8(bestHy) : GetExactVSeed8(bestVx);
+                AstcPart2Params8 pp = AstcPreparePartition2_8(sd);
+                float minL0 = 1e9, maxL0 = -1.0, minL1 = 1e9, maxL1 = -1.0;
+                float3 cMin0 = 0.0, cMax0 = 0.0, cMin1 = 0.0, cMax1 = 0.0, s0 = 0.0, s1 = 0.0;
+                float n0 = 0.0, n1 = 0.0;
+                [loop] for (uint yp = 0u; yp < 8u; ++yp)
+                    [unroll] for (uint xp = 0u; xp < 8u; ++xp)
+                    {
+                        float3 cf = (float3)LoadPxRgb8(origin, last, xp, yp);
+                        float lum = cf.r + cf.g + cf.b;
+                        if (AstcEvalPartition2_8(pp, xp, yp) == 0u)
+                        {
+                            s0 += cf; n0 += 1.0;
+                            if (lum < minL0) { minL0 = lum; cMin0 = cf; }
+                            if (lum > maxL0) { maxL0 = lum; cMax0 = cf; }
+                        }
+                        else
+                        {
+                            s1 += cf; n1 += 1.0;
+                            if (lum < minL1) { minL1 = lum; cMin1 = cf; }
+                            if (lum > maxL1) { maxL1 = lum; cMax1 = cf; }
+                        }
+                    }
+                if (n0 >= 1.0 && n1 >= 1.0)
+                {
+                    if (dot(cMax0 - cMin0, cMax0 - cMin0) < 4.0) { cMin0 = s0 / n0; cMax0 = cMin0; }
+                    if (dot(cMax1 - cMin1, cMax1 - cMin1) < 4.0) { cMin1 = s1 / n1; cMax1 = cMin1; }
+                    float3 d0 = cMax0 - cMin0, d1 = cMax1 - cMin1;
+                    float dd0 = dot(d0, d0), dd1 = dot(d1, d1);
+                    uint2 w64p = 0u;
+                    LsStatsRgb8 st0 = (LsStatsRgb8)0; LsStatsRgb8 st1 = (LsStatsRgb8)0;
+                    [loop] for (uint yq = 0u; yq < 8u; ++yq)
+                    {
+                        uint rb = 0u;
+                        [unroll] for (uint xq = 0u; xq < 8u; ++xq)
+                        {
+                            float3 cf = (float3)LoadPxRgb8(origin, last, xq, yq);
+                            if (AstcEvalPartition2_8(pp, xq, yq) == 0u)
+                            {
+                                uint b = (dd0 >= 4.0 && dot(cf - cMin0, d0) * 2.0 >= dd0) ? 1u : 0u;
+                                rb |= b << xq;
+                                float wf = (float)b;
+                                float3 dp = cf - cMin0;
+                                st0.sw += wf; st0.sw2 += wf; st0.sp += dp; st0.swp += dp * wf; st0.sp2 += dot(dp, dp);
+                            }
+                            else
+                            {
+                                uint b = (dd1 >= 4.0 && dot(cf - cMin1, d1) * 2.0 >= dd1) ? 1u : 0u;
+                                rb |= b << xq;
+                                float wf = (float)b;
+                                float3 dp = cf - cMin1;
+                                st1.sw += wf; st1.sw2 += wf; st1.sp += dp; st1.swp += dp * wf; st1.sp2 += dot(dp, dp);
+                            }
+                        }
+                        if (yq < 4u) w64p.x |= rb << (yq * 8u); else w64p.y |= rb << ((yq - 4u) * 8u);
+                    }
+                    float3 ne0_0 = cMin0, ne1_0 = cMax0, ne0_1 = cMin1, ne1_1 = cMax1;
+                    float dt0p = n0 * st0.sw2 - st0.sw * st0.sw;
+                    if (dt0p > 1e-4) { float3 rd = (n0 * st0.swp - st0.sw * st0.sp) / dt0p; float3 r0 = clamp(cMin0 + (st0.sp - rd * st0.sw) / n0, 0.0, 255.0); float3 r1 = clamp(r0 + rd, 0.0, 255.0); if (r0.r + r0.g + r0.b <= r1.r + r1.g + r1.b) { ne0_0 = r0; ne1_0 = r1; } }
+                    float dt1p = n1 * st1.sw2 - st1.sw * st1.sw;
+                    if (dt1p > 1e-4) { float3 rd = (n1 * st1.swp - st1.sw * st1.sp) / dt1p; float3 r0 = clamp(cMin1 + (st1.sp - rd * st1.sw) / n1, 0.0, 255.0); float3 r1 = clamp(r0 + rd, 0.0, 255.0); if (r0.r + r0.g + r0.b <= r1.r + r1.g + r1.b) { ne0_1 = r0; ne1_1 = r1; } }
+                    uint4 pep0 = 0u; uint2 pep1 = 0u; uint3 pu0_0, pu1_0, pu0_1, pu1_1;
+                    QuantRgbLut_8_NoSwap(ne0_0, ne1_0, ASTC_QUANT_6, 0u, pep0, pep1, pu0_0, pu1_0);
+                    QuantRgbLut_8_NoSwap(ne0_1, ne1_1, ASTC_QUANT_6, 6u, pep0, pep1, pu0_1, pu1_1);
+                    uint sse2p = EvalLsSseRgb8(st0, n0, cMin0, pu0_0, pu1_0, 0u) + EvalLsSseRgb8(st1, n1, cMin1, pu0_1, pu1_1, 0u);
+                    if (sse2p < bestErr)
+                    {
+                        bestErr = sse2p;
+                        bestBlk = Finalize2P_TritEp_8(0x544u, sd, 8u, 1u, 12u, pep0, pep1, uint4(w64p, 0u, 0u));
+                    }
+                }
+            }
+        }
+        _AstcDestTex[tile] = bestBlk;
+        return;
+    }
+#else
+    // Ultra-lean sRGB Fast 2-color & piecewise-flat multi-color UI kernel
+    uint3 c0_2 = 0u, c1_2 = 0u;
+    uint3 minC = uint3(255u, 255u, 255u), maxC = 0u;
+    uint hasC0 = 0u, hasC1 = 0u, outCount = 0u;
+    uint2 w64_2 = 0u;
+    float minL = 1e9, maxL = -1.0, sumL = 0.0, sumL2 = 0.0;
+    float3 cMinL = 0.0, cMaxL = 0.0, sumC = 0.0, sumSq = 0.0, covL = 0.0;
+    [loop] for (uint y = 0u; y < 8u; ++y)
+    {
+        uint rb = 0u;
+        [unroll] for (uint x = 0u; x < 8u; ++x)
+        {
+            uint3 p = LoadPxRgb8(origin, last, x, y);
+            minC = min(minC, p); maxC = max(maxC, p);
+            uint b2 = 0u;
+            if (outCount <= 2u)
+            {
+                if (hasC0 == 0u) { c0_2 = p; hasC0 = 1u; }
+                else
+                {
+                    int3 d0 = (int3)p - (int3)c0_2;
+                    if (max(abs(d0.r), max(abs(d0.g), abs(d0.b))) > 3)
+                    {
+                        b2 = 1u;
+                        if (hasC1 == 0u) { c1_2 = p; hasC1 = 1u; }
+                        else
+                        {
+                            int3 d1 = (int3)p - (int3)c1_2;
+                            if (max(abs(d1.r), max(abs(d1.g), abs(d1.b))) > 3) outCount++;
+                        }
+                    }
+                }
+            }
+            rb |= b2 << x;
+            float3 cf = (float3)p;
+            float l = cf.r + cf.g + cf.b;
+            sumC += cf; sumSq += cf * cf; covL += cf * l;
+            sumL += l; sumL2 += l * l;
+            if (l < minL) { minL = l; cMinL = cf; }
+            if (l > maxL) { maxL = l; cMaxL = cf; }
+        }
+        if (y < 4u) w64_2.x |= rb << (y * 8u); else w64_2.y |= rb << ((y - 4u) * 8u);
+    }
+
+    if (hasC1 != 0u && outCount == 0u)
+    {
+        uint isEx; uint3 u0, u1; uint2 ow;
+        _AstcDestTex[tile] = EncodeExact2ColorRgb8(c0_2, c1_2, w64_2, isEx, u0, u1, ow);
+        return;
+    }
+
+    float3 meanC = sumC * (1.0 / 64.0);
+    float meanL = sumL * (1.0 / 64.0);
+    float3 varC = max(sumSq - sumC * meanC, 0.0);
+    float varL = max(sumL2 - sumL * meanL, 1e-4);
+    float3 cL = covL - sumC * meanL;
+    float3 resid = max(varC - (cL * cL) / varL, 0.0);
+    float3 residScore = resid + varC * 1e-3;
+    uint bestCcs = (residScore.g >= residScore.r && residScore.g >= residScore.b) ? 1u : ((residScore.b >= residScore.r) ? 2u : 0u);
+    float maxResid = PickF3_8(resid, bestCcs);
+    float totVar = varC.r + varC.g + varC.b + 1.0;
+
+    float3 dv = cMaxL - cMinL;
+    float dd = dot(dv, dv);
+    uint2 w64 = 0u;
+    float3 s0 = 0.0, s1 = 0.0; float n0 = 0.0, n1 = 0.0;
+    [loop] for (uint ys = 0u; ys < 8u; ++ys)
+    {
+        uint rb = 0u;
+        [unroll] for (uint xs = 0u; xs < 8u; ++xs)
+        {
+            float3 cf = (float3)LoadPxRgb8(origin, last, xs, ys);
+            uint b = (dot(cf - cMinL, dv) * 2.0 >= dd) ? 1u : 0u;
+            rb |= b << xs;
+            if (b != 0u) { s1 += cf; n1 += 1.0; } else { s0 += cf; n0 += 1.0; }
+        }
+        if (ys < 4u) w64.x |= rb << (ys * 8u); else w64.y |= rb << ((ys - 4u) * 8u);
+    }
+    float3 ne0 = (n0 > 0.0) ? (s0 / n0) : meanC;
+    float3 ne1 = (n1 > 0.0) ? (s1 / n1) : meanC;
+    uint4 ep0 = 0u; uint2 ep1 = 0u; uint3 u0, u1; uint fl = 0u;
+    QuantRgbLut_8(ne0, ne1, ASTC_QUANT_192, 0u, ep0, ep1, u0, u1, fl);
+    if (fl != 0u) w64 = ~w64;
+    uint4 bestBlk = Finalize1P_TritEp_Pow2W_8(0x544u, 8u, 6u, 6u, ep0, ep1, uint4(w64, 0u, 0u), 64u, 0u);
+
+    if (maxResid > 15000.0 && maxResid > 0.04 * totVar)
+    {
+        uint bestErr = 0u;
+        [loop] for (uint ye = 0u; ye < 8u; ++ye)
+        {
+            uint rbits = (ye < 4u) ? ((w64.x >> (ye * 8u)) & 255u) : ((w64.y >> ((ye - 4u) * 8u)) & 255u);
+            [unroll] for (uint xe = 0u; xe < 8u; ++xe)
+            {
+                int3 d = (int3)LoadPxRgb8(origin, last, xe, ye) - (int3)(((rbits >> xe) & 1u) != 0u ? u1 : u0);
+                bestErr += (uint)(d.r * d.r + d.g * d.g + d.b * d.b);
+            }
+        }
+        float3 mask0 = float3((bestCcs != 0u) ? 1.0 : 0.0, (bestCcs != 1u) ? 1.0 : 0.0, (bestCcs != 2u) ? 1.0 : 0.0);
+        float3 slope = cL / varL;
+        float3 de0 = clamp(meanC + slope * (minL - meanL), 0.0, 255.0);
+        float3 de1 = clamp(meanC + slope * (maxL - meanL), 0.0, 255.0);
+        float cMin1 = (float)((bestCcs == 0u) ? minC.r : ((bestCcs == 1u) ? minC.g : minC.b));
+        float cMax1 = (float)((bestCcs == 0u) ? maxC.r : ((bestCcs == 1u) ? maxC.g : maxC.b));
+        SetF3_8(de0, bestCcs, cMin1); SetF3_8(de1, bestCcs, cMax1);
+        float3 dv0 = (de1 - de0) * mask0;
+        [loop] for (uint dm = 0u; dm < 2u; ++dm)
+        {
+            uint gw = (dm == 0u) ? 8u : 4u;
+            uint gh = (dm == 0u) ? 4u : 8u;
+            uint bm = (dm == 0u) ? 0x445u : 0x449u;
+            uint4 pr2 = 0u;
+            [loop] for (uint gy = 0u; gy < gh; ++gy)
+            {
+                [loop] for (uint gx = 0u; gx < gw; ++gx)
+                {
+                    float3 avg2 = (dm == 0u)
+                        ? 0.5 * ((float3)LoadPxRgb8(origin, last, gx, gy * 2u) + (float3)LoadPxRgb8(origin, last, gx, gy * 2u + 1u))
+                        : 0.5 * ((float3)LoadPxRgb8(origin, last, gx * 2u, gy) + (float3)LoadPxRgb8(origin, last, gx * 2u + 1u, gy));
+                    uint rk0 = (dot((avg2 - de0) * mask0, dv0) * 2.0 >= dot(dv0, dv0)) ? 1u : 0u;
+                    uint rk1 = ((PickF3_8(avg2, bestCcs) - cMin1) * 2.0 >= (cMax1 - cMin1)) ? 1u : 0u;
+                    uint idx = (gy * gw + gx) * 2u;
+                    WriteBits4_8(pr2, idx, 1u, rk0);
+                    WriteBits4_8(pr2, idx + 1u, 1u, rk1);
+                }
+            }
+            float rsw0 = 0.0, rsw20 = 0.0, rsw1 = 0.0, rsw21 = 0.0, rswp1C = 0.0;
+            float3 rsp = 0.0, rswp0 = 0.0, rsp2 = 0.0;
+            [loop] for (uint y2 = 0u; y2 < 8u; ++y2)
+            {
+                uint gt2 = (gh == 8u) ? (y2 << 4u) : GsCoord8(y2, gh);
+                uint jt2 = gt2 >> 4u, ft2 = gt2 & 15u, jt21 = min(jt2 + 1u, gh - 1u);
+                [loop] for (uint x2 = 0u; x2 < 8u; ++x2)
+                {
+                    uint w0u, w1u;
+                    EvalUpsampleDP_RowPair8(pr2, 1u, ASTC_QUANT_2, gw, x2, jt2 * gw, jt21 * gw, ft2, w0u, w1u);
+                    float w0 = (float)w0u * (1.0 / 64.0);
+                    float w1 = (float)w1u * (1.0 / 64.0);
+                    float3 dp2 = (float3)LoadPxRgb8(origin, last, x2, y2) - de0;
+                    rsw0 += w0; rsw20 += w0 * w0; rswp0 += dp2 * w0;
+                    rsw1 += w1; rsw21 += w1 * w1; rswp1C += PickF3_8(dp2, bestCcs) * w1;
+                    rsp += dp2; rsp2 += dp2 * dp2;
+                }
+            }
+            float3 qe0 = de0, qe1 = de1;
+            float rdt0 = 64.0 * rsw20 - rsw0 * rsw0;
+            if (rdt0 > 1e-4) { float3 d0 = (64.0 * rswp0 - rsw0 * rsp) / rdt0; qe0 = clamp(de0 + (rsp - d0 * rsw0) * (1.0 / 64.0), 0.0, 255.0); qe1 = clamp(qe0 + d0, 0.0, 255.0); }
+            float rdt1 = 64.0 * rsw21 - rsw1 * rsw1;
+            if (rdt1 > 1e-4)
+            {
+                float spC2 = PickF3_8(rsp, bestCcs);
+                float d1 = (64.0 * rswp1C - rsw1 * spC2) / rdt1;
+                float a1 = clamp(cMin1 + (spC2 - d1 * rsw1) * (1.0 / 64.0), 0.0, 255.0);
+                float b1 = clamp(a1 + d1, 0.0, 255.0);
+                SetF3_8(qe0, bestCcs, a1); SetF3_8(qe1, bestCcs, b1);
+            }
+            uint4 qep0 = 0u; uint2 qep1 = 0u; uint3 qu0, qu1; uint qfl = 0u;
+            QuantRgbLut_8(qe0, qe1, ASTC_QUANT_160, 0u, qep0, qep1, qu0, qu1, qfl);
+            uint sse2 = EvalLsSseDpRgb8(rsp2, rsp, rswp0, rsw0, rsw20, rswp1C, rsw1, rsw21, 64.0, de0, mask0, bestCcs, qu0, qu1, qfl);
+            if (sse2 < bestErr)
+            {
+                bestErr = sse2;
+                if (qfl != 0u) pr2 = InvertBits4_8(pr2, 64u);
+                bestBlk = Finalize1P_DP_QuintEp_8(bm, 8u, bestCcs, 5u, 6u, qep0, qep1, pr2, 64u);
+            }
+        }
+        if (bestErr > 20000u)
+        {
+            TryFast2PHvRgb8(origin, last, sumC, bestBlk, bestErr);
+        }
+    }
+    _AstcDestTex[tile] = bestBlk;
+#endif
+}
+
+#if defined(ASTC8_SRGB)
+[numthreads(64, 1, 1)] void Fast8Special_Only_Srgb(uint3 id : SV_DispatchThreadID) { Fast8Special_Only_Impl(id.x); }
+#else
+[numthreads(64, 1, 1)] void Fast8Special_Only_Lin(uint3 id : SV_DispatchThreadID)  { Fast8Special_Only_Impl(id.x); }
+#endif
+#endif
+
+// ---------- FAST-ONLY TINY INDIRECT MIXED-ALPHA KERNEL (ONLY minA < maxA, SINGLE SCAN!) ----------
+
+#if defined(F8_ALPHA_ONLY)
+void Fast8Alpha_Only_Impl(uint tid)
+{
+    if (tid >= _AstcQueueRead.Load(12u)) return;
+    uint packed = _AstcQueueRead.Load(16u + tid * 4u);
+    uint2 tile = uint2(packed & 0xFFFFu, packed >> 16u);
+    uint2 origin = tile * 8u;
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+
+    uint minA = 255u, maxA = 0u;
+    float3 sumRgb = 0.0, sumRgb2 = 0.0, covA = 0.0;
+    float sumA = 0.0, sumA2 = 0.0;
+    uint4 a8_0 = 0u, a8_1 = 0u, a8_2 = 0u, a8_3 = 0u;
+
+    [loop] for (uint y = 0u; y < 8u; ++y)
+    {
+        uint alo = 0u, ahi = 0u;
+        [unroll] for (uint x = 0u; x < 8u; ++x)
+        {
+            float4 raw = saturate(_AstcSourceTex.Load(int3(min(origin + uint2(x, y), last), (int)_AstcMipLevel)));
+            uint aByte = (uint)floor(raw.a * 255.0 + 0.5);
+            minA = min(minA, aByte);
+            maxA = max(maxA, aByte);
+            float af = (float)aByte;
+            sumRgb += raw.rgb;
+            sumRgb2 += raw.rgb * raw.rgb;
+            sumA += af;
+            sumA2 += af * af;
+            covA += raw.rgb * af;
+            if (x < 4u) alo |= aByte << (x * 8u); else ahi |= aByte << ((x - 4u) * 8u);
+        }
+        if (y == 0u)      { a8_0.x = alo; a8_0.y = ahi; }
+        else if (y == 1u) { a8_0.z = alo; a8_0.w = ahi; }
+        else if (y == 2u) { a8_1.x = alo; a8_1.y = ahi; }
+        else if (y == 3u) { a8_1.z = alo; a8_1.w = ahi; }
+        else if (y == 4u) { a8_2.x = alo; a8_2.y = ahi; }
+        else if (y == 5u) { a8_2.z = alo; a8_2.w = ahi; }
+        else if (y == 6u) { a8_3.x = alo; a8_3.y = ahi; }
+        else              { a8_3.z = alo; a8_3.w = ahi; }
+    }
+
+    float3 meanRgb = sumRgb * (1.0 / 64.0);
+    float meanA = sumA * (1.0 / 64.0);
+    float varA = max(sumA2 - sumA * meanA, 1e-4);
+    float3 cA = covA - sumRgb * meanA;
+    float3 varRgb = max(sumRgb2 - sumRgb * meanRgb, 0.0);
+    float3 rgbResid = max(varRgb - (cA * cA) / varA, 0.0);
+    float totRgbResid = rgbResid.r + rgbResid.g + rgbResid.b;
+    float aMin = (float)minA, aMax = (float)maxA;
+    float spanA = max(aMax - aMin, 1.0);
+    float bimodA = varA / (64.0 * spanA * spanA);
+
+    if (bimodA <= 0.16 && totRgbResid > (2500.0 / 65025.0) && varA > 400.0)
+    {
+        float2 invSrc = float2(1.0 / (float)_AstcSrcWidth, 1.0 / (float)_AstcSrcHeight);
+        float2 maxUv = (float2(last) + 0.5) * invSrc;
+        float3 minR = float3(255.0, 255.0, 255.0), maxR = 0.0;
+        uint4 c16_0 = 0u, c16_1 = 0u, c16_2 = 0u, c16_3 = 0u;
+        float invA = (aMax > aMin) ? (1.0 / (aMax - aMin)) : 0.0;
+        float3 sR = 0.0, covL = 0.0; float sL = 0.0, sL2 = 0.0, mnL = 1e9, mxL = -1.0;
+        [loop] for (uint gy = 0u; gy < 4u; ++gy)
+        {
+            uint4 rowPk = 0u;
+            [unroll] for (uint gx = 0u; gx < 4u; ++gx)
+            {
+                float2 uv = min((float2(origin.x + gx * 2u, origin.y + gy * 2u) + 1.0) * invSrc, maxUv);
+                float4 smp = saturate(_AstcSourceTex.SampleLevel(sampler_LinearClamp, uv, (float)_AstcMipLevel));
+#if defined(ASTC8_SRGB)
+                float3 cf = ToSrgbBytesTile8(smp.rgb);
+#else
+                float3 cf = floor(smp.rgb * 255.0 + 0.5);
+#endif
+                uint aSmp = (uint)floor(smp.a * 255.0 + 0.5);
+                uint pk = PackU4Bytes8(uint4((uint3)cf, aSmp));
+                if (gx == 0u) rowPk.x = pk; else if (gx == 1u) rowPk.y = pk; else if (gx == 2u) rowPk.z = pk; else rowPk.w = pk;
+                minR = min(minR, cf); maxR = max(maxR, cf);
+                float l = cf.r + cf.g + cf.b;
+                sR += cf; covL += cf * l; sL += l; sL2 += l * l;
+                mnL = min(mnL, l); mxL = max(mxL, l);
+            }
+            if (gy == 0u) c16_0 = rowPk; else if (gy == 1u) c16_1 = rowPk; else if (gy == 2u) c16_2 = rowPk; else c16_3 = rowPk;
+        }
+        float3 mR = sR * (1.0 / 16.0);
+        float mL = sL * (1.0 / 16.0);
+        float vL = max(sL2 - sL * mL, 1e-4);
+        float3 slp = (covL - sR * mL) / vL;
+        float3 de0 = clamp(mR + slp * (mnL - mL), minR, maxR);
+        float3 de1 = clamp(mR + slp * (mxL - mL), minR, maxR);
+        if (dot(de1 - de0, de1 - de0) < 1.0) { de0 = minR; de1 = maxR; }
+        float3 dv0 = de1 - de0; float3 proj0 = dv0 / max(dot(dv0, dv0), 1e-4);
+        uint4 prD = 0u;
+        [loop] for (uint gy2 = 0u; gy2 < 4u; ++gy2)
+        {
+            uint4 rowPk = (gy2 == 0u) ? c16_0 : ((gy2 == 1u) ? c16_1 : ((gy2 == 2u) ? c16_2 : c16_3));
+            [unroll] for (uint gx2 = 0u; gx2 < 4u; ++gx2)
+            {
+                uint4 u4 = UnpackU4Bytes8(PickU4_8(rowPk, gx2));
+                float3 cf = (float3)u4.rgb;
+                float af = (float)u4.a;
+                uint rk0 = QuantW8(saturate(dot(cf - de0, proj0)), ASTC_QUANT_4);
+                uint rk1 = QuantW8(saturate((af - aMin) * invA), ASTC_QUANT_4);
+                uint idx = (gy2 * 4u + gx2) * 2u;
+                WriteBits4_8(prD, idx * 2u, 2u, rk0);
+                WriteBits4_8(prD, (idx + 1u) * 2u, 2u, rk1);
+            }
+        }
+        uint4 ep0 = 0u; uint2 ep1 = 0u; uint fl = 0u;
+        QuantRgbaQ48Fast_8(float4(de0, aMin), float4(de1, aMax), ep0, ep1, fl);
+        if (fl != 0u) prD = InvertBits4_8(prD, 64u);
+        _AstcDestTex[tile] = Finalize1P_DP_TritEp_8(0x442u, 12u, 3u, 4u, 8u, ep0, ep1, prD, 64u);
+        return;
+    }
+
+    float gxA = 0.0, gyA = 0.0;
+    [loop] for (uint iy = 0u; iy < 4u; ++iy)
+    {
+        uint4 rp = (iy == 0u) ? a8_0 : ((iy == 1u) ? a8_1 : ((iy == 2u) ? a8_2 : a8_3));
+        float4 a0 = UnpackBytes4_8(rp.x), a1 = UnpackBytes4_8(rp.y);
+        float4 b0 = UnpackBytes4_8(rp.z), b1 = UnpackBytes4_8(rp.w);
+        float4 dv = abs(b0 - a0) + abs(b1 - a1);
+        gyA += dv.x + dv.y + dv.z + dv.w;
+        gxA += abs(a0.y - a0.x) + abs(a0.z - a0.y) + abs(a0.w - a0.z) + abs(a1.x - a0.w)
+             + abs(a1.y - a1.x) + abs(a1.z - a1.y) + abs(a1.w - a1.z);
+    }
+
+    float3 slopeA = cA / varA;
+    float3 rgb0 = saturate(meanRgb + slopeA * (aMin - meanA));
+    float3 rgb1 = saturate(meanRgb + slopeA * (aMax - meanA));
+#if defined(ASTC8_SRGB)
+    float4 ae0 = float4(ToSrgbBytesTile8(rgb0), aMin);
+    float4 ae1 = float4(ToSrgbBytesTile8(rgb1), aMax);
+#else
+    float4 ae0 = float4(floor(rgb0 * 255.0 + 0.5), aMin);
+    float4 ae1 = float4(floor(rgb1 * 255.0 + 0.5), aMax);
+#endif
+
+    float aMin8 = aMin * (1.0 / 255.0);
+    float invA8 = 255.0 / spanA;
+    uint4 prA = 0u;
+    uint4 ep0 = 0u; uint2 ep1 = 0u; uint fl = 0u;
+
+    if (bimodA <= 0.16 && (maxA - minA) <= 180u)
+    {
+        QuantRgbaQ48Fast_8(ae0, ae1, ep0, ep1, fl);
+        [loop] for (uint gy = 0u; gy < 4u; ++gy)
+        {
+            uint4 rp = (gy == 0u) ? a8_0 : ((gy == 1u) ? a8_1 : ((gy == 2u) ? a8_2 : a8_3));
+            float4 a0 = 0.5 * (UnpackBytes4_8(rp.x) + UnpackBytes4_8(rp.z));
+            float4 a1 = 0.5 * (UnpackBytes4_8(rp.y) + UnpackBytes4_8(rp.w));
+            float4 g4 = float4(0.5 * (a0.x + a0.y), 0.5 * (a0.z + a0.w), 0.5 * (a1.x + a1.y), 0.5 * (a1.z + a1.w));
+            [unroll] for (uint gx = 0u; gx < 4u; ++gx)
+            {
+                float v = (PickF4_8(g4, gx) - aMin8) * invA8;
+                WriteBits4_8(prA, (gy * 4u + gx) * 4u, 4u, QuantW8(saturate(v), ASTC_QUANT_16));
+            }
+        }
+        _AstcDestTex[tile] = Finalize1P_TritEp_Pow2W_8(0x242u, 12u, 4u, 8u, ep0, ep1, prA, 64u, fl);
+        return;
+    }
+    if (bimodA <= 0.16 || (gxA <= 1.45 * gyA && gyA <= 1.65 * gxA))
+    {
+        QuantRgbaQ48Fast_8(ae0, ae1, ep0, ep1, fl);
+        [loop] for (uint gx = 0u; gx < 5u; ++gx)
+        {
+            float4 col0 = float4(P5Dot8(gx, UnpackBytes4_8(a8_0.x), UnpackBytes4_8(a8_0.y)),
+                                 P5Dot8(gx, UnpackBytes4_8(a8_0.z), UnpackBytes4_8(a8_0.w)),
+                                 P5Dot8(gx, UnpackBytes4_8(a8_1.x), UnpackBytes4_8(a8_1.y)),
+                                 P5Dot8(gx, UnpackBytes4_8(a8_1.z), UnpackBytes4_8(a8_1.w)));
+            float4 col1 = float4(P5Dot8(gx, UnpackBytes4_8(a8_2.x), UnpackBytes4_8(a8_2.y)),
+                                 P5Dot8(gx, UnpackBytes4_8(a8_2.z), UnpackBytes4_8(a8_2.w)),
+                                 P5Dot8(gx, UnpackBytes4_8(a8_3.x), UnpackBytes4_8(a8_3.y)),
+                                 P5Dot8(gx, UnpackBytes4_8(a8_3.z), UnpackBytes4_8(a8_3.w)));
+            [loop] for (uint gy = 0u; gy < 5u; ++gy)
+            {
+                float v = (P5Dot8(gy, col0, col1) - aMin8) * invA8;
+                WriteBits4_8(prA, (gy * 5u + gx) * 3u, 3u, QuantW8(saturate(v), ASTC_QUANT_6));
+            }
+        }
+        _AstcDestTex[tile] = Finalize1P_TritEp_TritW_8(0x0e3u, 12u, 4u, 8u, ep0, ep1, prA, 3u, 25u, 1u, fl);
+        return;
+    }
+
+    uint useH = (gxA >= gyA) ? 1u : 0u;
+    if (useH != 0u)
+    {
+        uint row0 = 0u, row1 = 0u, row2 = 0u;
+        [loop] for (uint gx = 0u; gx < 8u; ++gx)
+        {
+            uint sh = (gx & 3u) * 8u;
+            uint4 w01 = (gx < 4u) ? uint4(a8_0.x, a8_0.z, a8_1.x, a8_1.z) : uint4(a8_0.y, a8_0.w, a8_1.y, a8_1.w);
+            uint4 w23 = (gx < 4u) ? uint4(a8_2.x, a8_2.z, a8_3.x, a8_3.z) : uint4(a8_2.y, a8_2.w, a8_3.y, a8_3.w);
+            float4 col0 = float4((w01 >> sh) & 255u) * (1.0 / 255.0);
+            float4 col1 = float4((w23 >> sh) & 255u) * (1.0 / 255.0);
+            uint s3 = gx * 3u;
+            row0 |= QuantW8(saturate((P3Dot8(0u, col0, col1) - aMin8) * invA8), ASTC_QUANT_8) << s3;
+            row1 |= QuantW8(saturate((P3Dot8(1u, col0, col1) - aMin8) * invA8), ASTC_QUANT_8) << s3;
+            row2 |= QuantW8(saturate((P3Dot8(2u, col0, col1) - aMin8) * invA8), ASTC_QUANT_8) << s3;
+        }
+        prA.x = row0 | (row1 << 24u);
+        prA.y = (row1 >> 8u) | (row2 << 16u);
+        prA.z = (row2 >> 16u);
+        prA.w = 0u;
+    }
+    else
+    {
+        [loop] for (uint gy = 0u; gy < 8u; ++gy)
+        {
+            uint alo = (gy == 0u) ? a8_0.x : ((gy == 1u) ? a8_0.z : ((gy == 2u) ? a8_1.x : ((gy == 3u) ? a8_1.z : ((gy == 4u) ? a8_2.x : ((gy == 5u) ? a8_2.z : ((gy == 6u) ? a8_3.x : a8_3.z))))));
+            uint ahi = (gy == 0u) ? a8_0.y : ((gy == 1u) ? a8_0.w : ((gy == 2u) ? a8_1.y : ((gy == 3u) ? a8_1.w : ((gy == 4u) ? a8_2.y : ((gy == 5u) ? a8_2.w : ((gy == 6u) ? a8_3.y : a8_3.w))))));
+            float4 r0 = UnpackBytes4_8(alo);
+            float4 r1 = UnpackBytes4_8(ahi);
+            uint row9 = QuantW8(saturate((P3Dot8(0u, r0, r1) - aMin8) * invA8), ASTC_QUANT_8)
+                      | (QuantW8(saturate((P3Dot8(1u, r0, r1) - aMin8) * invA8), ASTC_QUANT_8) << 3u)
+                      | (QuantW8(saturate((P3Dot8(2u, r0, r1) - aMin8) * invA8), ASTC_QUANT_8) << 6u);
+            if (gy == 0u)      { prA.x |= row9; }
+            else if (gy == 1u) { prA.x |= row9 << 9u; }
+            else if (gy == 2u) { prA.x |= row9 << 18u; }
+            else if (gy == 3u) { prA.x |= row9 << 27u; prA.y |= row9 >> 5u; }
+            else if (gy == 4u) { prA.y |= row9 << 4u; }
+            else if (gy == 5u) { prA.y |= row9 << 13u; }
+            else if (gy == 6u) { prA.y |= row9 << 22u; }
+            else               { prA.y |= row9 << 31u; prA.z |= row9 >> 1u; }
+        }
+    }
+    QuantRgbaFast4_8(ae0, ae1, 24u, 3u, ep0, ep1, fl);
+    _AstcDestTex[tile] = Finalize1P_TritEp_Pow2W_8((useH != 0u) ? 0x037u : 0x03bu, 12u, 3u, 8u, ep0, ep1, prA, 72u, fl);
+}
+
+#if defined(ASTC8_SRGB)
+[numthreads(64, 1, 1)] void Fast8Alpha_Only_Srgb(uint3 id : SV_DispatchThreadID) { Fast8Alpha_Only_Impl(id.x); }
+#else
+[numthreads(64, 1, 1)] void Fast8Alpha_Only_Lin(uint3 id : SV_DispatchThreadID)  { Fast8Alpha_Only_Impl(id.x); }
+#endif
+#endif
+
+// ---------- MED/THO UNIFIED CONSTANT-ALPHA SEED KERNEL (ONE QuantConstAlphaLut_8, P6Dot8 on Thorough!) ----------
+
+#if defined(F8_OPAQUE_SEED)
+void Fast8Opaque_Seed_Impl(uint2 tile)
+{
+    if (tile.x >= _AstcBlockCountX || tile.y >= _AstcBlockCountY) return;
+    uint2 origin = tile * 8u;
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+
+    uint3 minC = uint3(255u, 255u, 255u), maxC = 0u;
+    uint minA = 255u, maxA = 0u;
+    float3 sumC = 0.0, sumSq = 0.0, covL = 0.0;
+    float sumL = 0.0, sumL2 = 0.0, minL = 1e9, maxL = -1.0;
+    uint3 c0_2 = 0u, c1_2 = 0u;
+    uint hasC0 = 0u, hasC1 = 0u, outCount = 0u;
+    uint2 w64_2 = 0u;
+    uint4 lum8_0 = 0u, lum8_1 = 0u, lum8_2 = 0u, lum8_3 = 0u;
+    uint eqH = 0u;
+    uint prevLo = 0u, prevHi = 0u;
+    float gxSum = 0.0, gySum = 0.0;
+
+    [loop] for (uint y = 0u; y < 8u; ++y)
+    {
+        uint lo = 0u, hi = 0u, rb = 0u, prevLb = 0u;
+        [unroll] for (uint x = 0u; x < 8u; ++x)
+        {
+            uint4 p = LoadPxRgba8(origin, last, x, y);
+            minC = min(minC, p.rgb); maxC = max(maxC, p.rgb);
+            minA = min(minA, p.a);   maxA = max(maxA, p.a);
+            uint b2 = 0u;
+            if (outCount <= 2u)
+            {
+                if (hasC0 == 0u) { c0_2 = p.rgb; hasC0 = 1u; }
+                else
+                {
+                    int3 d0 = (int3)p.rgb - (int3)c0_2;
+                    if (max(abs(d0.r), max(abs(d0.g), abs(d0.b))) > 3)
+                    {
+                        b2 = 1u;
+                        if (hasC1 == 0u) { c1_2 = p.rgb; hasC1 = 1u; }
+                        else
+                        {
+                            int3 d1 = (int3)p.rgb - (int3)c1_2;
+                            if (max(abs(d1.r), max(abs(d1.g), abs(d1.b))) > 3) outCount++;
+                        }
+                    }
+                }
+            }
+            rb |= b2 << x;
+            float3 cf = (float3)p.rgb;
+            float l = cf.r + cf.g + cf.b;
+            sumC += cf; sumSq += cf * cf; covL += cf * l;
+            sumL += l; sumL2 += l * l;
+            minL = min(minL, l); maxL = max(maxL, l);
+            uint lb = min(((p.r + p.g + p.b) * 85u + 128u) >> 8u, 255u);
+            if (x > 0u) gxSum += abs((float)lb - (float)prevLb);
+            prevLb = lb;
+            if (y > 0u)
+            {
+                uint aboveW = (x < 4u) ? prevLo : prevHi;
+                uint aboveLb = (aboveW >> ((x & 3u) * 8u)) & 255u;
+                gySum += abs((float)lb - (float)aboveLb);
+            }
+            if (x < 4u) lo |= lb << (x * 8u); else hi |= lb << ((x - 4u) * 8u);
+        }
+        prevLo = lo; prevHi = hi;
+        if (y < 4u) w64_2.x |= rb << (y * 8u); else w64_2.y |= rb << ((y - 4u) * 8u);
+        if (y == 0u)      { lum8_0.x = lo; lum8_0.y = hi; }
+        else if (y == 1u) { lum8_0.z = lo; lum8_0.w = hi; }
+        else if (y == 2u) { lum8_1.x = lo; lum8_1.y = hi; }
+        else if (y == 3u) { lum8_1.z = lo; lum8_1.w = hi; }
+        else if (y == 4u) { lum8_2.x = lo; lum8_2.y = hi; }
+        else if (y == 5u) { lum8_2.z = lo; lum8_2.w = hi; }
+        else if (y == 6u) { lum8_3.x = lo; lum8_3.y = hi; }
+        else              { lum8_3.z = lo; lum8_3.w = hi; }
+    }
+
+    if (_AstcMode != 0u && minA < maxA)
+    {
+        ENQUEUE_EIGHT_TILE(_AstcQueueB, tile);
+        return;
+    }
+
+    uint isZeroA = (_AstcMode != 0u && minA < 255u) ? 1u : 0u;
+    uint3 span = maxC - minC;
+    uint maxSpan = max(span.r, max(span.g, span.b));
+    if (maxSpan <= 1u)
+    {
+        uint3 avg = (uint3)floor(sumC * (1.0 / 64.0) + 0.5);
+        _AstcDestTex[tile] = AstcEncodeVoidExtentLDR(uint4(avg.r * 257u, avg.g * 257u, avg.b * 257u, minA * 257u));
+        _AstcErrorTex[tile] = 0u;
+        return;
+    }
+
+    uint horizDom = (gxSum >= gySum) ? 1u : 0u;
+
+    // Fast exact 1D 2-color Q256 Pow2 path (ui-icons, ZERO AstcQuantizeColor!)
+    if (hasC1 != 0u && isZeroA == 0u && outCount == 0u)
+    {
+        uint m0 = (w64_2.x ^ (w64_2.x >> 1u)) & 0x7F7F7F7Fu;
+        uint m1 = (w64_2.y ^ (w64_2.y >> 1u)) & 0x7F7F7F7Fu;
+        uint r0 = w64_2.x & 255u;
+        uint eqRow0 = (((w64_2.x >> 8u) & 255u) ^ r0) | (((w64_2.x >> 16u) & 255u) ^ r0) | (((w64_2.x >> 24u) & 255u) ^ r0);
+        uint eqRow1 = ((w64_2.y & 255u) ^ r0) | (((w64_2.y >> 8u) & 255u) ^ r0) | (((w64_2.y >> 16u) & 255u) ^ r0) | (((w64_2.y >> 24u) & 255u) ^ r0);
+        if ((eqRow0 | eqRow1) == 0u || (m0 == 0u && m1 == 0u))
+        {
+            uint4 prEx = 0u;
+            if ((eqRow0 | eqRow1) == 0u)
+            {
+                [unroll] for (uint gx = 0u; gx < 8u; ++gx)
+                {
+                    uint w = ((r0 >> gx) & 1u) * 3u;
+                    WriteBits4_8(prEx, gx * 2u, 2u, w);
+                    WriteBits4_8(prEx, (8u + gx) * 2u, 2u, w);
+                }
+            }
+            else
+            {
+                [unroll] for (uint gy = 0u; gy < 8u; ++gy)
+                {
+                    uint b = (gy < 4u) ? ((w64_2.x >> (gy * 8u)) & 1u) : ((w64_2.y >> ((gy - 4u) * 8u)) & 1u);
+                    uint w = b * 3u;
+                    WriteBits4_8(prEx, (gy * 2u) * 2u, 2u, w);
+                    WriteBits4_8(prEx, (gy * 2u + 1u) * 2u, 2u, w);
+                }
+            }
+            uint4 ep0 = 0u; uint2 ep1 = 0u; uint3 u0, u1; uint fl = 0u;
+            QuantRgbPow2_8((float3)c0_2, (float3)c1_2, 8u, 0u, ep0, ep1, u0, u1, fl);
+            _AstcDestTex[tile] = Finalize1P_Pow2_8(((eqRow0 | eqRow1) == 0u) ? 0x006u : 0x00au, 8u, 8u, 6u, ep0, ep1, prEx, 32u, fl);
+            if (outCount == 0u) { _AstcErrorTex[tile] = 0u; return; }
+            uint2 ow = (fl != 0u) ? ~w64_2 : w64_2;
+            uint sse = 0u;
+            [loop] for (uint ys = 0u; ys < 8u; ++ys)
+            {
+                uint rbits = (ys < 4u) ? ((ow.x >> (ys * 8u)) & 255u) : ((ow.y >> ((ys - 4u) * 8u)) & 255u);
+                [unroll] for (uint xs = 0u; xs < 8u; ++xs)
+                {
+                    int3 d = (int3)LoadPxRgb8(origin, last, xs, ys) - (int3)(((rbits >> xs) & 1u) != 0u ? u1 : u0);
+                    sse += (uint)(d.r * d.r + d.g * d.g + d.b * d.b);
+                }
+            }
+            _AstcErrorTex[tile] = sse;
+            _AstcBlockMeta[tile] = PackBlockMeta8(float4((float3)c0_2, 255.0), float4((float3)c1_2, 255.0), float4(sumC * (1.0 / 64.0), 255.0), 0u, 255u, 255u, 4u);
+            if ((_AstcMode == 0u || _AstcQuality >= 2u) && sse > ((_AstcQuality >= 2u) ? 900u : ((_AstcIsSRGB != 0u) ? 100000u : 7500u)))
+            {
+                ENQUEUE_EIGHT_TILE(_AstcQueueA, tile);
+            }
+            return;
+        }
+    }
+
+    float3 meanC = sumC * (1.0 / 64.0);
+    float meanL = sumL * (1.0 / 64.0);
+    float3 varC = max(sumSq - sumC * meanC, 0.0);
+    float varL = max(sumL2 - sumL * meanL, 1e-4);
+    float3 cL = covL - sumC * meanL;
+    float3 slope = cL / varL;
+    float3 e0 = clamp(meanC + slope * (minL - meanL), 0.0, 255.0);
+    float3 e1 = clamp(meanC + slope * (maxL - meanL), 0.0, 255.0);
+    if (dot(e1 - e0, e1 - e0) < 1.0) { e0 = (float3)minC; e1 = (float3)maxC; }
+
+    float3 resid = max(varC - (cL * cL) / varL, 0.0);
+    float3 residScore = resid + varC * 1e-3;
+    uint bestCcs = (residScore.g >= residScore.r && residScore.g >= residScore.b) ? 1u : ((residScore.b >= residScore.r) ? 2u : 0u);
+    float maxResid = PickF3_8(resid, bestCcs);
+    float totVar = varC.r + varC.g + varC.b + 1.0;
+    float lumSpan = max(maxL - minL, 1.0);
+    float bimod = varL / (64.0 * lumSpan * lumSpan);
+    float maxVar = 64.0 * max((maxL - meanL) * (meanL - minL), 1e-4);
+
+    uint isEx2    = (hasC1 != 0u && outCount == 0u && maxSpan >= 16u) ? 1u : 0u;
+#if defined(ASTC8_SRGB)
+    uint isSharp  = (maxSpan >= 44u && (bimod > 0.165 || varL > 0.72 * maxVar)) ? 1u : 0u;
+    uint dpLikely = ((maxResid > 1600.0 && maxResid > 0.13 * totVar) || (maxResid > 15000.0 && maxResid > 0.04 * totVar)) ? 1u : 0u;
+#else
+    uint isSharp  = (maxSpan >= 44u && (bimod > 0.165 || (maxSpan >= 64u && varL > 0.55 * maxVar) || varL > 0.72 * maxVar)) ? 1u : 0u;
+    uint dpLikely = (maxResid > 600.0 && maxResid > 0.08 * totVar) ? 1u : 0u;
+#endif
+    uint smoothLim = (isZeroA != 0u) ? 44u : 40u;
+    uint isSmooth = (maxSpan <= smoothLim) ? 1u : 0u;
+    uint aniso    = (maxSpan > 12u) ? ((gxSum > 1.8 * gySum) ? 1u : ((gySum > 1.8 * gxSum) ? 2u : 0u)) : 0u;
+
+    float3 outE0 = e0, outE1 = e1;
+    uint4 pr = 0u;
+    uint outBm = 0x108u;
+    uint outEpQ = ASTC_QUANT_80;
+    uint outEpBits = 4u;
+    uint outPackKind = 1u; // 0=TritEp_Pow2W, 1=QuintEp_Pow2W, 2=QuintEp_QuintW
+    uint outWBits = 72u;
+    uint sseMode = 2u; // 0=err0, 2=LsStatsRgb8, 3=0x206/0x20a, 4=ex2Scan
+    uint refitKind = 0u; // 0=none, 1=isSharp, 2=isSmooth, 3=6x6, 4=8x4, 5=4x8
+    uint refitQ = ASTC_QUANT_4;
+    uint refitBpr = 2u;
+    uint refitUseQ5 = 0u;
+    LsStatsRgb8 st = (LsStatsRgb8)0;
+
+    if (isEx2 != 0u)
+    {
+        outE0 = (float3)c0_2; outE1 = (float3)c1_2;
+        pr = uint4(w64_2, 0u, 0u);
+        outBm = 0x544u;
+        outEpQ = (isZeroA != 0u) ? ASTC_QUANT_48 : ASTC_QUANT_192;
+        outEpBits = (isZeroA != 0u) ? 4u : 6u;
+        outPackKind = 0u; outWBits = 64u;
+        sseMode = 4u;
+        isSharp = 1u;
+    }
+    else if (isSharp != 0u)
+    {
+        outBm = 0x544u;
+        outEpQ = (isZeroA != 0u) ? ASTC_QUANT_48 : ASTC_QUANT_192;
+        outEpBits = (isZeroA != 0u) ? 4u : 6u;
+        outPackKind = 0u; outWBits = 64u;
+        refitKind = 1u;
+        sseMode = 2u;
+    }
+#if !defined(ASTC8_SRGB)
+    else if (aniso != 0u && dpLikely == 0u)
+    {
+        float2 invSrc = float2(1.0 / (float)_AstcSrcWidth, 1.0 / (float)_AstcSrcHeight);
+        float2 maxUv = (float2(last) + 0.5) * invSrc;
+        float3 dv = e1 - e0; float3 proj = dv / max(dot(dv, dv), 1e-4);
+        float sw16 = 0.0, sw216 = 0.0; float3 sp16 = 0.0, swp16 = 0.0;
+        [loop] for (uint s = 0u; s < 2u; ++s)
+        {
+            float c2 = (s == 0u) ? 2.0 : 6.0;
+            [unroll] for (uint k = 0u; k < 8u; ++k)
+            {
+                float2 pxPos = (aniso == 1u) ? float2((float)(origin.x + k) + 0.5, (float)origin.y + c2)
+                                             : float2((float)origin.x + c2, (float)(origin.y + k) + 0.5);
+                float2 uv = min(pxPos * invSrc, maxUv);
+                float3 avg = floor(saturate(_AstcSourceTex.SampleLevel(sampler_LinearClamp, uv, (float)_AstcMipLevel).rgb) * 255.0 + 0.5);
+                uint rk = QuantW8(saturate(dot(avg - e0, proj)), ASTC_QUANT_16);
+                uint wIdx = (aniso == 1u) ? (s * 8u + k) : (k * 2u + s);
+                WriteBits4_8(pr, wIdx * 4u, 4u, rk);
+                float wf = (float)UnquantW8(rk, ASTC_QUANT_16) * (1.0 / 64.0);
+                float3 dp = avg - e0;
+                sw16 += wf; sw216 += wf * wf; sp16 += dp; swp16 += dp * wf;
+            }
+        }
+        float dt16 = 16.0 * sw216 - sw16 * sw16;
+        if (dt16 > 1e-4) { float3 d16 = (16.0 * swp16 - sw16 * sp16) / dt16; outE0 = clamp(e0 + (sp16 - d16 * sw16) * (1.0 / 16.0), 0.0, 255.0); outE1 = clamp(outE0 + d16, 0.0, 255.0); }
+        outBm = (aniso == 1u) ? 0x206u : 0x20au;
+        outEpQ = (isZeroA != 0u) ? ASTC_QUANT_48 : ASTC_QUANT_192;
+        outEpBits = (isZeroA != 0u) ? 4u : 6u;
+        outPackKind = 0u; outWBits = 64u;
+        sseMode = (_AstcQuality == 1u && dpLikely == 0u && isZeroA == 0u && maxSpan < 64u) ? 0u : 3u;
+    }
+#endif
+    else if (isSmooth != 0u)
+    {
+        uint isQ256 = (isZeroA == 0u && maxSpan <= 20u) ? 1u : 0u;
+        uint qS = (isZeroA != 0u || isQ256 != 0u) ? ASTC_QUANT_8 : ASTC_QUANT_16;
+        uint bprS = (isZeroA != 0u || isQ256 != 0u) ? 3u : 4u;
+        float minL8S = minL * (1.0 / 765.0);
+        float invSpanL8S = 765.0 / lumSpan;
+        [loop] for (uint gx = 0u; gx < 4u; ++gx)
+        {
+            float4 col0 = float4(P4Dot8(gx, UnpackBytes4_8(lum8_0.x), UnpackBytes4_8(lum8_0.y)),
+                                 P4Dot8(gx, UnpackBytes4_8(lum8_0.z), UnpackBytes4_8(lum8_0.w)),
+                                 P4Dot8(gx, UnpackBytes4_8(lum8_1.x), UnpackBytes4_8(lum8_1.y)),
+                                 P4Dot8(gx, UnpackBytes4_8(lum8_1.z), UnpackBytes4_8(lum8_1.w)));
+            float4 col1 = float4(P4Dot8(gx, UnpackBytes4_8(lum8_2.x), UnpackBytes4_8(lum8_2.y)),
+                                 P4Dot8(gx, UnpackBytes4_8(lum8_2.z), UnpackBytes4_8(lum8_2.w)),
+                                 P4Dot8(gx, UnpackBytes4_8(lum8_3.x), UnpackBytes4_8(lum8_3.y)),
+                                 P4Dot8(gx, UnpackBytes4_8(lum8_3.z), UnpackBytes4_8(lum8_3.w)));
+            [unroll] for (uint gy = 0u; gy < 4u; ++gy)
+            {
+                float v = (P4Dot8(gy, col0, col1) - minL8S) * invSpanL8S;
+                WriteBits4_8(pr, (gy * 4u + gx) * bprS, bprS, QuantW8(saturate(v), qS));
+            }
+        }
+        outBm = (isZeroA != 0u || isQ256 != 0u) ? 0x053u : 0x242u;
+        outEpQ = ASTC_QUANT_192; outEpBits = 6u; outPackKind = (isQ256 != 0u) ? 3u : 0u;
+        outWBits = (isZeroA != 0u || isQ256 != 0u) ? 48u : 64u;
+        if (_AstcQuality == 1u && isZeroA != 0u && maxSpan <= 16u)
+        {
+            sseMode = 0u;
+        }
+        else
+        {
+            refitKind = 2u; refitQ = qS; refitBpr = bprS;
+            sseMode = 2u;
+        }
+    }
+    else
+    {
+        if (_AstcMode != 0u && _AstcQuality == 1u)
+        {
+            refitKind = 3u;
+        }
+        else
+        {
+            float minL8 = minL * (1.0 / 765.0);
+            float invSpanL8 = 765.0 / lumSpan;
+#if defined(ASTC8_SRGB)
+            uint useQ5 = (isZeroA == 0u && maxSpan >= 64u) ? 1u : 0u;
+#else
+            uint useQ5 = 0u;
+#endif
+            uint qW = (useQ5 != 0u) ? ASTC_QUANT_5 : ASTC_QUANT_4;
+            uint bprW = (useQ5 != 0u) ? 3u : 2u;
+            [loop] for (uint gx = 0u; gx < 6u; ++gx)
+            {
+                float4 col0, col1;
+                if (_AstcQuality >= 2u)
+                {
+                    col0 = float4(P6Dot8(gx, UnpackBytes4_8(lum8_0.x), UnpackBytes4_8(lum8_0.y)),
+                                  P6Dot8(gx, UnpackBytes4_8(lum8_0.z), UnpackBytes4_8(lum8_0.w)),
+                                  P6Dot8(gx, UnpackBytes4_8(lum8_1.x), UnpackBytes4_8(lum8_1.y)),
+                                  P6Dot8(gx, UnpackBytes4_8(lum8_1.z), UnpackBytes4_8(lum8_1.w)));
+                    col1 = float4(P6Dot8(gx, UnpackBytes4_8(lum8_2.x), UnpackBytes4_8(lum8_2.y)),
+                                  P6Dot8(gx, UnpackBytes4_8(lum8_2.z), UnpackBytes4_8(lum8_2.w)),
+                                  P6Dot8(gx, UnpackBytes4_8(lum8_3.x), UnpackBytes4_8(lum8_3.y)),
+                                  P6Dot8(gx, UnpackBytes4_8(lum8_3.z), UnpackBytes4_8(lum8_3.w)));
+                }
+                else
+                {
+                    uint4 w01 = (gx < 3u) ? uint4(lum8_0.x, lum8_0.z, lum8_1.x, lum8_1.z) : uint4(lum8_0.y, lum8_0.w, lum8_1.y, lum8_1.w);
+                    uint4 w23 = (gx < 3u) ? uint4(lum8_2.x, lum8_2.z, lum8_3.x, lum8_3.z) : uint4(lum8_2.y, lum8_2.w, lum8_3.y, lum8_3.w);
+                    col0 = float4(P6HalfDot8(gx, UnpackBytes4_8(w01.x)), P6HalfDot8(gx, UnpackBytes4_8(w01.y)),
+                                  P6HalfDot8(gx, UnpackBytes4_8(w01.z)), P6HalfDot8(gx, UnpackBytes4_8(w01.w)));
+                    col1 = float4(P6HalfDot8(gx, UnpackBytes4_8(w23.x)), P6HalfDot8(gx, UnpackBytes4_8(w23.y)),
+                                  P6HalfDot8(gx, UnpackBytes4_8(w23.z)), P6HalfDot8(gx, UnpackBytes4_8(w23.w)));
+                }
+                [loop] for (uint gy = 0u; gy < 6u; ++gy)
+                {
+                    float pv = (_AstcQuality >= 2u) ? P6Dot8(gy, col0, col1) : P6HalfDot8(gy, (gy < 3u) ? col0 : col1);
+                    float v = (pv - minL8) * invSpanL8;
+                    WriteBits4_8(pr, (gy * 6u + gx) * bprW, bprW, QuantW8(saturate(v), qW));
+                }
+            }
+            if (isZeroA != 0u)      { outBm = 0x108u; outEpQ = ASTC_QUANT_24; outEpBits = 3u; outPackKind = 0u; outWBits = 72u; }
+            else if (useQ5 != 0u)   { outBm = 0x118u; outEpQ = ASTC_QUANT_20; outEpBits = 2u; outPackKind = 2u; outWBits = 36u; }
+            else                    { outBm = 0x108u; outEpQ = ASTC_QUANT_80; outEpBits = 4u; outPackKind = 1u; outWBits = 72u; }
+            refitKind = 3u; refitUseQ5 = useQ5;
+            sseMode = 2u;
+        }
+    }
+
+    if (_AstcMode != 0u && _AstcQuality == 1u && refitKind != 0u)
+    {
+        uint extraBit = (isSmooth != 0u) ? ((isZeroA == 0u && maxSpan <= 20u) ? 1u : 0u) : ((maxSpan >= 64u) ? 1u : 0u);
+        uint flagsR = isZeroA | (horizDom << 1u) | (isSharp << 2u) | (dpLikely << 3u) | (isSmooth << 4u) | (aniso << 5u) | (extraBit << 7u);
+        _AstcBlockMeta[tile] = PackBlockMeta8(float4(e0, (float)minA), float4(e1, (float)minA), float4(meanC, (float)minA), bestCcs, minA, minA, flagsR);
+        _AstcErrorTex[tile] = 0xFFFFFFFFu;
+        ENQUEUE_EIGHT_TILE(_AstcQueueA, tile);
+        return;
+    }
+
+    // UNIFIED LOCKSTEP 64-PX LS REFIT LOOP (merges isSharp + isSmooth + 6x6 -> eliminates Wave64 serial divergence!)
+    if (refitKind != 0u)
+    {
+        float3 dvRef = e1 - e0;
+        float ddRef = dot(dvRef, dvRef);
+        uint2 w64 = 0u;
+        uint gridW = (refitKind == 2u) ? 4u : 6u;
+        uint gridH = (refitKind == 2u) ? 4u : 6u;
+        float sw = 0.0, sw2 = 0.0, sp2 = 0.0; float3 sp = 0.0, swp = 0.0;
+        [loop] for (uint yr = 0u; yr < 8u; ++yr)
+        {
+            uint gt = GsCoord8(yr, gridH);
+            uint jt = gt >> 4u, ft = gt & 15u, jt1 = min(jt + 1u, gridH - 1u);
+            uint r0Base = jt * gridW, r1Base = jt1 * gridW;
+            uint rb = 0u;
+            [loop] for (uint xr = 0u; xr < 8u; ++xr)
+            {
+                float3 cf = (float3)LoadPxRgb8(origin, last, xr, yr);
+                float wf;
+                if (refitKind == 1u)
+                {
+                    uint b = (dot(cf - e0, dvRef) * 2.0 >= ddRef) ? 1u : 0u;
+                    rb |= b << xr;
+                    wf = (float)b;
+                }
+                else if (refitKind == 2u)
+                {
+                    wf = (float)EvalUpsample1P_Row8(pr, refitBpr, refitQ, 4u, xr, r0Base, r1Base, ft) * (1.0 / 64.0);
+                }
+                else
+                {
+                    wf = (float)EvalUpsample6x6_Q4Q5_8(pr, refitUseQ5, xr, r0Base, r1Base, ft) * (1.0 / 64.0);
+                }
+                float3 dp = cf - e0;
+                sw += wf; sw2 += wf * wf; sp += dp; swp += dp * wf; sp2 += dot(dp, dp);
+            }
+            if (refitKind == 1u)
+            {
+                if (yr < 4u) w64.x |= rb << (yr * 8u); else w64.y |= rb << ((yr - 4u) * 8u);
+            }
+        }
+        if (refitKind == 1u) pr = uint4(w64, 0u, 0u);
+        st.sp2 = sp2; st.sp = sp; st.swp = swp; st.sw = sw; st.sw2 = sw2;
+        float dt = 64.0 * sw2 - sw * sw;
+        if (dt > 1e-4)
+        {
+            float3 d = (64.0 * swp - sw * sp) / dt;
+            outE0 = clamp(e0 + (sp - d * sw) * (1.0 / 64.0), 0.0, 255.0);
+            outE1 = clamp(outE0 + d, 0.0, 255.0);
+        }
+        else if (refitKind == 1u)
+        {
+            outE0 = meanC; outE1 = meanC;
+        }
+    }
+
+    // SINGLE shared QuantConstAlphaLut_8 + Finalize call site (replaces 9 inlined copies!)
+    uint4 ep0 = 0u; uint2 ep1 = 0u; uint3 u0, u1; uint fl = 0u;
+    uint4 bestBlk;
+    if (outPackKind == 3u)
+    {
+        QuantRgbPow2_8(outE0, outE1, 8u, 0u, ep0, ep1, u0, u1, fl);
+        bestBlk = Finalize1P_Pow2_8(0x053u, 8u, 8u, 6u, ep0, ep1, pr, 48u, fl);
+    }
+    else
+    {
+        QuantConstAlphaLut_8(outE0, outE1, minA, isZeroA, outEpQ, ep0, ep1, u0, u1, fl);
+        uint cem = (isZeroA != 0u) ? 12u : 8u;
+        uint epCnt = (isZeroA != 0u) ? 8u : 6u;
+        if (outPackKind == 0u)      bestBlk = Finalize1P_TritEp_Pow2W_8(outBm, cem, outEpBits, epCnt, ep0, ep1, pr, outWBits, fl);
+        else if (outPackKind == 1u) bestBlk = Finalize1P_QuintEp_Pow2W_8(outBm, cem, outEpBits, epCnt, ep0, ep1, pr, outWBits, fl);
+        else                        bestBlk = Finalize1P_QuintEp_QuintW_8(outBm, cem, outEpBits, epCnt, ep0, ep1, pr, 3u, outWBits, fl);
+    }
+
+    uint bestErr = 0u;
+    if (sseMode == 2u)
+    {
+        bestErr = EvalLsSseRgb8(st, 64.0, e0, u0, u1, fl);
+    }
+#if !defined(ASTC8_SRGB)
+    else if (sseMode == 3u)
+    {
+        float3 fa0 = (float3)((fl != 0u) ? u1 : u0);
+        float3 fd = (float3)((fl != 0u) ? u0 : u1) - fa0;
+        float sseF = 0.0;
+        uint gw3 = (aniso == 1u) ? 8u : 2u;
+        uint gh3 = (aniso == 1u) ? 2u : 8u;
+        [loop] for (uint yr = 0u; yr < 8u; ++yr)
+        {
+            uint gt = (gh3 == 8u) ? (yr << 4u) : GsCoord8(yr, 2u);
+            uint jt = gt >> 4u, ft = gt & 15u, jt1 = min(jt + 1u, gh3 - 1u);
+            uint r0Base = jt * gw3, r1Base = jt1 * gw3;
+            [loop] for (uint xr = 0u; xr < 8u; ++xr)
+            {
+                float wf = (float)EvalUpsample1P_Row8(pr, 4u, ASTC_QUANT_16, gw3, xr, r0Base, r1Base, ft) * (1.0 / 64.0);
+                float3 diff = (float3)LoadPxRgb8(origin, last, xr, yr) - (fa0 + fd * wf);
+                sseF += dot(diff, diff);
+            }
+        }
+        bestErr = (uint)max(0.0, floor(sseF + 0.5));
+    }
+#endif
+    else if (sseMode == 4u)
+    {
+        uint2 ow = (fl != 0u) ? ~w64_2 : w64_2;
+        uint sse = 0u;
+        [loop] for (uint ys = 0u; ys < 8u; ++ys)
+        {
+            uint rbits = (ys < 4u) ? ((ow.x >> (ys * 8u)) & 255u) : ((ow.y >> ((ys - 4u) * 8u)) & 255u);
+            [unroll] for (uint xs = 0u; xs < 8u; ++xs)
+            {
+                int3 d = (int3)LoadPxRgb8(origin, last, xs, ys) - (int3)(((rbits >> xs) & 1u) != 0u ? u1 : u0);
+                sse += (uint)(d.r * d.r + d.g * d.g + d.b * d.b);
+            }
+        }
+        bestErr = sse;
+    }
+
+    _AstcDestTex[tile] = bestBlk;
+    _AstcErrorTex[tile] = bestErr;
+    if (sseMode == 0u) return;
+    uint flags = isZeroA | (horizDom << 1u) | (isSharp << 2u) | (dpLikely << 3u) | (isSmooth << 4u) | (aniso << 5u);
+    _AstcBlockMeta[tile] = PackBlockMeta8(float4((isEx2 != 0u) ? (float3)c0_2 : e0, (float)minA), float4((isEx2 != 0u) ? (float3)c1_2 : e1, (float)minA), float4(meanC, (float)minA), bestCcs, minA, minA, flags);
+    uint enqueue = 0u;
+    if (_AstcQuality == 1u)
+    {
+        uint gate1p = (isZeroA != 0u) ? ((_AstcIsSRGB != 0u) ? 35000u : 12000u) : ((_AstcIsSRGB != 0u) ? ((aniso != 0u) ? 85000u : 135000u) : 7500u);
+        uint gateDp = (isZeroA != 0u) ? ((_AstcIsSRGB != 0u) ? 20000u : 3000u) : ((_AstcIsSRGB != 0u) ? 36000u : 3000u);
+        if (((_AstcIsSRGB != 0u || aniso == 0u) && bestErr > gate1p) || (dpLikely != 0u && bestErr > gateDp) || (isSharp != 0u && bestErr > 25000u))
+            enqueue = 1u;
+    }
+    else if (bestErr > 900u || (isSmooth != 0u && isZeroA == 0u && maxSpan <= 20u && bestErr > 0u))
+    {
+        enqueue = 1u;
+    }
+    if (enqueue != 0u)
+    {
+        ENQUEUE_EIGHT_TILE(_AstcQueueA, tile);
+    }
+}
+
+#if defined(ASTC8_SRGB)
+[numthreads(8, 8, 1)] void Fast8Opaque_Srgb(uint3 id : SV_DispatchThreadID) { Fast8Opaque_Seed_Impl(id.xy); }
+#else
+[numthreads(8, 8, 1)] void Fast8Opaque_Lin(uint3 id : SV_DispatchThreadID)  { Fast8Opaque_Seed_Impl(id.xy); }
+#endif
+#endif
+
+// ---------- RGBA MEDIUM COMPACTED OPAQUE/ZEROA REFIT KERNEL (runs on ~45 compacted WGs instead of 241!) ----------
+
+#if defined(F8_OPAQUE_REFIT)
+void Fast8Opaque_Refit_Impl(uint tid)
+{
+    if (tid >= _AstcQueueRead.Load(12u)) return;
+    uint packed = _AstcQueueRead.Load(16u + tid * 4u);
+    uint2 tile = uint2(packed & 0xFFFFu, packed >> 16u);
+    if (_AstcErrorTex[tile] != 0xFFFFFFFFu)
+    {
+        ENQUEUE_EIGHT_TILE(_AstcQueueA, tile);
+        return;
+    }
+    uint2 origin = tile * 8u;
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+
+    float4 e0f, e1f, meanAll; uint bestCcs, minA, maxA_ign, flags;
+    UnpackBlockMeta8(_AstcBlockMeta[tile], e0f, e1f, meanAll, bestCcs, minA, maxA_ign, flags);
+    float3 e0 = e0f.rgb, e1 = e1f.rgb, meanC = meanAll.rgb;
+    uint isZeroA  = flags & 1u;
+    uint isSharp  = (flags >> 2u) & 1u;
+    uint dpLikely = (flags >> 3u) & 1u;
+    uint isSmooth = (flags >> 4u) & 1u;
+    uint aniso    = (flags >> 5u) & 3u;
+    uint bigSpan  = (flags >> 7u) & 1u;
+
+    uint4 pr = 0u;
+    uint outBm = 0x108u, outEpQ = ASTC_QUANT_80, outEpBits = 4u, outPackKind = 1u, outWBits = 72u;
+    uint refitKind = 1u, refitQ = ASTC_QUANT_4, refitBpr = 2u, refitUseQ5 = 0u;
+
+    if (isSharp != 0u)
+    {
+        outBm = 0x544u;
+        outEpQ = (isZeroA != 0u) ? ASTC_QUANT_48 : ASTC_QUANT_192;
+        outEpBits = (isZeroA != 0u) ? 4u : 6u;
+        outPackKind = 0u; outWBits = 64u;
+        refitKind = 1u;
+    }
+    else if (isSmooth != 0u)
+    {
+        uint isQ256 = (isZeroA == 0u && bigSpan != 0u) ? 1u : 0u;
+        uint qS = (isZeroA != 0u || isQ256 != 0u) ? ASTC_QUANT_8 : ASTC_QUANT_16;
+        uint bprS = (isZeroA != 0u || isQ256 != 0u) ? 3u : 4u;
+        float3 dvS = e1 - e0;
+        float3 projS = dvS / max(dot(dvS, dvS), 1e-4);
+        if (isQ256 != 0u)
+        {
+            uint4 t0 = 0u, t1 = 0u, t2 = 0u, t3 = 0u;
+            [loop] for (uint pyS = 0u; pyS < 8u; ++pyS)
+            {
+                uint loS = 0u, hiS = 0u;
+                [unroll] for (uint pxS = 0u; pxS < 8u; ++pxS)
+                {
+                    uint bS = (uint)clamp(floor(saturate(dot((float3)LoadPxRgb8(origin, last, pxS, pyS) - e0, projS)) * 255.0 + 0.5), 0.0, 255.0);
+                    if (pxS < 4u) loS |= bS << (pxS * 8u); else hiS |= bS << ((pxS - 4u) * 8u);
+                }
+                if (pyS == 0u)      { t0.x = loS; t0.y = hiS; }
+                else if (pyS == 1u) { t0.z = loS; t0.w = hiS; }
+                else if (pyS == 2u) { t1.x = loS; t1.y = hiS; }
+                else if (pyS == 3u) { t1.z = loS; t1.w = hiS; }
+                else if (pyS == 4u) { t2.x = loS; t2.y = hiS; }
+                else if (pyS == 5u) { t2.z = loS; t2.w = hiS; }
+                else if (pyS == 6u) { t3.x = loS; t3.y = hiS; }
+                else                { t3.z = loS; t3.w = hiS; }
+            }
+            [loop] for (uint gx = 0u; gx < 4u; ++gx)
+            {
+                float4 col0 = float4(P4Dot8(gx, UnpackBytes4_8(t0.x), UnpackBytes4_8(t0.y)),
+                                     P4Dot8(gx, UnpackBytes4_8(t0.z), UnpackBytes4_8(t0.w)),
+                                     P4Dot8(gx, UnpackBytes4_8(t1.x), UnpackBytes4_8(t1.y)),
+                                     P4Dot8(gx, UnpackBytes4_8(t1.z), UnpackBytes4_8(t1.w)));
+                float4 col1 = float4(P4Dot8(gx, UnpackBytes4_8(t2.x), UnpackBytes4_8(t2.y)),
+                                     P4Dot8(gx, UnpackBytes4_8(t2.z), UnpackBytes4_8(t2.w)),
+                                     P4Dot8(gx, UnpackBytes4_8(t3.x), UnpackBytes4_8(t3.y)),
+                                     P4Dot8(gx, UnpackBytes4_8(t3.z), UnpackBytes4_8(t3.w)));
+                [unroll] for (uint gy = 0u; gy < 4u; ++gy)
+                {
+                    float v = P4Dot8(gy, col0, col1);
+                    WriteBits4_8(pr, (gy * 4u + gx) * 3u, 3u, QuantW8(saturate(v), ASTC_QUANT_8));
+                }
+            }
+        }
+        else
+        {
+            [loop] for (uint gy = 0u; gy < 4u; ++gy)
+            {
+                [unroll] for (uint gx = 0u; gx < 4u; ++gx)
+                {
+                    float3 avg = 0.25 * (
+                        (float3)LoadPxRgb8(origin, last, gx * 2u,      gy * 2u) +
+                        (float3)LoadPxRgb8(origin, last, gx * 2u + 1u, gy * 2u) +
+                        (float3)LoadPxRgb8(origin, last, gx * 2u,      gy * 2u + 1u) +
+                        (float3)LoadPxRgb8(origin, last, gx * 2u + 1u, gy * 2u + 1u));
+                    WriteBits4_8(pr, (gy * 4u + gx) * bprS, bprS, QuantW8(saturate(dot(avg - e0, projS)), qS));
+                }
+            }
+        }
+        outBm = (isZeroA != 0u || isQ256 != 0u) ? 0x053u : 0x242u;
+        outEpQ = ASTC_QUANT_192; outEpBits = 6u; outPackKind = (isQ256 != 0u) ? 3u : 0u;
+        outWBits = (isZeroA != 0u || isQ256 != 0u) ? 48u : 64u;
+        refitKind = 2u; refitQ = qS; refitBpr = bprS;
+    }
+    else
+    {
+        uint4 lum8_0 = 0u, lum8_1 = 0u, lum8_2 = 0u, lum8_3 = 0u;
+    uint eqH = 0u;
+        float minL = 1e9, maxL = -1.0;
+        [loop] for (uint y = 0u; y < 8u; ++y)
+        {
+            uint lo = 0u, hi = 0u;
+            [unroll] for (uint x = 0u; x < 8u; ++x)
+            {
+                uint3 p = LoadPxRgb8(origin, last, x, y);
+                float l = (float)(p.r + p.g + p.b);
+                minL = min(minL, l); maxL = max(maxL, l);
+                uint lb = min(((p.r + p.g + p.b) * 85u + 128u) >> 8u, 255u);
+                if (x < 4u) lo |= lb << (x * 8u); else hi |= lb << ((x - 4u) * 8u);
+            }
+            if (y == 0u)      { lum8_0.x = lo; lum8_0.y = hi; }
+            else if (y == 1u) { lum8_0.z = lo; lum8_0.w = hi; }
+            else if (y == 2u) { lum8_1.x = lo; lum8_1.y = hi; }
+            else if (y == 3u) { lum8_1.z = lo; lum8_1.w = hi; }
+            else if (y == 4u) { lum8_2.x = lo; lum8_2.y = hi; }
+            else if (y == 5u) { lum8_2.z = lo; lum8_2.w = hi; }
+            else if (y == 6u) { lum8_3.x = lo; lum8_3.y = hi; }
+            else              { lum8_3.z = lo; lum8_3.w = hi; }
+        }
+        float lumSpan = max(maxL - minL, 1.0);
+        float minL8 = minL * (1.0 / 765.0);
+        float invSpanL8 = 765.0 / lumSpan;
+
+#if defined(ASTC8_SRGB)
+        uint useQ5 = (isZeroA == 0u && bigSpan != 0u) ? 1u : 0u;
+#else
+        uint useQ5 = 0u;
+#endif
+        uint qW = (useQ5 != 0u) ? ASTC_QUANT_5 : ASTC_QUANT_4;
+        uint bprW = (useQ5 != 0u) ? 3u : 2u;
+        [loop] for (uint gx = 0u; gx < 6u; ++gx)
+        {
+            uint4 w01 = (gx < 3u) ? uint4(lum8_0.x, lum8_0.z, lum8_1.x, lum8_1.z) : uint4(lum8_0.y, lum8_0.w, lum8_1.y, lum8_1.w);
+            uint4 w23 = (gx < 3u) ? uint4(lum8_2.x, lum8_2.z, lum8_3.x, lum8_3.z) : uint4(lum8_2.y, lum8_2.w, lum8_3.y, lum8_3.w);
+            float4 col0 = float4(P6HalfDot8(gx, UnpackBytes4_8(w01.x)), P6HalfDot8(gx, UnpackBytes4_8(w01.y)),
+                                 P6HalfDot8(gx, UnpackBytes4_8(w01.z)), P6HalfDot8(gx, UnpackBytes4_8(w01.w)));
+            float4 col1 = float4(P6HalfDot8(gx, UnpackBytes4_8(w23.x)), P6HalfDot8(gx, UnpackBytes4_8(w23.y)),
+                                 P6HalfDot8(gx, UnpackBytes4_8(w23.z)), P6HalfDot8(gx, UnpackBytes4_8(w23.w)));
+            [loop] for (uint gy = 0u; gy < 6u; ++gy)
+            {
+                float pv = P6HalfDot8(gy, (gy < 3u) ? col0 : col1);
+                float v = (pv - minL8) * invSpanL8;
+                WriteBits4_8(pr, (gy * 6u + gx) * bprW, bprW, QuantW8(saturate(v), qW));
+            }
+        }
+        if (isZeroA != 0u)      { outBm = 0x108u; outEpQ = ASTC_QUANT_24; outEpBits = 3u; outPackKind = 0u; outWBits = 72u; }
+        else if (useQ5 != 0u)   { outBm = 0x118u; outEpQ = ASTC_QUANT_20; outEpBits = 2u; outPackKind = 2u; outWBits = 36u; }
+        else                    { outBm = 0x108u; outEpQ = ASTC_QUANT_80; outEpBits = 4u; outPackKind = 1u; outWBits = 72u; }
+        refitKind = 3u; refitUseQ5 = useQ5;
+    }
+
+    float3 dvRef = e1 - e0;
+    float ddRef = dot(dvRef, dvRef);
+    uint2 w64 = 0u;
+    uint gridW = (refitKind == 2u) ? 4u : 6u;
+    uint gridH = (refitKind == 2u) ? 4u : 6u;
+    float sw = 0.0, sw2 = 0.0, sp2 = 0.0; float3 sp = 0.0, swp = 0.0;
+    [loop] for (uint yr = 0u; yr < 8u; ++yr)
+    {
+        uint gt = GsCoord8(yr, gridH);
+        uint jt = gt >> 4u, ft = gt & 15u, jt1 = min(jt + 1u, gridH - 1u);
+        uint r0Base = jt * gridW, r1Base = jt1 * gridW;
+        uint rb = 0u;
+        [loop] for (uint xr = 0u; xr < 8u; ++xr)
+        {
+            float3 cf = (float3)LoadPxRgb8(origin, last, xr, yr);
+            float wf;
+            if (refitKind == 1u)
+            {
+                uint b = (dot(cf - e0, dvRef) * 2.0 >= ddRef) ? 1u : 0u;
+                rb |= b << xr;
+                wf = (float)b;
+            }
+            else if (refitKind == 2u)
+            {
+                wf = (float)EvalUpsample1P_Row8(pr, refitBpr, refitQ, 4u, xr, r0Base, r1Base, ft) * (1.0 / 64.0);
+            }
+            else
+            {
+                wf = (float)EvalUpsample6x6_Q4Q5_8(pr, refitUseQ5, xr, r0Base, r1Base, ft) * (1.0 / 64.0);
+            }
+            float3 dp = cf - e0;
+            sw += wf; sw2 += wf * wf; sp += dp; swp += dp * wf; sp2 += dot(dp, dp);
+        }
+        if (refitKind == 1u)
+        {
+            if (yr < 4u) w64.x |= rb << (yr * 8u); else w64.y |= rb << ((yr - 4u) * 8u);
+        }
+    }
+    if (refitKind == 1u) pr = uint4(w64, 0u, 0u);
+    LsStatsRgb8 st; st.sp2 = sp2; st.sp = sp; st.swp = swp; st.sw = sw; st.sw2 = sw2;
+    float3 outE0 = e0, outE1 = e1;
+    float dt = 64.0 * sw2 - sw * sw;
+    if (dt > 1e-4)
+    {
+        float3 d = (64.0 * swp - sw * sp) / dt;
+        outE0 = clamp(e0 + (sp - d * sw) * (1.0 / 64.0), 0.0, 255.0);
+        outE1 = clamp(outE0 + d, 0.0, 255.0);
+    }
+    else if (refitKind == 1u)
+    {
+        outE0 = meanC; outE1 = meanC;
+    }
+
+    uint4 ep0 = 0u; uint2 ep1 = 0u; uint3 u0, u1; uint fl = 0u;
+    uint4 bestBlk;
+    if (outPackKind == 3u)
+    {
+        QuantRgbPow2_8(outE0, outE1, 8u, 0u, ep0, ep1, u0, u1, fl);
+        bestBlk = Finalize1P_Pow2_8(0x053u, 8u, 8u, 6u, ep0, ep1, pr, 48u, fl);
+    }
+    else
+    {
+        QuantConstAlphaLut_8(outE0, outE1, minA, isZeroA, outEpQ, ep0, ep1, u0, u1, fl);
+        uint cem = (isZeroA != 0u) ? 12u : 8u;
+        uint epCnt = (isZeroA != 0u) ? 8u : 6u;
+        if (outPackKind == 0u)      bestBlk = Finalize1P_TritEp_Pow2W_8(outBm, cem, outEpBits, epCnt, ep0, ep1, pr, outWBits, fl);
+        else if (outPackKind == 1u) bestBlk = Finalize1P_QuintEp_Pow2W_8(outBm, cem, outEpBits, epCnt, ep0, ep1, pr, outWBits, fl);
+        else                        bestBlk = Finalize1P_QuintEp_QuintW_8(outBm, cem, outEpBits, epCnt, ep0, ep1, pr, 3u, outWBits, fl);
+    }
+
+    uint bestErr = EvalLsSseRgb8(st, 64.0, e0, u0, u1, fl);
+    _AstcDestTex[tile] = bestBlk;
+    _AstcErrorTex[tile] = bestErr;
+    {
+        uint gate1p = (isZeroA != 0u) ? ((_AstcIsSRGB != 0u) ? 35000u : 12000u) : ((_AstcIsSRGB != 0u) ? ((aniso != 0u) ? 85000u : 135000u) : 7500u);
+        uint gateDp = (isZeroA != 0u) ? ((_AstcIsSRGB != 0u) ? 20000u : 3000u) : ((_AstcIsSRGB != 0u) ? 36000u : 3000u);
+        if (((_AstcIsSRGB != 0u || aniso == 0u) && bestErr > gate1p) || (dpLikely != 0u && bestErr > gateDp) || (isSharp != 0u && bestErr > 25000u))
+        {
+            ENQUEUE_EIGHT_TILE(_AstcQueueA, tile);
+        }
+    }
+}
+
+#if defined(ASTC8_SRGB)
+[numthreads(64, 1, 1)] void Fast8Opaque_Refit_Srgb(uint3 id : SV_DispatchThreadID) { Fast8Opaque_Refit_Impl(id.x); }
+#else
+[numthreads(64, 1, 1)] void Fast8Opaque_Refit_Lin(uint3 id : SV_DispatchThreadID)  { Fast8Opaque_Refit_Impl(id.x); }
+#endif
+#endif
+
+// ---------- MED/THO LEAN MIXED-ALPHA-ONLY SEED KERNEL (ONLY minA < maxA, ZERO 2nd .a scan!) ----------
+
+#if defined(F8_ALPHA_SEED)
+void Fast8Alpha_Seed_Impl(uint tid)
+{
+    if (tid >= _AstcQueueRead.Load(12u)) return;
+    uint packed = _AstcQueueRead.Load(16u + tid * 4u);
+    uint2 tile = uint2(packed & 0xFFFFu, packed >> 16u);
+    uint2 origin = tile * 8u;
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+
+    uint4 minC = uint4(255u, 255u, 255u, 255u), maxC = 0u;
+    float4 sumC = 0.0, sumSq = 0.0, covL = 0.0;
+    float3 covA = 0.0;
+    float sumL = 0.0, sumL2 = 0.0, minL = 1e9, maxL = -1.0;
+    float4 cMinL = 0.0, cMaxL = 0.0;
+    float3 covL3 = 0.0, cMinL3 = 0.0, cMaxL3 = 0.0;
+    float sumL3 = 0.0, sumL3_2 = 0.0, minL3 = 1e9, maxL3 = -1.0;
+    uint4 a8_0 = 0u, a8_1 = 0u, a8_2 = 0u, a8_3 = 0u;
+    uint prevALo = 0u, prevAHi = 0u;
+    float gxA = 0.0, gyA = 0.0;
+
+    [loop] for (uint y = 0u; y < 8u; ++y)
+    {
+        uint alo = 0u, ahi = 0u, prevAb = 0u;
+        [unroll] for (uint x = 0u; x < 8u; ++x)
+        {
+            uint4 p = LoadPxRgba8(origin, last, x, y);
+            minC = min(minC, p); maxC = max(maxC, p);
+            float4 cf = (float4)p;
+            float l3 = cf.r + cf.g + cf.b;
+            float l = l3 + 2.0 * cf.a;
+            sumC += cf; sumSq += cf * cf; covL += cf * l;
+            covA += cf.rgb * cf.a;
+            sumL += l; sumL2 += l * l;
+            if (l < minL) { minL = l; cMinL = cf; }
+            if (l > maxL) { maxL = l; cMaxL = cf; }
+            covL3 += cf.rgb * l3;
+            sumL3 += l3; sumL3_2 += l3 * l3;
+            if (l3 < minL3) { minL3 = l3; cMinL3 = cf.rgb; }
+            if (l3 > maxL3) { maxL3 = l3; cMaxL3 = cf.rgb; }
+            if (x > 0u) gxA += abs((float)p.a - (float)prevAb);
+            prevAb = p.a;
+            if (y > 0u)
+            {
+                uint aboveW = (x < 4u) ? prevALo : prevAHi;
+                uint aboveAb = (aboveW >> ((x & 3u) * 8u)) & 255u;
+                gyA += abs((float)p.a - (float)aboveAb);
+            }
+            if (x < 4u) alo |= p.a << (x * 8u); else ahi |= p.a << ((x - 4u) * 8u);
+        }
+        prevALo = alo; prevAHi = ahi;
+        if (y == 0u)      { a8_0.x = alo; a8_0.y = ahi; }
+        else if (y == 1u) { a8_0.z = alo; a8_0.w = ahi; }
+        else if (y == 2u) { a8_1.x = alo; a8_1.y = ahi; }
+        else if (y == 3u) { a8_1.z = alo; a8_1.w = ahi; }
+        else if (y == 4u) { a8_2.x = alo; a8_2.y = ahi; }
+        else if (y == 5u) { a8_2.z = alo; a8_2.w = ahi; }
+        else if (y == 6u) { a8_3.x = alo; a8_3.y = ahi; }
+        else              { a8_3.z = alo; a8_3.w = ahi; }
+    }
+
+    float4 meanC = sumC * (1.0 / 64.0);
+    float meanL = sumL * (1.0 / 64.0);
+    float4 varC = max(sumSq - sumC * meanC, 0.0);
+    float varL = max(sumL2 - sumL * meanL, 1e-4);
+    float4 cL = covL - sumC * meanL;
+    float4 slope = cL / varL;
+    float4 e0 = clamp(meanC + slope * (minL - meanL), 0.0, 255.0);
+    float4 e1 = clamp(meanC + slope * (maxL - meanL), 0.0, 255.0);
+    if (dot(e1 - e0, e1 - e0) < 1.0) { e0 = cMinL; e1 = cMaxL; }
+
+    float meanL3 = sumL3 * (1.0 / 64.0);
+    float varL3 = max(sumL3_2 - sumL3 * meanL3, 1e-4);
+    float3 cL3 = covL3 - sumC.rgb * meanL3;
+    float3 slope3 = cL3 / varL3;
+    float3 rgbE0 = clamp(meanC.rgb + slope3 * (minL3 - meanL3), 0.0, 255.0);
+    float3 rgbE1 = clamp(meanC.rgb + slope3 * (maxL3 - meanL3), 0.0, 255.0);
+    if (dot(rgbE1 - rgbE0, rgbE1 - rgbE0) < 1.0) { rgbE0 = cMinL3; rgbE1 = cMaxL3; }
+
+    float4 resid = max(varC - (cL * cL) / varL, 0.0);
+    uint dpLikely = (resid.a > 350.0 && (varC.r + varC.g + varC.b) > 400.0) ? 1u : 0u;
+    uint horizDom = (gxA >= gyA) ? 1u : 0u;
+    float alphaW  = 3.2;
+
+    uint4 bestBlk = 0u;
+    uint bestErr = 0xFFFFFFFFu;
+    float4 metaE0 = e0, metaE1 = e1;
+
+    if (dpLikely != 0u)
+    {
+        float3 dv0 = rgbE1 - rgbE0;
+        float3 proj0 = dv0 / max(dot(dv0, dv0), 1e-4);
+        float aMin = (float)minC.a, aMax = (float)maxC.a;
+        float invA = (aMax > aMin) ? (1.0 / (aMax - aMin)) : 0.0;
+        float4 de0 = float4(rgbE0, aMin), de1 = float4(rgbE1, aMax);
+        uint4 pr = 0u;
+        [loop] for (uint gy = 0u; gy < 4u; ++gy)
+        {
+            [unroll] for (uint gx = 0u; gx < 4u; ++gx)
+            {
+#if defined(ASTC8_SRGB)
+                float4 avgRaw = 0.25 * (
+                    saturate(_AstcSourceTex.Load(int3(min(origin + uint2(gx * 2u,      gy * 2u),      last), (int)_AstcMipLevel))) +
+                    saturate(_AstcSourceTex.Load(int3(min(origin + uint2(gx * 2u + 1u, gy * 2u),      last), (int)_AstcMipLevel))) +
+                    saturate(_AstcSourceTex.Load(int3(min(origin + uint2(gx * 2u,      gy * 2u + 1u), last), (int)_AstcMipLevel))) +
+                    saturate(_AstcSourceTex.Load(int3(min(origin + uint2(gx * 2u + 1u, gy * 2u + 1u), last), (int)_AstcMipLevel))));
+                float4 avg = float4(ToSrgbBytesTile8(avgRaw.rgb), floor(avgRaw.a * 255.0 + 0.5));
+#else
+                float4 avg = 0.25 * (
+                    (float4)LoadPxRgba8(origin, last, gx * 2u,      gy * 2u) +
+                    (float4)LoadPxRgba8(origin, last, gx * 2u + 1u, gy * 2u) +
+                    (float4)LoadPxRgba8(origin, last, gx * 2u,      gy * 2u + 1u) +
+                    (float4)LoadPxRgba8(origin, last, gx * 2u + 1u, gy * 2u + 1u));
+#endif
+                uint rk0 = QuantW8(saturate(dot(avg.rgb - de0.rgb, proj0)), ASTC_QUANT_4);
+                uint rk1 = QuantW8(saturate((avg.a - aMin) * invA), ASTC_QUANT_4);
+                uint idx = (gy * 4u + gx) * 2u;
+                WriteBits4_8(pr, idx * 2u, 2u, rk0);
+                WriteBits4_8(pr, (idx + 1u) * 2u, 2u, rk1);
+            }
+        }
+        float sw0 = 0.0, sw20 = 0.0, sw1 = 0.0, sw21 = 0.0, swp1A = 0.0;
+        float4 sp = 0.0, swp0 = 0.0, sp2 = 0.0;
+        [loop] for (uint yr = 0u; yr < 8u; ++yr)
+        {
+            uint gt = GsCoord8(yr, 4u);
+            uint jt = gt >> 4u, ft = gt & 15u, jt1 = min(jt + 1u, 3u);
+            uint r0Base = jt * 4u, r1Base = jt1 * 4u;
+            [loop] for (uint xr = 0u; xr < 8u; ++xr)
+            {
+                uint w0u, w1u;
+                EvalUpsampleDP_RowPair8(pr, 2u, ASTC_QUANT_4, 4u, xr, r0Base, r1Base, ft, w0u, w1u);
+                float w0 = (float)w0u * (1.0 / 64.0);
+                float w1 = (float)w1u * (1.0 / 64.0);
+                float4 dp = (float4)LoadPxRgba8(origin, last, xr, yr) - de0;
+                sw0 += w0; sw20 += w0 * w0; swp0 += dp * w0;
+                sw1 += w1; sw21 += w1 * w1; swp1A += dp.a * w1;
+                sp += dp; sp2 += dp * dp;
+            }
+        }
+        float4 ne0 = de0, ne1 = de1;
+        float dt0 = 64.0 * sw20 - sw0 * sw0;
+        if (dt0 > 1e-4) { float3 d0 = (64.0 * swp0.rgb - sw0 * sp.rgb) / dt0; ne0.rgb = clamp(de0.rgb + (sp.rgb - d0 * sw0) * (1.0 / 64.0), 0.0, 255.0); ne1.rgb = clamp(ne0.rgb + d0, 0.0, 255.0); }
+        float dt1 = 64.0 * sw21 - sw1 * sw1;
+        if (dt1 > 1e-4) { float d1 = (64.0 * swp1A - sw1 * sp.a) / dt1; ne0.a = clamp(aMin + (sp.a - d1 * sw1) * (1.0 / 64.0), 0.0, 255.0); ne1.a = clamp(ne0.a + d1, 0.0, 255.0); }
+        uint4 ep0 = 0u, u0, u1; uint2 ep1 = 0u; uint fl = 0u;
+        QuantRgbaLut_8(ne0, ne1, ASTC_QUANT_48, 0u, ep0, ep1, u0, u1, fl);
+        if (fl != 0u) pr = InvertBits4_8(pr, 64u);
+        bestBlk = Finalize1P_DP_TritEp_8(0x442u, 12u, 3u, 4u, 8u, ep0, ep1, pr, 64u);
+        bestErr = EvalLsSseDpRgba8_W(sp2, sp, swp0, sw0, sw20, swp1A, sw1, sw21, 64.0, de0, float4(1, 1, 1, 0), 3u, u0, u1, fl, alphaW);
+    }
+    else
+    {
+        float aMin = (float)minC.a, aMax = (float)maxC.a;
+        float3 slopeA = (covA - sumC.rgb * meanC.a) / max(varC.a, 1e-4);
+        float4 ae0 = float4(clamp(meanC.rgb + slopeA * (aMin - meanC.a), 0.0, 255.0), aMin);
+        float4 ae1 = float4(clamp(meanC.rgb + slopeA * (aMax - meanC.a), 0.0, 255.0), aMax);
+        metaE0 = ae0; metaE1 = ae1;
+        float aMin8 = aMin * (1.0 / 255.0);
+        float spanA = max(aMax - aMin, 1.0);
+        float invA8 = 255.0 / spanA;
+        float bimodA = varC.a / (64.0 * spanA * spanA);
+
+        uint4 pr = 0u;
+        uint gw, gh, qA, bprA, bmA, isQ6A = 0u, isQ8A = 0u;
+        if (bimodA <= 0.14 && (maxC.a - minC.a) <= 180u)
+        {
+            gw = 4u; gh = 4u; qA = ASTC_QUANT_16; bprA = 4u; bmA = 0x242u;
+            [loop] for (uint gy = 0u; gy < 4u; ++gy)
+            {
+                uint4 rp = (gy == 0u) ? a8_0 : ((gy == 1u) ? a8_1 : ((gy == 2u) ? a8_2 : a8_3));
+                float4 a0 = 0.5 * (UnpackBytes4_8(rp.x) + UnpackBytes4_8(rp.z));
+                float4 a1 = 0.5 * (UnpackBytes4_8(rp.y) + UnpackBytes4_8(rp.w));
+                float4 g4 = float4(0.5 * (a0.x + a0.y), 0.5 * (a0.z + a0.w), 0.5 * (a1.x + a1.y), 0.5 * (a1.z + a1.w));
+                [unroll] for (uint gx = 0u; gx < 4u; ++gx)
+                {
+                    float v = (PickF4_8(g4, gx) - aMin8) * invA8;
+                    WriteBits4_8(pr, (gy * 4u + gx) * 4u, 4u, QuantW8(saturate(v), ASTC_QUANT_16));
+                }
+            }
+        }
+        else if (bimodA <= 0.16)
+        {
+            gw = 5u; gh = 5u; qA = ASTC_QUANT_6; bprA = 3u; bmA = 0x0e3u; isQ6A = 1u;
+            [loop] for (uint gx = 0u; gx < 5u; ++gx)
+            {
+                float4 col0 = float4(P5Dot8(gx, UnpackBytes4_8(a8_0.x), UnpackBytes4_8(a8_0.y)),
+                                     P5Dot8(gx, UnpackBytes4_8(a8_0.z), UnpackBytes4_8(a8_0.w)),
+                                     P5Dot8(gx, UnpackBytes4_8(a8_1.x), UnpackBytes4_8(a8_1.y)),
+                                     P5Dot8(gx, UnpackBytes4_8(a8_1.z), UnpackBytes4_8(a8_1.w)));
+                float4 col1 = float4(P5Dot8(gx, UnpackBytes4_8(a8_2.x), UnpackBytes4_8(a8_2.y)),
+                                     P5Dot8(gx, UnpackBytes4_8(a8_2.z), UnpackBytes4_8(a8_2.w)),
+                                     P5Dot8(gx, UnpackBytes4_8(a8_3.x), UnpackBytes4_8(a8_3.y)),
+                                     P5Dot8(gx, UnpackBytes4_8(a8_3.z), UnpackBytes4_8(a8_3.w)));
+                [unroll] for (uint gy = 0u; gy < 5u; ++gy)
+                {
+                    float v = (P5Dot8(gy, col0, col1) - aMin8) * invA8;
+                    WriteBits4_8(pr, (gy * 5u + gx) * 3u, 3u, QuantW8(saturate(v), ASTC_QUANT_6));
+                }
+            }
+        }
+        else
+        {
+            gw = (horizDom != 0u) ? 8u : 3u;
+            gh = (horizDom != 0u) ? 3u : 8u;
+            qA = ASTC_QUANT_8; bprA = 3u; bmA = (horizDom != 0u) ? 0x037u : 0x03bu; isQ8A = 1u;
+            if (horizDom != 0u)
+            {
+                uint row0 = 0u, row1 = 0u, row2 = 0u;
+                [loop] for (uint gx = 0u; gx < 8u; ++gx)
+                {
+                    uint sh = (gx & 3u) * 8u;
+                    uint4 w01 = (gx < 4u) ? uint4(a8_0.x, a8_0.z, a8_1.x, a8_1.z) : uint4(a8_0.y, a8_0.w, a8_1.y, a8_1.w);
+                    uint4 w23 = (gx < 4u) ? uint4(a8_2.x, a8_2.z, a8_3.x, a8_3.z) : uint4(a8_2.y, a8_2.w, a8_3.y, a8_3.w);
+                    float4 col0 = float4((w01 >> sh) & 255u) * (1.0 / 255.0);
+                    float4 col1 = float4((w23 >> sh) & 255u) * (1.0 / 255.0);
+                    uint s3 = gx * 3u;
+                    row0 |= QuantW8(saturate((P3Dot8(0u, col0, col1) - aMin8) * invA8), ASTC_QUANT_8) << s3;
+                    row1 |= QuantW8(saturate((P3Dot8(1u, col0, col1) - aMin8) * invA8), ASTC_QUANT_8) << s3;
+                    row2 |= QuantW8(saturate((P3Dot8(2u, col0, col1) - aMin8) * invA8), ASTC_QUANT_8) << s3;
+                }
+                pr.x = row0 | (row1 << 24u);
+                pr.y = (row1 >> 8u) | (row2 << 16u);
+                pr.z = (row2 >> 16u);
+                pr.w = 0u;
+            }
+            else
+            {
+                [loop] for (uint gy = 0u; gy < 8u; ++gy)
+                {
+                    uint alo = (gy == 0u) ? a8_0.x : ((gy == 1u) ? a8_0.z : ((gy == 2u) ? a8_1.x : ((gy == 3u) ? a8_1.z : ((gy == 4u) ? a8_2.x : ((gy == 5u) ? a8_2.z : ((gy == 6u) ? a8_3.x : a8_3.z))))));
+                    uint ahi = (gy == 0u) ? a8_0.y : ((gy == 1u) ? a8_0.w : ((gy == 2u) ? a8_1.y : ((gy == 3u) ? a8_1.w : ((gy == 4u) ? a8_2.y : ((gy == 5u) ? a8_2.w : ((gy == 6u) ? a8_3.y : a8_3.w))))));
+                    float4 r0 = UnpackBytes4_8(alo);
+                    float4 r1 = UnpackBytes4_8(ahi);
+                    uint row9 = QuantW8(saturate((P3Dot8(0u, r0, r1) - aMin8) * invA8), ASTC_QUANT_8)
+                              | (QuantW8(saturate((P3Dot8(1u, r0, r1) - aMin8) * invA8), ASTC_QUANT_8) << 3u)
+                              | (QuantW8(saturate((P3Dot8(2u, r0, r1) - aMin8) * invA8), ASTC_QUANT_8) << 6u);
+                    if (gy == 0u)      { pr.x |= row9; }
+                    else if (gy == 1u) { pr.x |= row9 << 9u; }
+                    else if (gy == 2u) { pr.x |= row9 << 18u; }
+                    else if (gy == 3u) { pr.x |= row9 << 27u; pr.y |= row9 >> 5u; }
+                    else if (gy == 4u) { pr.y |= row9 << 4u; }
+                    else if (gy == 5u) { pr.y |= row9 << 13u; }
+                    else if (gy == 6u) { pr.y |= row9 << 22u; }
+                    else               { pr.y |= row9 << 31u; pr.z |= row9 >> 1u; }
+                }
+            }
+        }
+        float sw = 0.0, sw2 = 0.0; float4 sp = 0.0, swp = 0.0, sp2 = 0.0;
+        [loop] for (uint yr = 0u; yr < 8u; ++yr)
+        {
+            uint gt = (gh == 8u) ? (yr << 4u) : GsCoord8(yr, gh);
+            uint jt = gt >> 4u, ft = gt & 15u, jt1 = min(jt + 1u, gh - 1u);
+            uint r0Base = jt * gw, r1Base = jt1 * gw;
+            [loop] for (uint xr = 0u; xr < 8u; ++xr)
+            {
+                float wf = (float)EvalUpsample1P_Row8(pr, bprA, qA, gw, xr, r0Base, r1Base, ft) * (1.0 / 64.0);
+                float4 dp = (float4)LoadPxRgba8(origin, last, xr, yr) - ae0;
+                sw += wf; sw2 += wf * wf; sp += dp; swp += dp * wf; sp2 += dp * dp;
+            }
+        }
+        LsStatsRgba8 st; st.sp2 = sp2; st.sp = sp; st.swp = swp; st.sw = sw; st.sw2 = sw2;
+        float4 ne0 = ae0, ne1 = ae1;
+        float dt = 64.0 * sw2 - sw * sw;
+        if (dt > 1e-4) { float4 d = (64.0 * swp - sw * sp) / dt; ne0 = clamp(ae0 + (sp - d * sw) * (1.0 / 64.0), 0.0, 255.0); ne1 = clamp(ne0 + d, 0.0, 255.0); }
+        uint4 ep0 = 0u, u0, u1; uint2 ep1 = 0u; uint fl = 0u;
+        if (isQ8A != 0u)
+        {
+            QuantRgbaLut_8(ne0, ne1, ASTC_QUANT_24, 0u, ep0, ep1, u0, u1, fl);
+            bestBlk = Finalize1P_TritEp_Pow2W_8(bmA, 12u, 3u, 8u, ep0, ep1, pr, 72u, fl);
+            bestErr = EvalLsSseRgba8_W(st, 64.0, ae0, u0, u1, fl, alphaW);
+            uint3 rgbSpanA = maxC.rgb - minC.rgb;
+            if (max(rgbSpanA.r, max(rgbSpanA.g, rgbSpanA.b)) <= 32u)
+            {
+                ep0 = 0u; ep1 = 0u;
+                QuantCem10Lut_8(ne0, ne1, ASTC_QUANT_80, 0u, ep0, ep1, u0, u1, fl);
+                uint sse10 = EvalLsSseRgba8_W(st, 64.0, ae0, u0, u1, fl, alphaW);
+                if (sse10 < bestErr)
+                {
+                    bestErr = sse10;
+                    bestBlk = Finalize1P_QuintEp_Pow2W_8(bmA, 10u, 4u, 6u, ep0, ep1, pr, 72u, fl);
+                }
+            }
+        }
+        else
+        {
+            QuantRgbaLut_8(ne0, ne1, ASTC_QUANT_48, 0u, ep0, ep1, u0, u1, fl);
+            bestBlk = (isQ6A != 0u)
+                ? Finalize1P_TritEp_TritW_8(bmA, 12u, 4u, 8u, ep0, ep1, pr, 3u, 25u, 1u, fl)
+                : Finalize1P_TritEp_Pow2W_8(bmA, 12u, 4u, 8u, ep0, ep1, pr, 64u, fl);
+            bestErr = EvalLsSseRgba8_W(st, 64.0, ae0, u0, u1, fl, alphaW);
+        }
+    }
+
+    _AstcDestTex[tile] = bestBlk;
+    _AstcErrorTex[tile] = bestErr;
+    uint flags = 1u | (horizDom << 1u) | (dpLikely << 3u);
+    _AstcBlockMeta[tile] = PackBlockMeta8(metaE0, metaE1, meanC, 3u, minC.a, maxC.a, flags);
+    if (bestErr > ((_AstcQuality >= 2u) ? 2500u : 12000u))
+    {
+        ENQUEUE_EIGHT_TILE(_AstcQueueA, tile);
+    }
+}
+
+#if defined(ASTC8_SRGB)
+[numthreads(64, 1, 1)] void Fast8Alpha_Srgb(uint3 id : SV_DispatchThreadID) { Fast8Alpha_Seed_Impl(id.x); }
+#else
+[numthreads(64, 1, 1)] void Fast8Alpha_Lin(uint3 id : SV_DispatchThreadID)  { Fast8Alpha_Seed_Impl(id.x); }
+#endif
+#endif
+
+// ---------- NORMAL KERNEL (2-channel L=G, A=R, CEM 4, Q256) ----------
+
+#if defined(F8_NORM)
+void Fast8Norm_Impl(uint2 tile)
+{
+    if (tile.x >= _AstcBlockCountX || tile.y >= _AstcBlockCountY) return;
+    uint2 origin = tile * 8u;
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+
+    uint2 minLA = uint2(255u, 255u), maxLA = 0u;
+    float2 sumLA = 0.0, sumSq = 0.0;
+    float sumXY = 0.0;
+    float gxSum = 0.0, gySum = 0.0;
+    uint4 prevRow = 0u; // x=loL, y=hiL, z=loA, w=hiA
+
+    [loop] for (uint y = 0u; y < 8u; ++y)
+    {
+        uint loL = 0u, hiL = 0u, loA = 0u, hiA = 0u;
+        uint2 prevP = 0u;
+        [unroll] for (uint x = 0u; x < 8u; ++x)
+        {
+            uint2 p = LoadPxNorm8(origin, last, x, y);
+            minLA = min(minLA, p); maxLA = max(maxLA, p);
+            float2 pf = (float2)p;
+            sumLA += pf; sumSq += pf * pf; sumXY += pf.x * pf.y;
+            if (x > 0u) gxSum += abs(pf.x - (float)prevP.x) + abs(pf.y - (float)prevP.y);
+            prevP = p;
+            if (y > 0u)
+            {
+                uint sh = (x & 3u) * 8u;
+                uint abL = (((x < 4u) ? prevRow.x : prevRow.y) >> sh) & 255u;
+                uint abA = (((x < 4u) ? prevRow.z : prevRow.w) >> sh) & 255u;
+                gySum += abs(pf.x - (float)abL) + abs(pf.y - (float)abA);
+            }
+            if (x < 4u) { loL |= p.x << (x * 8u); loA |= p.y << (x * 8u); }
+            else        { hiL |= p.x << ((x - 4u) * 8u); hiA |= p.y << ((x - 4u) * 8u); }
+        }
+        prevRow = uint4(loL, hiL, loA, hiA);
+    }
+
+    uint2 span = maxLA - minLA;
+    uint maxSpan = max(span.x, span.y);
+    if (maxSpan <= 1u)
+    {
+        uint2 avg = (uint2)floor(sumLA * (1.0 / 64.0) + 0.5);
+        _AstcDestTex[tile] = AstcEncodeVoidExtentLDR(uint4(avg.x * 257u, avg.x * 257u, avg.x * 257u, avg.y * 257u));
+#if !defined(ASTC8_FAST_ONLY)
+        _AstcErrorTex[tile] = 0u;
+#endif
+        return;
+    }
+
+    float2 meanLA = sumLA * (1.0 / 64.0);
+    float2 varLA = max(sumSq - sumLA * meanLA, 0.0);
+    float cLA = sumXY - sumLA.x * meanLA.y;
+    float2 e0 = (float2)minLA, e1 = (float2)maxLA;
+    if (cLA < 0.0) { e0.y = (float)maxLA.y; e1.y = (float)minLA.y; }
+    float corr2 = (cLA * cLA) / max(varLA.x * varLA.y, 1e-4);
+    uint dpLikely = (min(varLA.x, varLA.y) > 350.0 && corr2 < 0.60) ? 1u : 0u;
+    uint horizDom = (gxSum >= gySum) ? 1u : 0u;
+    uint aniso    = (maxSpan > 8u) ? ((gxSum > 1.8 * gySum) ? 1u : ((gySum > 1.8 * gxSum) ? 2u : 0u)) : 0u;
+    uint isSmooth = (maxSpan <= 36u) ? 1u : 0u;
+    float2 maxVarLA = 64.0 * max(((float2)maxLA - meanLA) * (meanLA - (float2)minLA), 1e-4);
+    float rL = varLA.x / maxVarLA.x;
+    float rA = varLA.y / maxVarLA.y;
+    uint isCorner = (dpLikely != 0u && maxSpan >= 48u && corr2 < 0.25 && rL > 0.55 && rA > 0.55) ? 1u : 0u;
+
+    uint4 bestBlk = 0u;
+    uint bestErr = 0xFFFFFFFFu;
+
+    if (dpLikely != 0u)
+    {
+        if (isCorner != 0u)
+        {
+            uint bestHy = 4u, bestVx = 4u;
+            float bestScH = -1.0, bestScV = -1.0;
+            float2 prefY = 0.0;
+            [loop] for (uint yH = 0u; yH < 7u; ++yH)
+            {
+                float2 rs = 0.0;
+                [unroll] for (uint xH = 0u; xH < 8u; ++xH) rs += (float2)LoadPxNorm8(origin, last, xH, yH);
+                prefY += rs;
+                float2 rem = sumLA - prefY;
+                float sc = dot(prefY, prefY) / (float)((yH + 1u) * 8u) + dot(rem, rem) / (float)((7u - yH) * 8u);
+                if (sc > bestScH) { bestScH = sc; bestHy = yH + 1u; }
+            }
+            float2 prefX = 0.0;
+            [loop] for (uint xV = 0u; xV < 7u; ++xV)
+            {
+                float2 cs = 0.0;
+                [unroll] for (uint yV = 0u; yV < 8u; ++yV) cs += (float2)LoadPxNorm8(origin, last, xV, yV);
+                prefX += cs;
+                float2 rem = sumLA - prefX;
+                float sc = dot(prefX, prefX) / (float)((xV + 1u) * 8u) + dot(rem, rem) / (float)((7u - xV) * 8u);
+                if (sc > bestScV) { bestScV = sc; bestVx = xV + 1u; }
+            }
+            uint dir = (bestScH >= bestScV) ? 0u : 1u;
+            uint seed = (dir == 0u) ? GetExactHSeed8(bestHy) : GetExactVSeed8(bestVx);
+            uint gwC = (dir == 0u) ? 8u : 4u;
+            uint ghC = (dir == 0u) ? 4u : 8u;
+            uint bmC = (dir == 0u) ? 0x045u : 0x049u;
+            AstcPart2Params8 pp = AstcPreparePartition2_8(seed);
+
+            float2 mn0 = float2(255.0, 255.0), mx0 = 0.0, mn1 = float2(255.0, 255.0), mx1 = 0.0;
+            float2 s0 = 0.0, s1 = 0.0; float n0 = 0.0, n1 = 0.0, xy0 = 0.0, xy1 = 0.0;
+            [loop] for (uint yP = 0u; yP < 8u; ++yP)
+            {
+                [unroll] for (uint xP = 0u; xP < 8u; ++xP)
+                {
+                    float2 pf = (float2)LoadPxNorm8(origin, last, xP, yP);
+                    if (AstcEvalPartition2_8(pp, xP, yP) == 0u) { mn0 = min(mn0, pf); mx0 = max(mx0, pf); s0 += pf; xy0 += pf.x * pf.y; n0 += 1.0; }
+                    else                                        { mn1 = min(mn1, pf); mx1 = max(mx1, pf); s1 += pf; xy1 += pf.x * pf.y; n1 += 1.0; }
+                }
+            }
+            float2 m0 = s0 / max(n0, 1.0), m1 = s1 / max(n1, 1.0);
+            float2 e0_0 = mn0, e1_0 = mx0, e0_1 = mn1, e1_1 = mx1;
+            if (xy0 - s0.x * m0.y < 0.0) { float t = e0_0.y; e0_0.y = e1_0.y; e1_0.y = t; }
+            if (xy1 - s1.x * m1.y < 0.0) { float t = e0_1.y; e0_1.y = e1_1.y; e1_1.y = t; }
+            float2 d0 = e1_0 - e0_0, d1 = e1_1 - e0_1;
+            float dd0 = dot(d0, d0), dd1 = dot(d1, d1);
+            uint flat0 = (dd0 < 4.0) ? 1u : 0u;
+            uint flat1 = (dd1 < 4.0) ? 1u : 0u;
+            if (flat0 != 0u) { e0_0 = m0; e1_0 = m0; d0 = 0.0; dd0 = 0.0; }
+            if (flat1 != 0u) { e0_1 = m1; e1_1 = m1; d1 = 0.0; dd1 = 0.0; }
+
+            uint4 prC = 0u;
+            [loop] for (uint gy = 0u; gy < ghC; ++gy)
+            {
+                [loop] for (uint gx = 0u; gx < gwC; ++gx)
+                {
+                    uint xA = (dir == 0u) ? gx : (gx * 2u);
+                    uint yA = (dir == 0u) ? (gy * 2u) : gy;
+                    uint xB = (dir == 0u) ? gx : (gx * 2u + 1u);
+                    uint yB = (dir == 0u) ? (gy * 2u + 1u) : gy;
+                    uint pA = AstcEvalPartition2_8(pp, xA, yA);
+                    uint pB = AstcEvalPartition2_8(pp, xB, yB);
+                    float2 cA = (float2)LoadPxNorm8(origin, last, xA, yA);
+                    float2 cB = (float2)LoadPxNorm8(origin, last, xB, yB);
+                    uint rk = 0u;
+                    if (pA == pB)
+                    {
+                        float2 avg = 0.5 * (cA + cB);
+                        if (pA == 0u && flat0 == 0u)      rk = (dot(avg - e0_0, d0) * 2.0 >= dd0) ? 1u : 0u;
+                        else if (pA == 1u && flat1 == 0u) rk = (dot(avg - e0_1, d1) * 2.0 >= dd1) ? 1u : 0u;
+                    }
+                    else if (flat0 != 0u && flat1 == 0u)
+                    {
+                        float2 cUse = (pA == 1u) ? cA : cB;
+                        rk = (dot(cUse - e0_1, d1) * 2.0 >= dd1) ? 1u : 0u;
+                    }
+                    else if (flat1 != 0u && flat0 == 0u)
+                    {
+                        float2 cUse = (pA == 0u) ? cA : cB;
+                        rk = (dot(cUse - e0_0, d0) * 2.0 >= dd0) ? 1u : 0u;
+                    }
+                    else
+                    {
+                        float2 a0 = (pA == 0u) ? e0_0 : e0_1;
+                        float2 a1 = (pA == 0u) ? e1_0 : e1_1;
+                        float2 b0 = (pB == 0u) ? e0_0 : e0_1;
+                        float2 b1 = (pB == 0u) ? e1_0 : e1_1;
+                        float err0 = dot(cA - a0, cA - a0) + dot(cB - b0, cB - b0);
+                        float err1 = dot(cA - a1, cA - a1) + dot(cB - b1, cB - b1);
+                        rk = (err1 < err0) ? 1u : 0u;
+                    }
+                    WriteBits4_8(prC, gy * gwC + gx, 1u, rk);
+                }
+            }
+#if defined(ASTC8_FAST_ONLY)
+            uint4 ep0 = 0u; uint2 ep1 = 0u, u0_0, u1_0, u0_1, u1_1;
+            QuantNormPow2_8(e0_0, e1_0, 8u, 0u, ep0, ep1, u0_0, u1_0);
+            QuantNormPow2_8(e0_1, e1_1, 8u, 4u, ep0, ep1, u0_1, u1_1);
+            bestBlk = Finalize2P_Pow2_8(bmC, seed, 4u, 8u, 8u, ep0, ep1, prC, 32u);
+#else
+            LsStatsNorm8 st0 = (LsStatsNorm8)0;
+            LsStatsNorm8 st1 = (LsStatsNorm8)0;
+            [loop] for (uint y2 = 0u; y2 < 8u; ++y2)
+            {
+                uint gt2 = (ghC == 8u) ? (y2 << 4u) : GsCoord8(y2, ghC);
+                uint jt2 = gt2 >> 4u, ft2 = gt2 & 15u, jt21 = min(jt2 + 1u, ghC - 1u);
+                uint r0B = jt2 * gwC, r1B = jt21 * gwC;
+                [loop] for (uint x2 = 0u; x2 < 8u; ++x2)
+                {
+                    float wf = (float)EvalUpsample1P_Row8(prC, 1u, ASTC_QUANT_2, gwC, x2, r0B, r1B, ft2) * (1.0 / 64.0);
+                    float2 pf = (float2)LoadPxNorm8(origin, last, x2, y2);
+                    if (AstcEvalPartition2_8(pp, x2, y2) == 0u)
+                    {
+                        float2 dp = pf - e0_0;
+                        st0.sw += wf; st0.sw2 += wf * wf; st0.sp += dp; st0.swp += dp * wf; st0.sp2 += dp * dp;
+                    }
+                    else
+                    {
+                        float2 dp = pf - e0_1;
+                        st1.sw += wf; st1.sw2 += wf * wf; st1.sp += dp; st1.swp += dp * wf; st1.sp2 += dp * dp;
+                    }
+                }
+            }
+            float2 ne0_0 = e0_0, ne1_0 = e1_0, ne0_1 = e0_1, ne1_1 = e1_1;
+            float dt0 = n0 * st0.sw2 - st0.sw * st0.sw;
+            if (dt0 > 1e-4) { float2 rd = (n0 * st0.swp - st0.sw * st0.sp) / dt0; ne0_0 = clamp(e0_0 + (st0.sp - rd * st0.sw) / max(n0, 1.0), 0.0, 255.0); ne1_0 = clamp(ne0_0 + rd, 0.0, 255.0); }
+            float dt1 = n1 * st1.sw2 - st1.sw * st1.sw;
+            if (dt1 > 1e-4) { float2 rd = (n1 * st1.swp - st1.sw * st1.sp) / dt1; ne0_1 = clamp(e0_1 + (st1.sp - rd * st1.sw) / max(n1, 1.0), 0.0, 255.0); ne1_1 = clamp(ne0_1 + rd, 0.0, 255.0); }
+            uint4 ep0 = 0u; uint2 ep1 = 0u, u0_0, u1_0, u0_1, u1_1;
+            QuantNormPow2_8(ne0_0, ne1_0, 8u, 0u, ep0, ep1, u0_0, u1_0);
+            QuantNormPow2_8(ne0_1, ne1_1, 8u, 4u, ep0, ep1, u0_1, u1_1);
+            bestBlk = Finalize2P_Pow2_8(bmC, seed, 4u, 8u, 8u, ep0, ep1, prC, 32u);
+            bestErr = EvalLsSseNorm8(st0, n0, e0_0, u0_0, u1_0) + EvalLsSseNorm8(st1, n1, e0_1, u0_1, u1_1);
+#endif
+        }
+        else
+        {
+            float invL = (maxLA.x > minLA.x) ? (1.0 / (float)(maxLA.x - minLA.x)) : 0.0;
+            float invA = (maxLA.y > minLA.y) ? (1.0 / (float)(maxLA.y - minLA.y)) : 0.0;
+            float2 de0 = (float2)minLA, de1 = (float2)maxLA;
+            uint gw = 3u + horizDom;
+            uint gh = 4u - horizDom;
+            uint qD = ASTC_QUANT_8, bprD = 3u;
+            uint bmD = 0x5dfu - horizDom * 0x1acu;
+            uint wBitsD = 72u;
+            uint4 pr = 0u;
+            float2 invSrc = float2(1.0 / (float)_AstcSrcWidth, 1.0 / (float)_AstcSrcHeight);
+            float2 maxUv = (float2(last) + 0.5) * invSrc;
+            float stepX = 3.5 - (7.0 / 6.0) * (float)horizDom;
+            float stepY = (7.0 / 3.0) + (7.0 / 6.0) * (float)horizDom;
+            [loop] for (uint gy = 0u; gy < gh; ++gy)
+            {
+                float py = (float)origin.y + (float)gy * stepY + 0.5;
+                [loop] for (uint gx = 0u; gx < gw; ++gx)
+                {
+                    float px = (float)origin.x + (float)gx * stepX + 0.5;
+                    float2 uv = min(float2(px, py) * invSrc, maxUv);
+                    float2 rg = saturate(_AstcSourceTex.SampleLevel(sampler_LinearClamp, uv, (float)_AstcMipLevel).rg) * 255.0;
+                    float2 avg = float2(rg.y, rg.x);
+                    uint rk0 = QuantW8(saturate((avg.x - de0.x) * invL), qD);
+                    uint rk1 = QuantW8(saturate((avg.y - de0.y) * invA), qD);
+                    uint idx = (gy * gw + gx) * 2u;
+                    WriteBits4_8(pr, idx * bprD, bprD, rk0);
+                    WriteBits4_8(pr, (idx + 1u) * bprD, bprD, rk1);
+                }
+            }
+#if defined(ASTC8_FAST_ONLY)
+            uint4 ep0 = 0u; uint2 ep1 = 0u, u0, u1;
+            QuantNormPow2_8(de0, de1, 8u, 0u, ep0, ep1, u0, u1);
+            bestBlk = Finalize1P_DP_Pow2_8(bmD, 4u, 3u, 8u, 4u, ep0, ep1, pr, wBitsD);
+#else
+            float sw0 = 0.0, sw20 = 0.0, swp0 = 0.0, sw1 = 0.0, sw21 = 0.0, swp1 = 0.0;
+            float2 sp = 0.0, sp2 = 0.0;
+            [loop] for (uint y = 0u; y < 8u; ++y)
+            {
+                uint gt = GsCoord8(y, gh);
+                uint jt = gt >> 4u, ft = gt & 15u, jt1 = min(jt + 1u, gh - 1u);
+                uint r0Base = jt * gw, r1Base = jt1 * gw;
+                [loop] for (uint x = 0u; x < 8u; ++x)
+                {
+                    uint w0u, w1u;
+                    EvalUpsampleDP_RowPair8(pr, bprD, qD, gw, x, r0Base, r1Base, ft, w0u, w1u);
+                    float w0 = (float)w0u * (1.0 / 64.0);
+                    float w1 = (float)w1u * (1.0 / 64.0);
+                    float2 dp = (float2)LoadPxNorm8(origin, last, x, y) - de0;
+                    sw0 += w0; sw20 += w0 * w0; swp0 += dp.x * w0;
+                    sw1 += w1; sw21 += w1 * w1; swp1 += dp.y * w1;
+                    sp += dp; sp2 += dp * dp;
+                }
+            }
+            float2 ne0 = de0, ne1 = de1;
+            float dt0 = 64.0 * sw20 - sw0 * sw0;
+            if (dt0 > 1e-4) { float d0 = (64.0 * swp0 - sw0 * sp.x) / dt0; ne0.x = clamp(de0.x + (sp.x - d0 * sw0) * (1.0 / 64.0), 0.0, 255.0); ne1.x = clamp(ne0.x + d0, 0.0, 255.0); }
+            float dt1 = 64.0 * sw21 - sw1 * sw1;
+            if (dt1 > 1e-4) { float d1 = (64.0 * swp1 - sw1 * sp.y) / dt1; ne0.y = clamp(de0.y + (sp.y - d1 * sw1) * (1.0 / 64.0), 0.0, 255.0); ne1.y = clamp(ne0.y + d1, 0.0, 255.0); }
+            uint4 ep0 = 0u; uint2 ep1 = 0u, u0, u1;
+            QuantNormPow2_8(ne0, ne1, 8u, 0u, ep0, ep1, u0, u1);
+            bestBlk = Finalize1P_DP_Pow2_8(bmD, 4u, 3u, 8u, 4u, ep0, ep1, pr, wBitsD);
+            bestErr = EvalLsSseDpNorm8(sp2, sp, swp0, sw0, sw20, swp1, sw1, sw21, 64.0, de0, u0, u1);
+#endif
+        }
+    }
+    else if (aniso != 0u)
+    {
+        uint4 pr = 0u;
+        uint bmA = (aniso == 1u) ? 0x206u : 0x20au;
+        float2 dv = e1 - e0;
+        float2 proj = dv / max(dot(dv, dv), 1e-4);
+        float2 invSrc = float2(1.0 / (float)_AstcSrcWidth, 1.0 / (float)_AstcSrcHeight);
+        float2 maxUv = (float2(last) + 0.5) * invSrc;
+#if !defined(ASTC8_FAST_ONLY)
+        float sw16 = 0.0, sw216 = 0.0; float2 sp16 = 0.0, swp16 = 0.0;
+#endif
+        [loop] for (uint s = 0u; s < 2u; ++s)
+        {
+            float c2 = (s == 0u) ? 2.0 : 6.0;
+            [unroll] for (uint k = 0u; k < 8u; ++k)
+            {
+                float2 pxPos = (aniso == 1u) ? float2((float)(origin.x + k) + 0.5, (float)origin.y + c2)
+                                             : float2((float)origin.x + c2, (float)(origin.y + k) + 0.5);
+                float2 uv = min(pxPos * invSrc, maxUv);
+                float2 rg = saturate(_AstcSourceTex.SampleLevel(sampler_LinearClamp, uv, (float)_AstcMipLevel).rg) * 255.0;
+                float2 avg = float2(rg.y, rg.x);
+                uint rk = QuantW8(saturate(dot(avg - e0, proj)), ASTC_QUANT_16);
+                uint wIdx = (aniso == 1u) ? (s * 8u + k) : (k * 2u + s);
+                WriteBits4_8(pr, wIdx * 4u, 4u, rk);
+#if !defined(ASTC8_FAST_ONLY)
+                float wf = (float)UnquantW8(rk, ASTC_QUANT_16) * (1.0 / 64.0);
+                float2 dp = avg - e0;
+                sw16 += wf; sw216 += wf * wf; sp16 += dp; swp16 += dp * wf;
+#endif
+            }
+        }
+#if defined(ASTC8_FAST_ONLY)
+        uint4 ep0 = 0u; uint2 ep1 = 0u, u0, u1;
+        QuantNormPow2_8(e0, e1, 8u, 0u, ep0, ep1, u0, u1);
+        bestBlk = Finalize1P_Pow2_8(bmA, 4u, 8u, 4u, ep0, ep1, pr, 64u, 0u);
+#else
+        float2 ne0 = e0, ne1 = e1;
+        float dt16 = 16.0 * sw216 - sw16 * sw16;
+        if (dt16 > 1e-4) { float2 d16 = (16.0 * swp16 - sw16 * sp16) / dt16; ne0 = clamp(e0 + (sp16 - d16 * sw16) * (1.0 / 16.0), 0.0, 255.0); ne1 = clamp(ne0 + d16, 0.0, 255.0); }
+        uint4 ep0 = 0u; uint2 ep1 = 0u, u0, u1;
+        QuantNormPow2_8(ne0, ne1, 8u, 0u, ep0, ep1, u0, u1);
+        bestBlk = Finalize1P_Pow2_8(bmA, 4u, 8u, 4u, ep0, ep1, pr, 64u, 0u);
+        if (_AstcQuality == 1u && maxSpan <= 128u)
+        {
+            bestErr = 0u;
+        }
+        else
+        {
+            uint gwA = (aniso == 1u) ? 8u : 2u;
+            uint ghA = (aniso == 1u) ? 2u : 8u;
+            float2 fa0 = (float2)u0, fd = (float2)u1 - fa0;
+            float sseF = 0.0;
+            [loop] for (uint ya = 0u; ya < 8u; ++ya)
+            {
+                uint gt = (ghA == 8u) ? (ya << 4u) : GsCoord8(ya, 2u);
+                uint jt = gt >> 4u, ft = gt & 15u, jt1 = min(jt + 1u, ghA - 1u);
+                uint r0B = jt * gwA, r1B = jt1 * gwA;
+                [loop] for (uint xa = 0u; xa < 8u; ++xa)
+                {
+                    float wf = (float)EvalUpsample1P_Row8(pr, 4u, ASTC_QUANT_16, gwA, xa, r0B, r1B, ft) * (1.0 / 64.0);
+                    float2 df = (float2)LoadPxNorm8(origin, last, xa, ya) - (fa0 + fd * wf);
+                    sseF += dot(df, df);
+                }
+            }
+            bestErr = (uint)max(0.0, floor(sseF + 0.5));
+        }
+#endif
+    }
+    else if (isSmooth != 0u)
+    {
+        uint4 pr = 0u;
+        float2 dv = e1 - e0;
+        float2 proj = dv / max(dot(dv, dv), 1e-4);
+        float2 invSrc = float2(1.0 / (float)_AstcSrcWidth, 1.0 / (float)_AstcSrcHeight);
+#if !defined(ASTC8_FAST_ONLY)
+        float sw16 = 0.0, sw216 = 0.0; float2 sp16 = 0.0, swp16 = 0.0;
+#endif
+        [loop] for (uint gy = 0u; gy < 4u; ++gy)
+        {
+            [unroll] for (uint gx = 0u; gx < 4u; ++gx)
+            {
+                float2 uv = (float2(origin.x + gx * 2u, origin.y + gy * 2u) + 1.0) * invSrc;
+                float2 rg = saturate(_AstcSourceTex.SampleLevel(sampler_LinearClamp, uv, (float)_AstcMipLevel).rg) * 255.0;
+                float2 avg = float2(rg.y, rg.x);
+                uint rk = QuantW8(saturate(dot(avg - e0, proj)), ASTC_QUANT_16);
+                WriteBits4_8(pr, (gy * 4u + gx) * 4u, 4u, rk);
+#if !defined(ASTC8_FAST_ONLY)
+                float wf = (float)UnquantW8(rk, ASTC_QUANT_16) * (1.0 / 64.0);
+                float2 dp = avg - e0;
+                sw16 += wf; sw216 += wf * wf; sp16 += dp; swp16 += dp * wf;
+#endif
+            }
+        }
+#if defined(ASTC8_FAST_ONLY)
+        uint4 ep0 = 0u; uint2 ep1 = 0u, u0, u1;
+        QuantNormPow2_8(e0, e1, 8u, 0u, ep0, ep1, u0, u1);
+        bestBlk = Finalize1P_Pow2_8(0x242u, 4u, 8u, 4u, ep0, ep1, pr, 64u, 0u);
+#else
+        float2 ne0 = e0, ne1 = e1;
+        float dt16 = 16.0 * sw216 - sw16 * sw16;
+        if (dt16 > 1e-4) { float2 d16 = (16.0 * swp16 - sw16 * sp16) / dt16; ne0 = clamp(e0 + (sp16 - d16 * sw16) * (1.0 / 16.0), 0.0, 255.0); ne1 = clamp(ne0 + d16, 0.0, 255.0); }
+        uint4 ep0 = 0u; uint2 ep1 = 0u, u0, u1;
+        QuantNormPow2_8(ne0, ne1, 8u, 0u, ep0, ep1, u0, u1);
+        bestBlk = Finalize1P_Pow2_8(0x242u, 4u, 8u, 4u, ep0, ep1, pr, 64u, 0u);
+        if (_AstcQuality == 1u && maxSpan <= 16u)
+        {
+            bestErr = 0u;
+        }
+        else
+        {
+            float2 fa0 = (float2)u0, fd = (float2)u1 - fa0;
+            float sseF = 0.0;
+            [loop] for (uint ys = 0u; ys < 8u; ++ys)
+            {
+                uint gt = GsCoord8(ys, 4u);
+                uint jt = gt >> 4u, ft = gt & 15u, jt1 = min(jt + 1u, 3u);
+                uint r0B = jt * 4u, r1B = jt1 * 4u;
+                [loop] for (uint xs = 0u; xs < 8u; ++xs)
+                {
+                    float wf = (float)EvalUpsample1P_Row8(pr, 4u, ASTC_QUANT_16, 4u, xs, r0B, r1B, ft) * (1.0 / 64.0);
+                    float2 df = (float2)LoadPxNorm8(origin, last, xs, ys) - (fa0 + fd * wf);
+                    sseF += dot(df, df);
+                }
+            }
+            bestErr = (uint)max(0.0, floor(sseF + 0.5));
+        }
+#endif
+    }
+    else
+    {
+        uint4 pr = 0u;
+        float2 dv = e1 - e0;
+        float2 proj = dv / max(dot(dv, dv), 1e-4);
+#if defined(ASTC8_FAST_ONLY)
+        [loop] for (uint gy = 0u; gy < 6u; ++gy)
+        {
+            uint py = MapGridCoord8(gy, 6u);
+            uint row12 = 0u;
+            [unroll] for (uint gx = 0u; gx < 6u; ++gx)
+            {
+                float2 c = (float2)LoadPxNorm8(origin, last, MapGridCoord8(gx, 6u), py);
+                row12 |= QuantW8(saturate(dot(c - e0, proj)), ASTC_QUANT_4) << (gx * 2u);
+            }
+            if (gy == 0u)      { pr.x |= row12; }
+            else if (gy == 1u) { pr.x |= row12 << 12u; }
+            else if (gy == 2u) { pr.x |= row12 << 24u; pr.y |= row12 >> 8u; }
+            else if (gy == 3u) { pr.y |= row12 << 4u; }
+            else if (gy == 4u) { pr.y |= row12 << 16u; }
+            else               { pr.y |= row12 << 28u; pr.z |= row12 >> 4u; }
+        }
+        uint4 ep0 = 0u; uint2 ep1 = 0u, u0, u1;
+        QuantNormPow2_8(e0, e1, 8u, 0u, ep0, ep1, u0, u1);
+        bestBlk = Finalize1P_Pow2_8(0x108u, 4u, 8u, 4u, ep0, ep1, pr, 72u, 0u);
+#else
+        float2 ne0, ne1; LsStatsNorm8 st;
+        ProjectRefit1P_Norm8(origin, last, 6u, 6u, ASTC_QUANT_4, 2u, e0, e1, pr, ne0, ne1, st);
+        uint4 ep0 = 0u; uint2 ep1 = 0u, u0, u1;
+        QuantNormPow2_8(ne0, ne1, 8u, 0u, ep0, ep1, u0, u1);
+        bestBlk = Finalize1P_Pow2_8(0x108u, 4u, 8u, 4u, ep0, ep1, pr, 72u, 0u);
+        bestErr = EvalLsSseNorm8(st, 64.0, e0, u0, u1);
+#endif
+    }
+
+    _AstcDestTex[tile] = bestBlk;
+#if !defined(ASTC8_FAST_ONLY)
+    _AstcErrorTex[tile] = bestErr;
+    uint flags = (horizDom << 1u) | (isCorner << 2u) | (dpLikely << 3u) | (isSmooth << 4u) | (aniso << 5u);
+    _AstcBlockMeta[tile] = PackBlockMeta8(float4(e0, 0.0, 0.0), float4(e1, 0.0, 0.0), float4(meanLA, 0.0, 0.0), 3u, minLA.y, maxLA.y, flags);
+    uint errGate = (_AstcQuality >= 2u) ? 2000u : ((isCorner != 0u) ? 6000u : ((dpLikely != 0u) ? 18000u : ((aniso != 0u) ? 6000u : 3000u)));
+    if (bestErr > errGate)
+    {
+        ENQUEUE_EIGHT_TILE(_AstcQueueA, tile);
+    }
+#endif
+}
+
+#if defined(ASTC8_FAST_ONLY)
+[numthreads(8, 8, 1)] void Fast8Norm_Only(uint3 id : SV_DispatchThreadID) { Fast8Norm_Impl(id.xy); }
+#else
+[numthreads(8, 8, 1)] void Fast8Norm(uint3 id : SV_DispatchThreadID)      { Fast8Norm_Impl(id.xy); }
+#endif
+#endif
