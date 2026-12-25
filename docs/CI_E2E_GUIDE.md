@@ -4,13 +4,14 @@
 
 | 阶段 / 平台 | 运行环境 | 验证内容 |
 | :--- | :--- | :--- |
-| **Native Plugins & Linux `.so` Build** | `ubuntu-latest` | 校验 Git LFS 全部 6 个预编译原生库（含 Windows AVX2/SSE4.1）完整性、架构与导出符号；从 `ThirdParty/astc-encoder` 子模块编译 Linux x86_64 `libastcenc-sse4.1-shared.so` |
-| **Unity Test Runner (EditMode)** | `ubuntu-latest` (GameCI) | 运行 `Assets/ASTC Encoder/Tests/Editor/AstcEncoderTests.cs` 黄金验证套件（ASTC/KTX 容器、磁盘缓存、队列调度、CPU 压缩/解压缩精度） |
+| **Native Plugins & Linux `.so` Build** | `ubuntu-latest` | 校验 Git LFS 全部预编译原生库（含 Windows AVX2/SSE4.1、macOS Universal、iOS、Android、OpenHarmony musl）完整性、架构与导出符号；从 `ThirdParty/astc-encoder` 子模块编译并校验 Linux x86_64 `libastcenc-sse4.1-shared.so` |
+| **Unity Test Runner (EditMode)** | `ubuntu-latest` (GameCI) | 运行 `Aperture.Astcenc.Tests` 黄金验证套件（ASTC/KTX 容器、磁盘缓存、队列调度、CPU 压缩/解压缩精度、WebGL 2.0 / WebGPU 裁剪与软解回退） |
 | **Linux x64 Standalone** | `ubuntu-latest` | 构建 Linux Player 并以 `-batchmode -nographics -astc-e2e` 实际运行端到端压缩测试 |
 | **Windows x64 Standalone** | `ubuntu-latest` 构建 → `windows-latest` 运行 | 跨平台构建 `.exe`，在真实 Windows Runner 上加载 AVX2/SSE4.1 DLL 执行端到端压缩测试 |
 | **macOS Universal Standalone** | `ubuntu-latest` 构建 → `macos-latest` 运行 | 跨平台构建 `.app`，在真实 Apple Silicon macOS Runner 上加载通用二进制 `libastcenc-shared.dylib` 执行端到端压缩测试 |
-| **Android ARM64 (IL2CPP)** | `ubuntu-latest` 构建 → `macos-latest` 模拟器运行 | 构建 ARM64 `.apk`，校验 `lib/arm64-v8a/libastcenc-neon-shared.so` 打包，并在 ARM64 Android Emulator 上安装启动校验 `adb logcat` 输出 `ASTC_E2E_PASSED` |
+| **Android ARM64 (IL2CPP)** | `ubuntu-latest` 构建 → `ubuntu-latest` 模拟器运行 | 构建 ARM64 `.apk`，校验 `lib/arm64-v8a/libastcenc-neon-shared.so` 打包，并在 Android Emulator 上安装启动校验 `adb logcat` 输出 `ASTC_E2E_PASSED` |
 | **iOS ARM64 (IL2CPP)** | `ubuntu-latest` 导出 → `macos-latest` Xcode 编译 | 导出 Xcode 工程，并在 macOS Runner 上执行无签名 `xcodebuild -sdk iphoneos build`，验证 IL2CPP 编译与静态库 `libastcenc-neon-static.a` 链接 |
+| **WebGL 2.0 (IL2CPP + WASM SIMD128)** | `ubuntu-latest` 构建 → Headless Chromium 运行 | 构建 WebGL 2.0 Player 并通过 Playwright Headless Chromium（`.github/scripts/run-web-e2e.mjs`）验证 WebGL 2.0 Fragment+PBO GPU 与 WASM SIMD128 CPU 端到端冒烟测试 |
 
 ---
 

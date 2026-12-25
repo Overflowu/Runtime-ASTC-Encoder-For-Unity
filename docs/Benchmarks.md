@@ -183,4 +183,3 @@ Measured via `AstcPlayerBenchmarkRunner` (synchronous `Compress` returning raw A
 - **Unity Editor**: **Window → ASTC Encoder → Run Performance Benchmark Suite** (exports JSON / CSV / Markdown to `Logs/AstcBenchmarks/`).
 - **Unity Test Runner**: EditMode `[Category("Performance")]` (`AstcPerformanceBenchmarks`).
 - **Standalone / Mobile Device Player**: Launch a built Player with `-astc-benchmark -astc-bench-out report.json` (or run `.github/scripts/run-openharmony-e2e.ps1` / `.github/scripts/run-openharmony-standard.ps1` on OpenHarmony devices via `hdc`).
-- **Stage-by-Stage Engineering Summary**: See [docs/GPU-Compressed-Texture-Optimization-CN.md](GPU-Compressed-Texture-Optimization-CN.md).

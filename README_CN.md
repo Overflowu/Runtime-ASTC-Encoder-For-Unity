@@ -224,7 +224,7 @@ public async Task<Texture2D> LoadOrCompressUgcAsync(string assetId, System.Func<
 | **OpenHarmony / 鸿蒙 NEXT**（API 12+，团结引擎 1.x） | `arm64-v8a`（NEON）与 `x86_64`（SSE4.1） | Vulkan / GLES 3.2 Compute | 已内置预编译 musl `.so`（`Plugins/OpenHarmony/{arm64-v8a,x86_64}/`，`c++_static`、16 KB 页对齐，按 `ProcessArchitecture` 自动分派）；完整支持 Vulkan/GLES3 GPU 零回读直拷、GLES3 纯 GPU Mip Tail（`libastc-gles-mip-tail.so`）、硬件时间戳（`libastc-gpu-timestamp.so`）及自动 Maleoon Vulkan SPIR-V 兼容钩子（`AstcOpenHarmonyShaderCompat`）；已在**华为 Mate X5（麒麟 9000S / Maleoon 910，HarmonyOS 6.1）**真机实测通过；商用真机安装需通过 DevEco Studio 自动签名或命令行传入自定义证书 |
 | **macOS**（11.0+） | Universal（`arm64` NEON + `x86_64` SSE4.1 + `x86_64h` AVX2） | Metal Compute | Editor & Standalone |
 | **Windows x64** | **AVX2** + **SSE4.1**（运行时自动分派） | D3D11 / D3D12 Compute | `Plugins/x64/` 内置静态 `/MT` 双 DLL |
-| **Linux x64** | SSE4.1（CI 产物 / 本地构建脚本） | Vulkan / OpenGL Compute | 由 GitHub Actions 或 `.github/scripts/build-linux-astcenc.sh` 构建 |
+| **Linux x64** | SSE4.1（预编译 `.so`） | Vulkan / OpenGL Compute | 已内置 `Plugins/Linux/x86_64/libastcenc-sse4.1-shared.so`（也可通过 GitHub Actions 或 `.github/scripts/build-linux-astcenc.sh` 重新构建） |
 | **WebGL 2.0**（Unity 2022.3+） | 源码级 C++ → Emscripten **WASM SIMD128** / Scalar（`__Internal`） | **Fragment + `GL_RGBA32UI` FBO + 双绑 PBO**（`#version 300 es`） | 全 Mip 直至 `1×1` 零回读 `compressedTexSubImage2D/3D`；`fenceSync` 异步字节流；IndexedDB 缓存；自动 100% 剥离 Compute 变体 |
 | **WebGPU**（Unity 6+） | 源码级 C++ → Emscripten **WASM SIMD128** / Scalar（`__Internal`） | **WebGPU Compute**（WGSL + `AsyncGPUReadback`） | 非阻塞异步 Compute → `LoadRawTextureData` / `AstcRaw`；同步 `Auto` 自动无缝回退 WASM CPU |
 
@@ -374,10 +374,7 @@ public async Task<Texture2D> LoadOrCompressUgcAsync(string assetId, System.Func<
 | [架构与实现细节（docs/Architecture.md）](docs/Architecture.md) | 数据流架构、无表 HLSL/WGSL Compute 内核、WebGL 2.0 Fragment+PBO 管线、Emscripten WASM SIMD128、OpenHarmony musl/Maleoon 适配与 CI 流水线 |
 | [真机性能基准报告（docs/Benchmarks.md）](docs/Benchmarks.md) | 小米 14（Android）与华为 Mate X5（OpenHarmony）Vulkan / OpenGLES3 全块尺寸（`4×4`–`12×12`）LDR & HDR 完整真机实测矩阵 |
 | [GPU 质量与性能验收标准](docs/benchmarks/ASTC_GPU_Quality_Performance_Standard.md) | 验收门禁、21 张标准冻结语料规范与硬件 GPU 时间戳测量规程 |
-| [GPU 压缩贴图优化实践总结](docs/GPU-Compressed-Texture-Optimization-CN.md) | 全 6 种正方形块分阶段移动 GPU 优化手段与真机验收全记录 |
-| [优化工程复盘](docs/Runtime-ASTC-Optimization-Retrospective-CN.md) | 移动 GPU 寄存器压力、Wave 占用率调优与真机测量方法深度复盘 |
 | [多平台 CI 与端到端测试指南](docs/CI_E2E_GUIDE.md) | GameCI EditMode 单元测试、6 平台（含 WebGL 2.0）端到端构建与 OpenHarmony（`hdc`）自动化验收指南 |
-| [OpenHarmony 平台支持技术方案](docs/OpenHarmony-Support-Plan-CN.md) | 鸿蒙 NEXT musl 工具链交叉编译、双引擎预编译宏隔离与麒麟 Maleoon GPU 验证规划 |
 | [更新日志（CHANGELOG.md）](Assets/ASTC%20Encoder/CHANGELOG.md) | `com.aperture.astcenc` 完整版本变更历史 |
 
 ---

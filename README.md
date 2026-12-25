@@ -224,7 +224,7 @@ public async Task<Texture2D> LoadOrCompressUgcAsync(string assetId, System.Func<
 | **OpenHarmony / HarmonyOS NEXT** (API 12+, Tuanjie 1.x) | `arm64-v8a` (NEON) & `x86_64` (SSE4.1) | Vulkan / GLES 3.2 Compute | Prebuilt musl `.so` binaries in `Plugins/OpenHarmony/{arm64-v8a,x86_64}/` (`c++_static`, 16 KB aligned, `ProcessArchitecture` dispatch); zero-readback GPU direct copy, pure-GPU GLES3 mip-tail (`libastc-gles-mip-tail.so`), GPU timestamps (`libastc-gpu-timestamp.so`), and automatic `AstcOpenHarmonyShaderCompat` Maleoon Vulkan SPIR-V build hook; verified on **HUAWEI Mate X5 (Kirin 9000S / Maleoon 910, HarmonyOS 6.1)**; commercial devices require UDID signing via DevEco Studio or custom keystore args |
 | **macOS** (11.0+) | Universal (`arm64` NEON + `x86_64` SSE4.1 + `x86_64h` AVX2) | Metal Compute | Editor & Standalone |
 | **Windows x64** | **AVX2** + **SSE4.1** (runtime auto-dispatch) | D3D11 / D3D12 Compute | Prebuilt static `/MT` DLLs in `Plugins/x64/` |
-| **Linux x64** | SSE4.1 (CI artifact / local build script) | Vulkan / OpenGL Compute | Built via GitHub Actions or `.github/scripts/build-linux-astcenc.sh` |
+| **Linux x64** | SSE4.1 (prebuilt `.so`) | Vulkan / OpenGL Compute | Prebuilt `Plugins/Linux/x86_64/libastcenc-sse4.1-shared.so` (reproducible via GitHub Actions or `.github/scripts/build-linux-astcenc.sh`) |
 | **WebGL 2.0** (Unity 2022.3+) | Source C++ → Emscripten **WASM SIMD128** / Scalar (`__Internal`) | **Fragment + `GL_RGBA32UI` FBO + Dual-Bound PBO** (`#version 300 es`) | Zero-readback `compressedTexSubImage2D/3D` down to `1×1` mip tails; `fenceSync` async bytes; IndexedDB `AstcDiskCache`; 100% Compute Shader bytecode stripped |
 | **WebGPU** (Unity 6+) | Source C++ → Emscripten **WASM SIMD128** / Scalar (`__Internal`) | **WebGPU Compute** (WGSL + `AsyncGPUReadback`) | Non-blocking async Compute → `LoadRawTextureData` / `AstcRaw`; synchronous `Auto` routes cleanly to WASM CPU |
 
@@ -374,10 +374,7 @@ Shipping only the block sizes and quality tiers your project uses dramatically r
 | [Architecture & Implementation](docs/Architecture.md) | Dataflow, tableless HLSL/WGSL Compute internals, WebGL 2.0 Fragment+PBO pipeline, Emscripten WASM SIMD128, OpenHarmony musl/Maleoon support, and CI workflows |
 | [Real-Device Performance Benchmarks](docs/Benchmarks.md) | Full hardware-verified Xiaomi 14 (Android) and HUAWEI Mate X5 (OpenHarmony) Vulkan & GLES3 LDR/HDR matrices across `4×4`–`12×12` |
 | [GPU Quality & Performance Standard](docs/benchmarks/ASTC_GPU_Quality_Performance_Standard.md) | Acceptance gates, 21-asset frozen corpus specification, and hardware GPU timestamp protocol |
-| [GPU Optimization Summary (CN)](docs/GPU-Compressed-Texture-Optimization-CN.md) | Stage-by-stage mobile GPU optimization log and verification results across all 6 square ASTC block sizes |
-| [Optimization Retrospective (CN)](docs/Runtime-ASTC-Optimization-Retrospective-CN.md) | Engineering deep dive on register pressure, wave occupancy, and mobile GPU measurement methodology |
 | [Multi-Platform CI & E2E Guide](docs/CI_E2E_GUIDE.md) | Setup and execution guide for GameCI EditMode tests, 6-platform (incl. WebGL 2.0) end-to-end builds, and OpenHarmony (`hdc`) E2E/acceptance runs |
-| [OpenHarmony Platform Support Plan (CN)](docs/OpenHarmony-Support-Plan-CN.md) | Technical architecture, musl NDK cross-compilation, dual-engine macro isolation, and Kirin Maleoon GPU verification plan |
 | [Changelog](Assets/ASTC%20Encoder/CHANGELOG.md) | Full release history for `com.aperture.astcenc` |
 
 ---
