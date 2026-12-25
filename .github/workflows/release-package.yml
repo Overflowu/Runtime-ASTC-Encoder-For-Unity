@@ -25,7 +25,7 @@ jobs:
       (github.event.pull_request.merged == true && github.event.pull_request.head.ref == 'develop')
     steps:
       - name: Checkout master (with Git LFS binaries)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: master
           fetch-depth: 0
