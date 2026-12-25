@@ -75,7 +75,15 @@ static uint2 g_AstcEpCodes[ASTC_MAX_EP_CODES];
 #define ASTC_ENABLE_PIXEL_CACHE 1
 #if defined(ASTC_HDR_VARIANT)
 // Pack 2 HDR LNS16 pixels per uint4 slot (.xy = even index, .zw = odd index) to halve indexable temp slots.
-static uint4 g_AstcPackedBlock[(ASTC_MAX_BLOCK + 1) / 2];
+// On WebGL 2.0 (GLES3), pad mid-sized non-Fast HDR pixel caches to 32 slots (512 B) to cross Qualcomm
+// Adreno's ~208-288 B GPR-promotion cliff so the driver preserves high wave occupancy (1.36x-4.50x speedup,
+// 100% bit-exact output).
+#if defined(ASTC_WEBGL2) && !defined(ASTC_FAST_ONLY) && (((BLOCK_X == 5) && (BLOCK_Y == 5)) || ((BLOCK_X == 6) && (BLOCK_Y == 6)) || ((BLOCK_X == 4) && (BLOCK_Y == 4) && defined(ASTC_NO_2P)))
+#define ASTC_PACKED_HDR_SLOTS 32
+#else
+#define ASTC_PACKED_HDR_SLOTS ((ASTC_MAX_BLOCK + 1) / 2)
+#endif
+static uint4 g_AstcPackedBlock[ASTC_PACKED_HDR_SLOTS];
 
 uint2 AstcPackRgba16(float4 v)
 {
@@ -83,7 +91,14 @@ uint2 AstcPackRgba16(float4 v)
     return uint2(u.x | (u.y << 16u), u.z | (u.w << 16u));
 }
 #else
-static uint g_AstcPackedBlock[ASTC_MAX_BLOCK];
+// On WebGL 2.0 (GLES3), pad 8x8 non-Fast and 6x6 Medium LDR pixel caches to 100 slots (400 B) to cross
+// Qualcomm Adreno's ~256 B GPR-promotion cliff (3.81x faster 8x8 Medium, 1.33x faster 6x6 Medium & 8x8 Thorough).
+#if defined(ASTC_WEBGL2) && !defined(ASTC_FAST_ONLY) && (((BLOCK_X == 8) && (BLOCK_Y == 8)) || ((BLOCK_X == 6) && (BLOCK_Y == 6) && defined(ASTC_NO_2P)))
+#define ASTC_PACKED_LDR_SLOTS 100
+#else
+#define ASTC_PACKED_LDR_SLOTS ASTC_MAX_BLOCK
+#endif
+static uint g_AstcPackedBlock[ASTC_PACKED_LDR_SLOTS];
 
 uint AstcPackRgba8(uint4 u)
 {
@@ -141,18 +156,21 @@ float4 AstcClampWorkingColor(float4 c, uint effMode)
 #endif
 }
 
+#if defined(ASTC_HDR_VARIANT)
+// Branchless OpSelect macro to avoid a Qualcomm Adreno 750 GLSL ES 3.00 miscompile where
+// nested if/else CEM lookups in HDR AstcPackFinalBlock emit CEM 15 (HDR RGBA) for CEM 11 (HDR RGB).
+#define AstcGetCemForEffMode(effMode) \
+    ((uint)((effMode) == ASTC_EFF_HDR_RGB) * ASTC_CEM_HDR_RGB_DIRECT \
+     + (uint)((effMode) == ASTC_EFF_HDR_RGB_LDR_ALPHA) * ASTC_CEM_HDR_RGB_LDR_ALPHA \
+     + (uint)((effMode) == ASTC_EFF_HDR_RGBA) * ASTC_CEM_HDR_RGBA_DIRECT)
+#else
 uint AstcGetCemForEffMode(uint effMode)
 {
-#if defined(ASTC_HDR_VARIANT)
-    return (effMode == ASTC_EFF_HDR_RGB) ? ASTC_CEM_HDR_RGB_DIRECT
-         : (effMode == ASTC_EFF_HDR_RGB_LDR_ALPHA) ? ASTC_CEM_HDR_RGB_LDR_ALPHA
-         : ASTC_CEM_HDR_RGBA_DIRECT;
-#else
     return (effMode == ASTC_EFF_LDR_NORMAL) ? ASTC_CEM_LDR_LUM_ALPHA_DIRECT
          : (effMode == ASTC_EFF_LDR_RGB) ? ASTC_CEM_LDR_RGB_DIRECT
          : ASTC_CEM_LDR_RGBA_DIRECT;
-#endif
 }
+#endif
 
 uint AstcGetEpCountForEffMode(uint effMode)
 {

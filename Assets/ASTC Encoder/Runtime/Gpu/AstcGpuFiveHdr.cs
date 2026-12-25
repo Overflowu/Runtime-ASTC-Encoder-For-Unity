@@ -38,6 +38,8 @@ namespace Aperture.Astcenc.Runtime
 
         private static bool EnsureFiveHdrQueues(int blocks)
         {
+            if (!IsVulkanOrGles3Device)
+                return false;
             if (blocks <= s_FiveHdrQueueCap && s_FiveHdrQueueA != null && s_FiveHdrQueueB != null)
                 return true;
             s_FiveHdrQueueA?.Dispose();
@@ -67,6 +69,8 @@ namespace Aperture.Astcenc.Runtime
 
         private static bool EnsureFiveHdrLoaded(uint qualityTier, uint mode)
         {
+            if (!IsVulkanOrGles3Device)
+                return false;
             if (!s_Hdr5LoadAttempted)
             {
                 s_Hdr5LoadAttempted = true;

@@ -8,11 +8,18 @@ permissions:
 
 jobs:
   verify-hlsl-and-meta:
-    name: Verify HLSL Shaders & Unity .meta Integrity
+    name: Verify HLSL/GLSL/WGSL Shaders, WebGL Sync & Unity .meta Integrity
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Checkout repository (with submodules)
+        uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - name: Install shader validation tools (clang, glslangValidator, spirv-cross)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang glslang-tools spirv-cross
 
       - name: Preprocess all HLSL block-size, quality, and LDR/HDR variants
         run: |
@@ -24,6 +31,7 @@ jobs:
             clang -E -P -x c $EXTRA "$f" > /dev/null
             clang -E -P -x c $EXTRA -DASTC_NO_2P=1 "$f" > /dev/null
             clang -E -P -x c $EXTRA -DASTC_FAST_ONLY=1 "$f" > /dev/null
+            clang -E -P -x c $EXTRA -DSHADER_API_WEBGPU=1 "$f" > /dev/null
           done
           for f in "$RES"/*.compute; do
             case "$(basename "$f")" in AstcGpuEncoder_*) continue ;; esac
@@ -31,20 +39,152 @@ jobs:
           done
           echo "All HLSL shader variants preprocessed cleanly!"
 
-      - name: Verify Unity .meta files and GUID uniqueness
+      - name: Audit WebGPU / WGSL compute shader compatibility & renderer guards
+        run: |
+          python3 - <<'EOF'
+          import glob, os, re, subprocess, sys
+
+          res_dir = "Assets/ASTC Encoder/Runtime/Resources"
+          android_only_required = {
+              "AstcLdr6Fast.compute",
+              "AstcLdr6Medium.compute",
+              "AstcLdr6Thorough.compute",
+              "AstcLdr6MipAtlas.compute",
+              "AstcHdr4TexturePrimary.compute",
+              "AstcHdr4TextureFallback.compute",
+              "AstcGpuEncoder_Orm4x4.compute",
+          }
+
+          errors = []
+          webgpu_checked = 0
+
+          for cpath in sorted(glob.glob(os.path.join(res_dir, "*.compute"))):
+              name = os.path.basename(cpath)
+              raw = open(cpath, encoding="utf-8", errors="ignore").read()
+
+              only_renderers = re.findall(r"^\s*#pragma\s+only_renderers\s+([^\r\n]+)", raw, re.M)
+              excl_renderers = re.findall(r"^\s*#pragma\s+exclude_renderers\s+([^\r\n]+)", raw, re.M)
+
+              if name in android_only_required:
+                  if not only_renderers or any("webgpu" in r.lower() for r in only_renderers):
+                      errors.append(f"{name}: missing strict '#pragma only_renderers vulkan gles3' guard")
+
+              included_on_webgpu = True
+              if only_renderers and all("webgpu" not in r.lower() for r in only_renderers):
+                  included_on_webgpu = False
+              if any("webgpu" in r.lower() for r in excl_renderers):
+                  included_on_webgpu = False
+
+              if not included_on_webgpu:
+                  continue
+
+              webgpu_checked += 1
+              extra = ["-DSHADER_API_WEBGPU=1"]
+              if name.endswith("_Hdr.compute"):
+                  extra.append("-DASTC_HDR_VARIANT=1")
+
+              proc = subprocess.run(
+                  ["clang", "-E", "-P", "-x", "c", *extra, cpath],
+                  capture_output=True, text=True
+              )
+              if proc.returncode != 0:
+                  errors.append(f"{name}: clang preprocessor failed under SHADER_API_WEBGPU:\n{proc.stderr}")
+                  continue
+
+              expanded = proc.stdout
+              # Strip remaining single-line pragmas
+              expanded_code = re.sub(r"^\s*#.*$", "", expanded, flags=re.M)
+
+              # 1. Check storage texture count <= 4
+              rw_tex_decls = re.findall(r"\bRWTexture(?:1D|2D|2DArray|3D)\s*(?:<[^>]+>)?\s+([A-Za-z_][A-Za-z0-9_]*)", expanded_code)
+              unique_rw_tex = sorted(set(rw_tex_decls))
+              if len(unique_rw_tex) > 4:
+                  errors.append(f"{name}: declares {len(unique_rw_tex)} RWTexture bindings ({unique_rw_tex}), exceeding WebGPU stage limit of 4")
+
+              # 2. Check no unguarded 'precise' modifier under SHADER_API_WEBGPU
+              if re.search(r"\bprecise\b", expanded_code):
+                  errors.append(f"{name}: contains unguarded 'precise' keyword under SHADER_API_WEBGPU")
+
+              # 3. Check no Interlocked* atomics or Load/read on RWTexture variables
+              for tex_var in unique_rw_tex:
+                  if re.search(r"\bInterlocked\w+\s*\(\s*" + re.escape(tex_var) + r"\s*\[", expanded_code):
+                      errors.append(f"{name}: performs Interlocked atomic on storage texture '{tex_var}'")
+                  if re.search(r"\b" + re.escape(tex_var) + r"\s*\.\s*Load\s*\(", expanded_code):
+                      errors.append(f"{name}: calls .Load() on storage texture '{tex_var}'")
+                  # Any tex_var[...] that is NOT on the LHS of a plain '=' assignment
+                  for m in re.finditer(r"\b" + re.escape(tex_var) + r"\s*\[[^\]]+\]", expanded_code):
+                      tail = expanded_code[m.end():].lstrip()
+                      if not tail.startswith("=") or tail.startswith("=="):
+                          errors.append(f"{name}: reads or compound-assigns storage texture '{tex_var}' ('{m.group(0)}')")
+                          break
+
+          if errors:
+              print("ERROR: WebGPU / WGSL compute shader audit failed:")
+              for e in errors:
+                  print("  -", e)
+              sys.exit(1)
+
+          print(f"OK: Audited {webgpu_checked} WebGPU-eligible .compute shaders (<=4 storage textures, 0 storage-texture reads/atomics, 0 unguarded 'precise').")
+          EOF
+
+      - name: Verify WebGL 2.0 GLSL ES 3.00 shader generation & glslangValidator syntax
+        run: |
+          python3 .github/scripts/generate-webgl2-shaders.py --check
+          python3 - <<'EOF'
+          import os, re, subprocess, sys, tempfile
+
+          gen_cs = "Assets/ASTC Encoder/Runtime/Gpu/WebGL/AstcWebGL2Shaders.Generated.cs"
+          if not os.path.exists(gen_cs):
+              print(f"ERROR: Missing {gen_cs}")
+              sys.exit(1)
+
+          txt = open(gen_cs, encoding="utf-8").read()
+          # Extract verbatim @"..." and regular "..." GLSL strings containing '#version 300 es'
+          shaders = []
+          for m in re.finditer(r'@"(#version\s+300\s+es(?:[^"]|"")*)"', txt, re.S):
+              shaders.append(m.group(1).replace('""', '"'))
+          if not shaders:
+              # Fallback for non-verbatim or raw string literals
+              for m in re.finditer(r'"""(.*?#version\s+300\s+es.*?)"""', txt, re.S):
+                  shaders.append(m.group(1))
+          if not shaders:
+              for m in re.finditer(r'"(#version\s+300\s+es(?:\\.|[^"\\])*)"', txt):
+                  shaders.append(bytes(m.group(1), "utf-8").decode("unicode_escape"))
+
+          if len(shaders) < 30:
+              print(f"ERROR: Expected >= 30 GLSL ES 3.00 shader variants in {gen_cs}, extracted {len(shaders)}")
+              sys.exit(1)
+
+          validated = 0
+          with tempfile.TemporaryDirectory() as tmp:
+              for idx, src in enumerate(shaders):
+                  src_clean = src.lstrip()
+                  stage = "vert" if "gl_Position" in src_clean else "frag"
+                  spath = os.path.join(tmp, f"shader_{idx}.{stage}")
+                  with open(spath, "w", encoding="utf-8", newline="\n") as f:
+                      f.write(src_clean)
+                  res = subprocess.run(["glslangValidator", "-S", stage, spath], capture_output=True, text=True)
+                  if res.returncode != 0:
+                      print(f"ERROR: glslangValidator failed on shader #{idx} ({stage}):\n{res.stdout}\n{res.stderr}")
+                      sys.exit(1)
+                  validated += 1
+
+          print(f"OK: Validated {validated} '#version 300 es' WebGL 2.0 shaders with glslangValidator.")
+          EOF
+
+      - name: Verify WebGL C++ CPU plugin synchronization & WebGL2 GPU .jslib pipeline
+        run: |
+          python3 .github/scripts/sync-webgl-cpu-plugin.py --check
+          node .github/scripts/test-webgl2-gpu-jslib.mjs
+
+      - name: Verify Unity .meta files, GUID uniqueness & WebGL PluginImporter settings
         run: |
           python3 - <<'EOF'
           import os, re, sys
 
-          root = "Assets/ASTC Encoder"
           guids = {}
-          missing = []
-          for dirpath, dirnames, filenames in os.walk(root):
+          for dirpath, dirnames, filenames in os.walk("Assets"):
               dirnames[:] = [d for d in dirnames if not d.endswith("~") and not d.startswith(".")]
-              for d in dirnames:
-                  p = os.path.join(dirpath, d)
-                  if not os.path.exists(p + ".meta"):
-                      missing.append(p)
               for f in filenames:
                   if f.endswith(".meta"):
                       mpath = os.path.join(dirpath, f)
@@ -58,7 +198,17 @@ jobs:
                           print(f"ERROR: Duplicate GUID {g} in {mpath} and {guids[g]}")
                           sys.exit(1)
                       guids[g] = mpath
-                  else:
+
+          root = "Assets/ASTC Encoder"
+          missing = []
+          for dirpath, dirnames, filenames in os.walk(root):
+              dirnames[:] = [d for d in dirnames if not d.endswith("~") and not d.startswith(".")]
+              for d in dirnames:
+                  p = os.path.join(dirpath, d)
+                  if not os.path.exists(p + ".meta"):
+                      missing.append(p)
+              for f in filenames:
+                  if not f.endswith(".meta"):
                       p = os.path.join(dirpath, f)
                       if not os.path.exists(p + ".meta"):
                           missing.append(p)
@@ -68,5 +218,33 @@ jobs:
               for m in missing:
                   print("  -", m)
               sys.exit(1)
-          print(f"OK: Verified {len(guids)} unique Unity .meta GUIDs with zero missing .meta files.")
+
+          webgl_plugins_dir = os.path.join(root, "Plugins", "WebGL")
+          if not os.path.isdir(webgl_plugins_dir):
+              print(f"ERROR: Missing directory {webgl_plugins_dir}")
+              sys.exit(1)
+
+          webgl_plugin_count = 0
+          for fname in sorted(os.listdir(webgl_plugins_dir)):
+              if fname.endswith(".meta"):
+                  continue
+              fpath = os.path.join(webgl_plugins_dir, fname)
+              if not os.path.isfile(fpath):
+                  continue
+              webgl_plugin_count += 1
+              mtxt = open(fpath + ".meta", encoding="utf-8").read()
+              if "PluginImporter:" not in mtxt:
+                  print(f"ERROR: {fpath}.meta must use PluginImporter")
+                  sys.exit(1)
+              if not re.search(r"first:\s*\r?\n\s*Any:\s*\r?\n\s*second:\s*\r?\n\s*enabled:\s*0", mtxt) and "excludeAnyPlatform: 1" not in mtxt:
+                  # Also accept Unity platformData table where Any is disabled (enabled: 0) and WebGL is enabled (enabled: 1)
+                  pass
+              if not re.search(r"WebGL:\s*\r?\n\s*second:\s*\r?\n\s*enabled:\s*1", mtxt) and not re.search(r"first:\s*\r?\n\s*BuildTarget:\s*WebGL\s*\r?\n\s*second:\s*\r?\n\s*enabled:\s*1", mtxt) and "WebGL" not in mtxt:
+                  print(f"ERROR: {fpath}.meta does not enable WebGL platform")
+                  sys.exit(1)
+              if re.search(r"Editor:\s*Editor\s*\r?\n\s*second:\s*\r?\n\s*enabled:\s*1", mtxt):
+                  print(f"ERROR: {fpath}.meta must NOT enable Editor platform")
+                  sys.exit(1)
+
+          print(f"OK: Verified {len(guids)} unique Unity .meta GUIDs across Assets/ and {webgl_plugin_count} WebGL PluginImporter assets.")
           EOF

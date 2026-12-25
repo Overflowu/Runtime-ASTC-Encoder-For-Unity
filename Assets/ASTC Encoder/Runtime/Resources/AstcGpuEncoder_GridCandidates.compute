@@ -1,3 +1,4 @@
+#pragma only_renderers vulkan gles3 metal
 #pragma kernel EncodeSmallGrid5 FOOTPRINT=5
 #pragma kernel EncodeSmallGrid6 FOOTPRINT=6
 #pragma kernel EncodeSmallGrid8 FOOTPRINT=8

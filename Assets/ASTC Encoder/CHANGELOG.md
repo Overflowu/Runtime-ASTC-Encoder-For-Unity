@@ -2,6 +2,37 @@
 
 All notable changes to `com.aperture.astcenc` (Runtime ASTC Encoder for Unity) are documented in this file.
 
+## [2.4.0] - 2026-12-25
+
+### Added
+- **OpenHarmony / HarmonyOS NEXT Platform Support (Tuanjie 1.x / API 12+)**:
+  - **Native CPU & GPU Helper Cross-Compilation Pipeline**: Added `Native/OpenHarmony/CMakeLists.txt`, `Native/OpenHarmony/Build-OpenHarmonyPlugins.ps1`, `.github/scripts/build-openharmony-plugins.sh`, and a `build-openharmony` matrix job (`arm64-v8a` NEON + `x86_64` SSE4.1) in `build-native-plugins.yml` using OpenHarmony NDK (`ohos.toolchain.cmake`, musl libc, `OHOS_STL=c++_static`, 16 KB page alignment) to build `libastcenc-neon-shared.so`, `libastcenc-sse4.1-shared.so`, `libastc-gles-mip-tail.so`, and `libastc-gpu-timestamp.so`, along with deterministic `PluginImporter` `.meta` generation and `verify-native-plugins.sh` ELF/musl checks.
+  - **Architecture-Aware CPU P/Invoke Dispatch**: Added `#elif UNITY_OPENHARMONY && !UNITY_EDITOR` branch in `astcenc_api.cs` dispatching via `RuntimeInformation.ProcessArchitecture` (`Arm64` → `libastcenc-neon-shared`, `X64` → `libastcenc-sse4.1-shared`, fallback → `libastcenc-none-shared`).
+  - **Cross-Engine Platform Gating (`AstcPlatform`) & Maleoon 910 Vulkan Compatibility (`AstcOpenHarmonyShaderCompat`)**: Unified mobile Vulkan/OpenGLES3 runtime checks across Android and OpenHarmony behind `UNITY_OPENHARMONY || TUANJIE_1_0_OR_NEWER` guards (zero compile regression on international Unity `2022.3.61f1`), added automatic OpenHarmony Vulkan DXC-to-FXC/HLSLcc compatibility eliminating Maleoon 910 `SPV_GOOGLE_user_type` rejections, added `TryDispatchSixHdr`/`TryDispatchEightLdr`/`TryDispatchEightHdr` parity, `IgnoreMipmapLimit`, and Maleoon `Trial12packed` fallback, verified on **HUAWEI Mate X5 (Kirin 9000S / Maleoon 910, HarmonyOS 6.1)**.
+  - **Editor Build, Stripping & `hdc` Verification Tooling**: Extended `AstcComputeShaderStripper`, `CIBuildScript` (`.hap` build, DevEco project export, `-ohosArch`, custom signing parameters), `AstcPlayerBenchmarkRunner`, and GPU acceptance players (abstracted thermal monitoring + `hdc rport` loopback HTTP data bridge for unrooted commercial HarmonyOS NEXT devices), plus added `run-openharmony-e2e.ps1`, `build-openharmony-acceptance.ps1`, and `run-openharmony-standard.ps1`.
+- **WebGL 2.0 Zero-Readback GPU Backend (`AstcWebGLGpuBackend`, `AstcWebGL2Gpu.jslib`)**:
+  - Added automated HLSL-to-GLSL ES 3.00 transpilation (`.github/scripts/generate-webgl2-shaders.py` → `AstcWebGL2Shaders.Generated.cs`, 41 `#version 300 es` shaders: 1 vertex + 2 mip + 38 encode variants covering all 6 square ASTC block sizes `4x4`–`12x12`, LDR/sRGB/Normal/HDR, `Fast`/`Medium`/`Thorough`, plus dedicated mode-specialized `4x4` LDR Fast `Rgb`/`Rgba`/`Normal` kernels).
+  - Encodes 128-bit ASTC blocks into `GL_RGBA32UI` FBOs and transfers directly via dual-bound `PIXEL_PACK_BUFFER` / `PIXEL_UNPACK_BUFFER` PBOs into `compressedTexSubImage2D/3D` (`Texture2D`, `Cubemap`, `Texture2DArray`, full mip chains down to `1x1`, and ES 3.0.6 sub-regions) with zero CPU readback.
+  - Added non-blocking `fenceSync` + `getBufferSubData` async byte readback, `KHR_parallel_shader_compile` warmup, complete `GLctx` state restoration, re-entrant `BeginBatch`/`EndBatch` state sharing, dual-PBO ping-pong ring, and frame-budgeted Y-strip async tiling (`GpuStripHeight` in `AstcCompressionQueue`).
+- **Emscripten WebAssembly SIMD128 / Scalar CPU Backend (`Plugins/WebGL/AstcCpuWebGL.cpp`) & Prebuilt Linux x64 Plugin**:
+  - Integrated source-level ARM `astc-encoder v5.7.1` C++ plugin for Unity WebGL (`__Internal` P/Invoke) with automatic compile-time `-msimd128` (`ASTCENC_SSE=41`) vs scalar dispatch, synced and verified via `.github/scripts/sync-webgl-cpu-plugin.py` (auto-updated alongside all prebuilt native plugins including `Plugins/Linux/x86_64/libastcenc-sse4.1-shared.so` in `build-native-plugins.yml`).
+  - Added single-threaded cooperative `Task.Yield()` async scheduling (`ThreadCount = 1`), `parentContext` lookup-table sharing, full LDR/sRGB/HDR software ASTC decompression, and debounced IndexedDB persistence (`AstcWebGLFsSync.jslib` `FS.syncfs` in `AstcDiskCache`).
+- **Unity 6+ WebGPU Async Compute Support**:
+  - Hardened `GraphicsDeviceType.WebGPU` compute encoding via `RWStructuredBuffer<uint4>` + non-blocking `AsyncGPUReadback` (disabling unsupported synchronous GPU readback and direct ASTC `CopyTexture` on WebGPU, with seamless `EncodeBackend.Auto` WASM CPU fallback for synchronous calls).
+  - Isolated WGSL translation to the 21 active WebGPU-compatible compute shaders (`<= 4` storage textures, 0 storage-texture reads/atomics, 0 unguarded `precise`).
+- **Opt-In Software Decompression Preview Fallback (`AstcCompressOptions.FallbackToSoftwareDecompress`)**:
+  - Unified 3-backend runtime routing (Compute GPU → WebGL 2.0 Fragment+PBO GPU → Native/WASM CPU) across `Encoder`, `AstcCompressionQueue`, and `AstcKtxContainer`, with opt-in `FallbackToSoftwareDecompress` for desktop GPUs and desktop browsers lacking hardware `WEBGL_compressed_texture_astc` / `texture-compression-astc`.
+- **Web Testing & CI Automation**:
+  - Added `AstcWebAndFallbackTests.cs` EditMode unit tests, `test-webgl2-gpu-jslib.mjs` (Node Mock + real Headless Chromium WebGL 2.0 GPU tests), `test-webgl-wasm-cpu.py` (Emscripten SIMD128 + Scalar roundtrip), and Headless Chromium WebGL 2.0 E2E (`e2e-webgl`) in `unity-multiplatform-e2e.yml`.
+
+### Changed & Optimized
+- **WebGL 2.0 Mobile GPU Performance, Compatibility & Footprint**:
+  - Resolved Adreno 750 GLSL ES 3.00 shader miscompiles, `FullMip` feedback loop, and `GLctx` IPC state stalls; eliminated Adreno 750 occupancy cliff in `AstcGpuCore.hlsl` (`8x8` LDR Medium and `6x6` HDR Thorough ~4.6–4.8× faster, bit-exact).
+  - Added compiler-safe GLSL ES 3.00 minifier to `generate-webgl2-shaders.py`, reducing `AstcWebGL2Shaders.Generated.cs` by 56% (`3.45 MB → 1.45 MB`).
+  - Added dedicated `4x4` LDR Fast `Rgb` / `Rgba` / `Normal` WebGL 2.0 shaders (`AstcGpuLdrFast4x4WebGL.hlsl`) and zero-`getTexParameter` Mip 0 fast path.
+- **Pure WebGL 2.0 Compute Shader Stripping**: Extended `AstcComputeShaderStripper` to strip 100% of ASTC `.compute` shader variants on pure WebGL 2.0 builds while `ASTC_STRIP_*` defines trim unused GLSL ES 3.00 shader strings at IL2CPP compile time.
+- **Expanded CI Shader Verification & Real-Device Benchmarks**: Extended `verify-shaders-and-code.yml` to audit WGSL/WebGPU compatibility, validate all 41 generated `#version 300 es` shaders via `glslangValidator`, check `AstcCpuWebGL.cpp` synchronization, run `test-webgl2-gpu-jslib.mjs`, and verify `Plugins/WebGL/*.meta` `PluginImporter` bindings; upgraded GitHub Actions workflows to Node 24 actions and standardized `README` / `docs/Benchmarks.md` on physical device data (Xiaomi 14 & HUAWEI Mate X5).
+
 ## [2.3.3] - 2026-12-25
 
 ### Added

@@ -1,3 +1,4 @@
+#pragma only_renderers vulkan gles3
 #pragma kernel EncodeAlphaMedium ASTC_NO_2P
 #pragma kernel EncodeAlphaThorough
 #pragma kernel RefineSelectiveAlphaMedium ASTC_NO_2P ASTC_HDR_SELECTIVE_ALPHA

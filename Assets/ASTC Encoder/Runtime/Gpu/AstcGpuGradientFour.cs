@@ -18,7 +18,7 @@ namespace Aperture.Astcenc.Runtime
         private static bool CanUseGradientFour(ComputeShader shader, GraphicsFormat format, int width,
             int height, int sourceMip, uint tier)
         {
-            if (Application.platform != RuntimePlatform.Android ||
+            if (!AstcPlatform.IsMobileVulkanOrGlesPlatform ||
                 SystemInfo.graphicsDeviceType != GraphicsDeviceType.OpenGLES3 ||
                 shader == null || shader != s_SpecializedFourShaders[0] ||
                 (tier != 1u && tier != 2u) || sourceMip != 0 ||

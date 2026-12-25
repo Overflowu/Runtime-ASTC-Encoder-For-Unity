@@ -26,7 +26,7 @@ namespace Aperture.Astcenc.Runtime
             var api = SystemInfo.graphicsDeviceType;
             bool vulkan = api == GraphicsDeviceType.Vulkan;
             bool jointSource = fullMip && sourceMip == 0 && format == GraphicsFormat.R8G8B8A8_SRGB;
-            if (Application.platform != RuntimePlatform.Android ||
+            if (!AstcPlatform.IsMobileVulkanOrGlesPlatform ||
                 (!vulkan && (api != GraphicsDeviceType.OpenGLES3 || !jointSource)) ||
                 block != AstcEnumValues.Block4x4 || (tier != 1u && tier != 2u) ||
                 type != TextureType.Default || alphaWeight || mode != k_ModeLdrRgba ||

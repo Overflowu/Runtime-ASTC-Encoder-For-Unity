@@ -549,5 +549,25 @@ namespace Aperture.Astcenc.Tests
             Assert.IsTrue(Aperture.Astcenc.Editor.AstcComputeShaderStripper.ShouldStrip("AstcGpuEncoder_Trial12packed", "EncodeLargeGrid", only6x6Fast));
             Assert.IsTrue(Aperture.Astcenc.Editor.AstcComputeShaderStripper.ShouldStrip("AstcGpuEncoder_ShortFullGrid", "EncodeFixedRefit6", allDefines));
         }
+
+        [Test]
+        public void OpenHarmony_PlatformHelper_ResolvesExpectedLibraryByArchitecture()
+        {
+            Type platformType = typeof(Encoder).Assembly.GetType("Aperture.Astcenc.Runtime.AstcPlatform", throwOnError: true);
+            MethodInfo resolveMethod = platformType.GetMethod(
+                "ResolveOpenHarmonyLibraryName",
+                BindingFlags.Static | BindingFlags.NonPublic);
+            PropertyInfo isMobileProp = platformType.GetProperty(
+                "IsMobileVulkanOrGlesPlatform",
+                BindingFlags.Static | BindingFlags.NonPublic);
+
+            Assert.IsNotNull(resolveMethod);
+            Assert.IsNotNull(isMobileProp);
+
+            Assert.AreEqual("libastcenc-neon-shared", resolveMethod.Invoke(null, new object[] { Architecture.Arm64 }));
+            Assert.AreEqual("libastcenc-sse4.1-shared", resolveMethod.Invoke(null, new object[] { Architecture.X64 }));
+            Assert.AreEqual("libastcenc-none-shared", resolveMethod.Invoke(null, new object[] { Architecture.Arm }));
+            Assert.IsFalse((bool)isMobileProp.GetValue(null), "Editor host must not report mobile Vulkan/GLES runtime platform.");
+        }
     }
 }

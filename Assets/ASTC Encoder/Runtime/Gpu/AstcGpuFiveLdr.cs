@@ -42,6 +42,8 @@ namespace Aperture.Astcenc.Runtime
 
         private static bool EnsureFiveLdrQueues(int blocks)
         {
+            if (!IsVulkanOrGles3Device)
+                return false;
             if (blocks <= s_FiveLdrQueueCap && s_FiveLdrQueueA != null && s_FiveLdrQueueB != null && s_FiveLdrQueueC != null && s_FiveLdrQueueD != null)
                 return true;
             s_FiveLdrQueueA?.Dispose();
@@ -77,6 +79,8 @@ namespace Aperture.Astcenc.Runtime
 
         private static bool EnsureFiveLdrLoaded(uint qualityTier, uint mode, bool isSRGB)
         {
+            if (!IsVulkanOrGles3Device)
+                return false;
             if (!s_Ldr5LoadAttempted)
             {
                 s_Ldr5LoadAttempted = true;

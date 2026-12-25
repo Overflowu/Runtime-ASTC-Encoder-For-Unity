@@ -30,7 +30,7 @@ namespace Aperture.Astcenc.Runtime
             uint mode, bool alphaWeight, int mipCount, AstcGlesMipTailTransfer tail)
         {
             var api = SystemInfo.graphicsDeviceType;
-            if (Application.platform != RuntimePlatform.Android ||
+            if (!AstcPlatform.IsMobileVulkanOrGlesPlatform ||
                 (api != GraphicsDeviceType.Vulkan && api != GraphicsDeviceType.OpenGLES3) ||
                 source is not Texture2D || source.width != 1024 || source.height != 1024 || mipCount != 11 ||
                 source.graphicsFormat != GraphicsFormat.R16G16B16A16_SFloat ||
@@ -143,7 +143,7 @@ namespace Aperture.Astcenc.Runtime
         private static bool CanRecordFastMipAtlas(Texture source, int mipCount, uint tier, uint mode,
             bool verifiedMipRounding, HdrArguments arguments)
         {
-            if (!verifiedMipRounding || tier != 0u || source.width != 1024 || source.height != 1024 || mipCount != 11 ||
+            if (!IsVulkanOrGles3Device || !verifiedMipRounding || tier != 0u || source.width != 1024 || source.height != 1024 || mipCount != 11 ||
                 mode != k_ModeHdrRgba || arguments?.FastRoute == null ||
                 !SystemInfo.supportsIndirectArgumentsBuffer || SystemInfo.maxTextureSize < 1024 ||
                 !HasCapacity(arguments.Buffer, k_FastAtlasBlocks + 8) || !HasCapacity(arguments.SelectiveWork, k_FastAtlasBlocks + 4) ||

@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using UnityEngine;
@@ -10,9 +11,32 @@ namespace Aperture.Astcenc.Runtime
     /// <summary>
     /// Persistent on-disk ASTC texture cache backed by standard KTX v1 files (with full mipmap chains).
     /// Enables "compress once, load instantly on subsequent launches" workflows for downloaded or procedural textures.
+    /// On WebGL builds, automatically flushes Emscripten's IDBFS (/idbfs) virtual filesystem to browser IndexedDB.
     /// </summary>
     public static class AstcDiskCache
     {
+#if UNITY_WEBGL && !UNITY_EDITOR
+        [DllImport("__Internal")]
+        private static extern void AstcWebGL_ScheduleFsSync();
+#endif
+
+        /// <summary>
+        /// Schedules a debounced, non-overlapping Emscripten <c>FS.syncfs(false, ...)</c> flush to browser IndexedDB on WebGL builds.
+        /// Safe no-op on non-WebGL platforms and in the Unity Editor.
+        /// </summary>
+        internal static void SchedulePersistentFsSync()
+        {
+#if UNITY_WEBGL && !UNITY_EDITOR
+            try
+            {
+                AstcWebGL_ScheduleFsSync();
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[AstcDiskCache] Failed to schedule WebGL IndexedDB FS.syncfs: {ex.Message}");
+            }
+#endif
+        }
         /// <summary>
         /// Attempts to load a cached KTX v1 ASTC texture from <paramref name="cachePath"/>.
         /// Returns null if the file does not exist or is corrupted.
@@ -44,9 +68,17 @@ namespace Aperture.Astcenc.Runtime
 
             try
             {
-                byte[] bytes = await Task.Run(() => File.ReadAllBytes(cachePath), cancellationToken);
+#if UNITY_WEBGL && !UNITY_EDITOR
+                await Task.Yield();
                 cancellationToken.ThrowIfCancellationRequested();
-                return AstcKtxContainer.LoadTexture(bytes, makeNoLongerReadable, textureName);
+                if (!File.Exists(cachePath))
+                    return null;
+                byte[] bytes = File.ReadAllBytes(cachePath);
+#else
+                byte[] bytes = await Task.Run(() => File.ReadAllBytes(cachePath), cancellationToken);
+#endif
+                cancellationToken.ThrowIfCancellationRequested();
+                return await AstcKtxContainer.LoadTextureAsync(bytes, makeNoLongerReadable, textureName, fallbackToSoftwareDecompress: true, cancellationToken);
             }
             catch (OperationCanceledException)
             {
@@ -114,7 +146,17 @@ namespace Aperture.Astcenc.Runtime
                 }
             }
 
-            return AstcKtxContainer.LoadTexture(ktxBytes, options.MakeNoLongerReadable, texName);
+            return await AstcKtxContainer.SoftwareDecompressRawToTextureAsync(
+                raw,
+                width,
+                height,
+                mipCount,
+                options.BlockSize,
+                targetFormat,
+                options.MakeNoLongerReadable,
+                texName,
+                options.ThreadCount <= 0 ? 1 : options.ThreadCount,
+                cancellationToken);
         }
 
         /// <summary>
@@ -152,6 +194,43 @@ namespace Aperture.Astcenc.Runtime
             }
         }
 
+#if UNITY_WEBGL && !UNITY_EDITOR
+        private static async Task WriteFileAtomicAsync(string path, byte[] data, CancellationToken cancellationToken)
+        {
+            await Task.Yield();
+            cancellationToken.ThrowIfCancellationRequested();
+
+            string dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+
+            // Emscripten's IDBFS/MEMFS does not reliably support Win32-style File.Replace;
+            // write to a unique sibling temp file, remove any existing destination, move into place,
+            // and schedule a debounced, guard-flagged FS.syncfs(false, ...) flush to IndexedDB.
+            string tempPath = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                File.WriteAllBytes(tempPath, data);
+                if (File.Exists(path))
+                {
+                    File.Delete(path);
+                }
+                File.Move(tempPath, path);
+            }
+            catch
+            {
+                if (File.Exists(tempPath))
+                {
+                    try { File.Delete(tempPath); } catch { }
+                }
+                throw;
+            }
+
+            SchedulePersistentFsSync();
+        }
+#else
         private static Task WriteFileAtomicAsync(string path, byte[] data, CancellationToken cancellationToken)
         {
             return Task.Run(() =>
@@ -194,5 +273,6 @@ namespace Aperture.Astcenc.Runtime
                 }
             }, cancellationToken);
         }
+#endif
     }
 }

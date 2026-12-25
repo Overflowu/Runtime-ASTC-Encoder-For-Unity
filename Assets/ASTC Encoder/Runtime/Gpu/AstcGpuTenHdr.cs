@@ -41,6 +41,8 @@ namespace Aperture.Astcenc.Runtime
 
         private static bool EnsureTenHdrQueues(int blocks)
         {
+            if (!IsVulkanOrGles3Device)
+                return false;
             if (blocks <= s_TenHdrQueueCap && s_TenHdrQueueA != null && s_TenHdrQueueB != null)
                 return true;
             s_TenHdrQueueA?.Dispose();
@@ -70,6 +72,8 @@ namespace Aperture.Astcenc.Runtime
 
         private static bool EnsureTenHdrLoaded(uint qualityTier, uint mode)
         {
+            if (!IsVulkanOrGles3Device)
+                return false;
             if (!s_Hdr10LoadAttempted)
             {
                 s_Hdr10LoadAttempted = true;

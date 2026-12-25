@@ -43,6 +43,8 @@ namespace Aperture.Astcenc.Runtime
 
         private static bool EnsureSixHdrQueues(int blocks)
         {
+            if (!IsVulkanOrGles3Device)
+                return false;
             if (blocks <= s_SixHdrQueueCap && s_SixHdrQueueA != null && s_SixHdrQueueB != null)
                 return true;
             s_SixHdrQueueA?.Dispose();
@@ -72,6 +74,8 @@ namespace Aperture.Astcenc.Runtime
 
         private static bool EnsureSixHdrLoaded(uint qualityTier, uint mode)
         {
+            if (!IsVulkanOrGles3Device)
+                return false;
             if (!s_Hdr6LoadAttempted)
             {
                 s_Hdr6LoadAttempted = true;
@@ -267,6 +271,35 @@ namespace Aperture.Astcenc.Runtime
 
             cmd.ReleaseTemporaryRT(s_PropSixHdrMetaRT);
             cmd.ReleaseTemporaryRT(s_PropSixHdrErrorRT);
+            return true;
+        }
+
+        private static bool TryDispatchSixHdr(
+            Texture source,
+            int sourceMip,
+            RenderTexture destBlocks,
+            int width,
+            int height,
+            int columns,
+            int rows,
+            BlockSize blockSize,
+            uint qualityTier,
+            uint mode,
+            bool useAlphaWeight)
+        {
+            if (blockSize != AstcEnumValues.Block6x6 || (mode != k_ModeHdrRgb && mode != k_ModeHdrRgba) || width <= 0 || height <= 0)
+                return false;
+            if (!IsLoadStoreSupported(GraphicsFormat.R32_UInt) || !IsLoadStoreSupported(GraphicsFormat.R32G32B32A32_UInt))
+                return false;
+            if (!SystemInfo.supportsIndirectArgumentsBuffer || !EnsureSixHdrQueues(columns * rows))
+                return false;
+            if (!EnsureSixHdrLoaded(qualityTier, mode))
+                return false;
+
+            using var cmd = new CommandBuffer { name = "ASTC 6x6 HDR" };
+            TryRecordSixHdr(cmd, source, sourceMip, destBlocks, width, height, columns, rows,
+                blockSize, qualityTier, mode, useAlphaWeight);
+            Graphics.ExecuteCommandBuffer(cmd);
             return true;
         }
 

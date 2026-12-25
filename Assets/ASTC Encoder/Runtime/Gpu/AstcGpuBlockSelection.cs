@@ -19,7 +19,7 @@ namespace Aperture.Astcenc.Runtime
         private static bool CanSelectBlocks(GraphicsFormat sourceFormat, TextureType type, bool alphaWeight,
             BlockSize size, uint tier, int width, int height)
         {
-            if (tier == 0u || size == AstcEnumValues.Block4x4 || !UseLdrFour(sourceFormat, type, alphaWeight, size))
+            if (IsWebGpuDevice || tier == 0u || size == AstcEnumValues.Block4x4 || !UseLdrFour(sourceFormat, type, alphaWeight, size))
                 return false;
             if (!Encoder.GetBlockSize(size, out uint bx, out uint by, out _))
                 return false;

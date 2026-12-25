@@ -63,6 +63,17 @@ namespace Aperture.Astcenc.Runtime
         /// </summary>
         public bool UseUnityJobSystem;
 
+        /// <summary>
+        /// When true and the target ASTC <see cref="UnityEngine.Experimental.Rendering.GraphicsFormat"/> is not supported
+        /// for hardware sampling on the current device (e.g., desktop WebGL 2.0 / WebGPU browsers or desktop GPUs without
+        /// hardware ASTC), texture-producing APIs (<see cref="Encoder.CompressToTexture(UnityEngine.Texture, AstcCompressOptions)"/>,
+        /// <see cref="Encoder.CompressToTextureAsync(UnityEngine.Texture, AstcCompressOptions, System.Threading.CancellationToken)"/>,
+        /// <see cref="AstcCompressionQueue.EnqueueToTexture"/>, <see cref="Encoder.CompressCubemap"/>, and
+        /// <see cref="Encoder.CompressTexture2DArray"/>) first encode through the selected GPU or CPU ASTC pipeline and then
+        /// software-decompress all mip levels via the CPU/WASM backend into an uncompressed RGBA8/sRGB or RGBA16F texture.
+        /// </summary>
+        public bool FallbackToSoftwareDecompress;
+
         /// <summary>Default balanced runtime compression options (Default color, ASTC 6x6, Fast, Auto backend).</summary>
         public static AstcCompressOptions Default => new AstcCompressOptions
         {
@@ -78,6 +89,7 @@ namespace Aperture.Astcenc.Runtime
             GenerateMipmaps = false,
             MakeNoLongerReadable = true,
             UseUnityJobSystem = false,
+            FallbackToSoftwareDecompress = false,
         };
 
         /// <summary>Preset configured for tangent-space normal maps (linear GGGR encoding).</summary>
@@ -95,6 +107,7 @@ namespace Aperture.Astcenc.Runtime
             GenerateMipmaps = false,
             MakeNoLongerReadable = true,
             UseUnityJobSystem = false,
+            FallbackToSoftwareDecompress = false,
         };
 
         /// <summary>Preset configured for alpha-blended transparent textures (UI, foliage, decals).</summary>
@@ -112,6 +125,7 @@ namespace Aperture.Astcenc.Runtime
             GenerateMipmaps = false,
             MakeNoLongerReadable = true,
             UseUnityJobSystem = false,
+            FallbackToSoftwareDecompress = false,
         };
     }
 }

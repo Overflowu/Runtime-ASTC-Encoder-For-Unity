@@ -21,6 +21,8 @@ namespace Aperture.Astcenc.Runtime
         private static bool CanUseUiPaletteThorough(Texture source, TextureType type, BlockSize block, uint tier, bool alphaWeight)
         {
 #if UNITY_2022_3_OR_NEWER
+            if (!IsVulkanOrGles3Device)
+                return false;
             var api = SystemInfo.graphicsDeviceType;
             if (!(source is Texture2D) || source.width != 1024 || source.height != 1024 ||
                 source.graphicsFormat != GraphicsFormat.R8G8B8A8_SRGB || tier != 2u ||

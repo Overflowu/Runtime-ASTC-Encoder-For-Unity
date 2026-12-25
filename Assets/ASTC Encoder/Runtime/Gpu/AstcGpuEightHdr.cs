@@ -41,6 +41,8 @@ namespace Aperture.Astcenc.Runtime
 
         private static bool EnsureEightHdrQueues(int blocks)
         {
+            if (!IsVulkanOrGles3Device)
+                return false;
             if (blocks <= s_EightHdrQueueCap && s_EightHdrQueueA != null && s_EightHdrQueueB != null)
                 return true;
             s_EightHdrQueueA?.Dispose();
@@ -70,6 +72,8 @@ namespace Aperture.Astcenc.Runtime
 
         private static bool EnsureEightHdrLoaded(uint qualityTier, uint mode)
         {
+            if (!IsVulkanOrGles3Device)
+                return false;
             if (!s_Hdr8LoadAttempted)
             {
                 s_Hdr8LoadAttempted = true;
@@ -259,6 +263,35 @@ namespace Aperture.Astcenc.Runtime
 
             cmd.ReleaseTemporaryRT(s_PropEightHdrMetaRT);
             cmd.ReleaseTemporaryRT(s_PropEightHdrErrorRT);
+            return true;
+        }
+
+        private static bool TryDispatchEightHdr(
+            Texture source,
+            int sourceMip,
+            RenderTexture destBlocks,
+            int width,
+            int height,
+            int columns,
+            int rows,
+            BlockSize blockSize,
+            uint qualityTier,
+            uint mode,
+            bool useAlphaWeight)
+        {
+            if (blockSize != AstcEnumValues.Block8x8 || (mode != k_ModeHdrRgb && mode != k_ModeHdrRgba) || width <= 0 || height <= 0)
+                return false;
+            if (!IsLoadStoreSupported(GraphicsFormat.R32_UInt) || !IsLoadStoreSupported(GraphicsFormat.R32G32B32A32_UInt))
+                return false;
+            if (!SystemInfo.supportsIndirectArgumentsBuffer || !EnsureEightHdrQueues(columns * rows))
+                return false;
+            if (!EnsureEightHdrLoaded(qualityTier, mode))
+                return false;
+
+            using var cmd = new CommandBuffer { name = "ASTC 8x8 HDR" };
+            TryRecordEightHdr(cmd, source, sourceMip, destBlocks, width, height, columns, rows,
+                blockSize, qualityTier, mode, useAlphaWeight);
+            Graphics.ExecuteCommandBuffer(cmd);
             return true;
         }
 

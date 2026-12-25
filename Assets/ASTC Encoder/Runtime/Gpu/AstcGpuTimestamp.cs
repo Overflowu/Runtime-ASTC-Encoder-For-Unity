@@ -7,7 +7,7 @@ using UnityEngine.Rendering;
 namespace Aperture.Astcenc.Runtime
 {
     /// <summary>
-    /// Records one Android GPU timestamp sample on the graphics queue.
+    /// Records one mobile (Android / OpenHarmony) GPU timestamp sample on the graphics queue.
     /// Complete and read each sample before submitting another one.
     /// </summary>
     public sealed class AstcGpuTimestamp
@@ -48,9 +48,9 @@ namespace Aperture.Astcenc.Runtime
         public AstcGpuTimestamp(bool measureCopyPhase = true)
         {
             GraphicsDeviceType api = SystemInfo.graphicsDeviceType;
-            if (Application.platform != RuntimePlatform.Android || IntPtr.Size != 8 ||
+            if (!AstcPlatform.IsMobileVulkanOrGlesPlatform || IntPtr.Size != 8 ||
                 (api != GraphicsDeviceType.Vulkan && api != GraphicsDeviceType.OpenGLES3))
-                throw new PlatformNotSupportedException("ASTC GPU timestamps require Android ARM64 Vulkan or OpenGL ES.");
+                throw new PlatformNotSupportedException("ASTC GPU timestamps require Android or OpenHarmony 64-bit Vulkan or OpenGL ES.");
 
             m_Callback = AstcGpuTimestampGetCallback(out m_EventBase);
             if (m_Callback == IntPtr.Zero)

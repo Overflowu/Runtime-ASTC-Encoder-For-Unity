@@ -36,6 +36,8 @@ namespace Aperture.Astcenc.Runtime
 
         internal static HdrFastCallerStripRoute TryCreateHdrFastCallerStripRoute(Texture2D source)
         {
+            if (!IsVulkanOrGles3Device)
+                return null;
             var shader = Resources.Load<ComputeShader>("AstcHdrFastCallerStripReset");
             int kernel = FindSupportedHdrKernel(shader, "Reset");
             if (kernel < 0)

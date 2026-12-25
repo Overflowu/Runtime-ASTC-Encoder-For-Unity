@@ -77,9 +77,15 @@ uint4 RefitOrmFixedRanks(float4 pixels[16], float3 sum, uint4 incumbent)
     float3 sumW = mask ? weightSum.y : weightSum.x;
     float3 sumW2 = mask ? weightSquares.y : weightSquares.x;
     float3 determinant = 16.0 * sumW2 - sumW * sumW;
+#if defined(SHADER_API_WEBGPU)
+    float3 direction = ((16.0 * weightedPixels - sumW * sum) * 64.0) / max(determinant, 1.0);
+    float3 first = (sum - direction * (sumW / 64.0)) / 16.0;
+    float3 last = first + direction;
+#else
     precise float3 direction = ((16.0 * weightedPixels - sumW * sum) * 64.0) / max(determinant, 1.0);
     precise float3 first = (sum - direction * (sumW / 64.0)) / 16.0;
     precise float3 last = first + direction;
+#endif
     first = clamp(first, 0.0, 255.0);
     last = clamp(last, 0.0, 255.0);
     bool flip = dot(first - last, 1.0) > 0.0;

@@ -1,3 +1,4 @@
+#pragma only_renderers vulkan gles3 metal
 #pragma kernel EncodeDirectional
 #if defined(SHADER_API_VULKAN) && !defined(SHADER_API_MOBILE)
 #pragma use_dxc vulkan

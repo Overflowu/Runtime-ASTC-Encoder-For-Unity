@@ -1,6 +1,8 @@
 #pragma kernel CheckWeightQuantization
 #pragma kernel CheckGatherTaps
 
+#define BLOCK_X 6
+#define BLOCK_Y 6
 #include "../../Runtime/Gpu/Shaders/AstcGpuColor.hlsl"
 
 RWStructuredBuffer<uint> _Results;

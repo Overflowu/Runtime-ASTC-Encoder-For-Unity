@@ -46,6 +46,8 @@ namespace Aperture.Astcenc.Runtime
 
         private static bool EnsureTwelveLdrMipAtlasLoaded(uint mode, bool isSRGB, bool hasTail)
         {
+            if (!IsVulkanOrGles3Device)
+                return false;
             if (!s_Ldr12MipAtlasAttempted)
             {
                 s_Ldr12MipAtlasAttempted = true;

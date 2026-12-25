@@ -7,6 +7,7 @@ using UnityEditor.Build;
 using UnityEditor.Build.Reporting;
 using UnityEditor.Rendering;
 using UnityEngine;
+using UnityEngine.Rendering;
 
 namespace Aperture.Astcenc.Editor
 {
@@ -38,6 +39,9 @@ namespace Aperture.Astcenc.Editor
 
         private static HashSet<string> s_ActiveStripDefines;
         private static bool s_IsAcceptanceBuild;
+        private static BuildTarget s_ActiveBuildTarget;
+        private static bool s_HasActiveBuildTarget;
+        private static bool s_IsPureWebGL2Build;
         private static int s_StrippedVariantCount;
         private static int s_KeptVariantCount;
 
@@ -45,9 +49,16 @@ namespace Aperture.Astcenc.Editor
 
         public void OnPreprocessBuild(BuildReport report)
         {
+            BuildTarget target = report != null
+                ? report.summary.platform
+                : EditorUserBuildSettings.activeBuildTarget;
             BuildTargetGroup group = report != null
                 ? report.summary.platformGroup
                 : EditorUserBuildSettings.selectedBuildTargetGroup;
+
+            s_ActiveBuildTarget = target;
+            s_HasActiveBuildTarget = true;
+            s_IsPureWebGL2Build = IsPureWebGL2Build(target);
 
             string[] args = Environment.GetCommandLineArgs();
             string[] rawDefines = GetScriptingDefines(group);
@@ -55,13 +66,17 @@ namespace Aperture.Astcenc.Editor
                 Array.IndexOf(rawDefines, "ASTC_GPU_ACCEPTANCE") >= 0;
 
             s_ActiveStripDefines = GetActiveStripDefines(group);
-            if (group == BuildTargetGroup.Android)
-                AddAcceptanceBlockStripping(s_ActiveStripDefines, args);
+            bool isAcceptanceGroup = group == BuildTargetGroup.Android;
+#if TUANJIE_1_0_OR_NEWER || UNITY_OPENHARMONY
+            isAcceptanceGroup |= group == BuildTargetGroup.OpenHarmony;
+#endif
+            if (isAcceptanceGroup)
+                AddAcceptanceBlockStripping(s_ActiveStripDefines, args, group);
             s_StrippedVariantCount = 0;
             s_KeptVariantCount = 0;
         }
 
-        private static void AddAcceptanceBlockStripping(HashSet<string> defines, string[] args)
+        private static void AddAcceptanceBlockStripping(HashSet<string> defines, string[] args, BuildTargetGroup group)
         {
             if (Array.IndexOf(args, "-astcAcceptance") < 0)
                 return;
@@ -83,7 +98,7 @@ namespace Aperture.Astcenc.Editor
             if (Array.IndexOf(blockDefines, keep) < 0)
                 throw new BuildFailedException($"Unsupported acceptance ASTC block size '{block}'.");
             if (defines.Contains(keep))
-                throw new BuildFailedException($"The Android project disables the requested acceptance block size {block}.");
+                throw new BuildFailedException($"The {group} project disables the requested acceptance block size {block}.");
             foreach (string define in blockDefines)
             {
                 if (define != keep)
@@ -97,8 +112,43 @@ namespace Aperture.Astcenc.Editor
                 return;
 
             string shaderName = shader.name;
-            if (!IsManagedAstcShader(shaderName))
+            if (!IsAstcComputeShader(shaderName))
                 return;
+
+            BuildTarget activeTarget = s_HasActiveBuildTarget
+                ? s_ActiveBuildTarget
+                : EditorUserBuildSettings.activeBuildTarget;
+            bool isPureWebGL2 = s_HasActiveBuildTarget
+                ? s_IsPureWebGL2Build
+                : IsPureWebGL2Build(activeTarget);
+
+            if (isPureWebGL2)
+            {
+                s_StrippedVariantCount += data.Count;
+                data.Clear();
+                return;
+            }
+
+            if (activeTarget == BuildTarget.WebGL)
+            {
+                for (int i = data.Count - 1; i >= 0; i--)
+                {
+                    if (data[i].shaderCompilerPlatform == ShaderCompilerPlatform.GLES3x)
+                    {
+                        data.RemoveAt(i);
+                        s_StrippedVariantCount++;
+                    }
+                }
+
+                if (data.Count == 0)
+                    return;
+            }
+
+            if (!IsManagedAstcShader(shaderName))
+            {
+                s_KeptVariantCount += data.Count;
+                return;
+            }
 
             if (shaderName == "AstcStandardChainEvidence" && !s_IsAcceptanceBuild)
             {
@@ -126,13 +176,75 @@ namespace Aperture.Astcenc.Editor
                 string activeList = s_ActiveStripDefines != null && s_ActiveStripDefines.Count > 0
                     ? string.Join(", ", s_ActiveStripDefines.OrderBy(d => d, StringComparer.Ordinal))
                     : "none";
-                Debug.Log($"[ASTC Encoder] Stripped {s_StrippedVariantCount} compute shader variant(s), kept {s_KeptVariantCount} (defines: {activeList}).");
+                string modeNote = s_IsPureWebGL2Build ? ", pureWebGL2: true" : string.Empty;
+                Debug.Log($"[ASTC Encoder] Stripped {s_StrippedVariantCount} compute shader variant(s), kept {s_KeptVariantCount} (defines: {activeList}{modeNote}).");
             }
 
             s_ActiveStripDefines = null;
             s_IsAcceptanceBuild = false;
+            s_HasActiveBuildTarget = false;
+            s_IsPureWebGL2Build = false;
             s_StrippedVariantCount = 0;
             s_KeptVariantCount = 0;
+        }
+
+        /// <summary>
+        /// Returns true when <c>GraphicsDeviceType.WebGPU</c> is included in <paramref name="graphicsApis"/>
+        /// (Unity 6000.0+); always returns false on Unity 2022.3.
+        /// </summary>
+        internal static bool HasWebGpuGraphicsApi(GraphicsDeviceType[] graphicsApis)
+        {
+#if UNITY_6000_0_OR_NEWER
+            if (graphicsApis == null)
+                return false;
+
+            for (int i = 0; i < graphicsApis.Length; i++)
+            {
+                if (graphicsApis[i] == GraphicsDeviceType.WebGPU)
+                    return true;
+            }
+#endif
+            return false;
+        }
+
+        /// <summary>
+        /// Returns true when building for <see cref="BuildTarget.WebGL"/> without the WebGPU Graphics API enabled
+        /// (pure WebGL 2.0 build, including all Unity 2022.3 WebGL builds), where 100% of ASTC compute shaders must be stripped.
+        /// </summary>
+        internal static bool IsPureWebGL2Build(BuildTarget target, GraphicsDeviceType[] webglGraphicsApis)
+        {
+            if (target != BuildTarget.WebGL)
+                return false;
+
+            return !HasWebGpuGraphicsApi(webglGraphicsApis);
+        }
+
+        internal static bool IsPureWebGL2Build(BuildTarget target)
+        {
+            if (target != BuildTarget.WebGL)
+                return false;
+
+#if UNITY_6000_0_OR_NEWER
+            return !HasWebGpuGraphicsApi(PlayerSettings.GetGraphicsAPIs(BuildTarget.WebGL));
+#else
+            return true;
+#endif
+        }
+
+        /// <summary>
+        /// Determines whether a given ASTC compute shader + kernel should be stripped under the provided
+        /// Scripting Define Symbols and target build mode (stripping 100% of ASTC compute shaders on pure WebGL 2.0 builds).
+        /// </summary>
+        public static bool ShouldStrip(
+            string shaderName,
+            string kernelName,
+            ICollection<string> activeDefines,
+            bool isPureWebGL2Build)
+        {
+            if (isPureWebGL2Build)
+                return IsAstcComputeShader(shaderName);
+
+            return ShouldStrip(shaderName, kernelName, activeDefines);
         }
 
         /// <summary>
@@ -437,7 +549,11 @@ namespace Aperture.Astcenc.Editor
             return qualityDefine != null && activeDefines.Contains(qualityDefine);
         }
 
-        private static bool IsManagedAstcShader(string shaderName) =>
+        internal static bool IsAstcComputeShader(string shaderName) =>
+            shaderName is "AstcGpuBufferCopy" or "AstcGpuMipGenerator" ||
+            IsManagedAstcShader(shaderName);
+
+        internal static bool IsManagedAstcShader(string shaderName) =>
             !string.IsNullOrEmpty(shaderName) && (
                 shaderName.StartsWith(k_EncoderShaderPrefix, StringComparison.Ordinal) ||
                 shaderName is "AstcGpuHdrMipPair" or "AstcStandardChainEvidence" or "AstcNormalFastMipSuffix"

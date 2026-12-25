@@ -21,6 +21,8 @@ namespace Aperture.Astcenc.Runtime
             int terminalStart, AstcGlesMipTailTransfer tail, ComputeShader encoder, int encoderKernel,
             uint mode, uint qualityTier)
         {
+            if (!IsVulkanOrGles3Device)
+                return false;
             if (!s_NormalFusedLoadsAttempted)
             {
                 s_NormalFusedLoadsAttempted = true;

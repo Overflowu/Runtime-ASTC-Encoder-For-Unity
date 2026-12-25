@@ -1,3 +1,4 @@
+#pragma only_renderers vulkan gles3
 #pragma kernel SixMipEncode1To4_Rgba_Srgb   F6_MIP_ENC_BIG=1 ASTC6_RGBA=1 ASTC6_SRGB=1
 #pragma kernel SixMipEncode1To4_Rgba_Lin    F6_MIP_ENC_BIG=1 ASTC6_RGBA=1
 #pragma kernel SixMipEncode1To4_Rgba_Srgb_Tail F6_MIP_ENC_BIG=1 ASTC6_RGBA=1 ASTC6_SRGB=1 SIX_MIP_TAIL=1

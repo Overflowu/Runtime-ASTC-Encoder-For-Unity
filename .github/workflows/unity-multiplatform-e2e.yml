@@ -31,7 +31,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository (with Git LFS & submodules)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           lfs: true
           submodules: true
@@ -45,7 +45,7 @@ jobs:
         run: ./.github/scripts/verify-native-plugins.sh
 
       - name: Upload Linux native plugin artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: linux-astcenc-plugin
           path: |
@@ -85,18 +85,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository (with Git LFS)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           lfs: true
 
       - name: Download Linux native plugin
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: linux-astcenc-plugin
           path: Assets/ASTC Encoder/Plugins
 
       - name: Cache Unity Library
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: Library
           key: Library-tests-${{ env.UNITY_VERSION }}-${{ hashFiles('Assets/**', 'Packages/**', 'ProjectSettings/**') }}
@@ -119,7 +119,7 @@ jobs:
           githubToken: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Upload Unity test results
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         if: always()
         with:
           name: unity-test-results
@@ -145,20 +145,22 @@ jobs:
             customParameters: "-scriptingBackend IL2CPP -enableE2ESmoke"
           - targetPlatform: iOS
             customParameters: "-scriptingBackend IL2CPP -enableE2ESmoke"
+          - targetPlatform: WebGL
+            customParameters: "-scriptingBackend IL2CPP -webGraphicsApi WebGL2 -webCompression None -wasmSimd true -enableE2ESmoke"
     steps:
       - name: Checkout repository (with Git LFS)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           lfs: true
 
       - name: Download Linux native plugin
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: linux-astcenc-plugin
           path: Assets/ASTC Encoder/Plugins
 
       - name: Cache Unity Library
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: Library
           key: Library-${{ matrix.targetPlatform }}-${{ env.UNITY_VERSION }}-${{ hashFiles('Assets/**', 'Packages/**', 'ProjectSettings/**') }}
@@ -183,7 +185,7 @@ jobs:
           customParameters: ${{ matrix.customParameters }}
 
       - name: Upload ${{ matrix.targetPlatform }} build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: build-${{ matrix.targetPlatform }}
           path: build/${{ matrix.targetPlatform }}
@@ -195,7 +197,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download Linux64 build
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: build-StandaloneLinux64
           path: build/StandaloneLinux64
@@ -231,7 +233,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Download Windows64 build
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: build-StandaloneWindows64
           path: build/StandaloneWindows64
@@ -265,7 +267,7 @@ jobs:
     runs-on: macos-latest
     steps:
       - name: Download macOS build
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: build-StandaloneOSX
           path: build/StandaloneOSX
@@ -303,7 +305,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download Android APK
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: build-Android
           path: build/Android
@@ -330,10 +332,12 @@ jobs:
           #!/usr/bin/env bash
           set -euo pipefail
           adb shell getprop ro.product.cpu.abilist
+          adb shell wm dismiss-keyguard || true
+          adb shell input keyevent 82 || true
           adb logcat -c
           adb install -r "${APK_PATH}"
-          adb shell am start -n com.DefaultCompany.ASTCEncoder/com.unity3d.player.UnityPlayerActivity
-          for i in $(seq 1 45); do
+          adb shell am start -W -S -n com.DefaultCompany.ASTCEncoder/com.unity3d.player.UnityPlayerActivity
+          for i in $(seq 1 60); do
             LOGS="$(adb logcat -d -s Unity:V)"
             if grep -q "ASTC_E2E_PASSED" <<< "${LOGS}"; then
               echo "${LOGS}"
@@ -348,7 +352,13 @@ jobs:
             sleep 2
           done
           echo "ERROR: Timed out waiting for ASTC_E2E_PASSED in adb logcat." >&2
-          adb logcat -d -s Unity:V
+          echo "=== Unity logcat ===" >&2
+          adb logcat -d -s Unity:V || true
+          echo "=== Crash / Runtime / ActivityManager logcat ===" >&2
+          adb logcat -d -s AndroidRuntime:E DEBUG:F libc:E linker:E crash_dump64:E ActivityManager:W | tail -n 120 || true
+          echo "=== Process & Top Activity ===" >&2
+          adb shell pidof com.DefaultCompany.ASTCEncoder || true
+          adb shell dumpsys activity top | head -n 40 || true
           exit 1
           EOF
           chmod +x /tmp/run-android-e2e.sh
@@ -369,7 +379,7 @@ jobs:
     runs-on: macos-latest
     steps:
       - name: Download iOS Xcode project
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: build-iOS
           path: build/iOS
@@ -393,3 +403,38 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             build
+
+  e2e-webgl:
+    name: E2E Player (WebGL 2.0 Headless Chromium)
+    needs: build-players
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout E2E runner script
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            .github/scripts/run-web-e2e.mjs
+
+      - name: Download WebGL build
+        uses: actions/download-artifact@v8
+        with:
+          name: build-WebGL
+          path: build/WebGL
+
+      - name: Setup Node.js & Playwright Chromium
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+
+      - name: Install Playwright & run headless WebGL 2.0 E2E smoke test
+        run: |
+          npm init -y > /dev/null
+          npm install --no-save playwright@1.49.1
+          npx playwright install --with-deps chromium
+          WEB_DIR="$(dirname "$(find build/WebGL -maxdepth 3 -name 'index.html' | head -n 1)")"
+          if [[ -z "${WEB_DIR}" || ! -f "${WEB_DIR}/index.html" ]]; then
+            echo "ERROR: WebGL build index.html not found." >&2
+            find build/WebGL -maxdepth 3
+            exit 1
+          fi
+          node .github/scripts/run-web-e2e.mjs --build-dir "${WEB_DIR}" --api webgl2 --timeout 180000

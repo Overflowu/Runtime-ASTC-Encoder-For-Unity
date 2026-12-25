@@ -235,6 +235,8 @@ namespace Aperture.Astcenc.Runtime
             AstcGpuBackend.HdrArguments batchHdrArguments = null;
             AstcGpuBackend.HdrArguments batchLdrTierArguments = null;
             AstcGpuBackend.HdrArguments batchHdrFastArguments = null;
+            AstcWebGLGpuBackend.BatchScope webglBatchScope = default;
+            bool hasWebGLBatch = false;
 #if ASTC_GPU_ACCEPTANCE
             bool ownedHdrFastQueue = !DisableOwnedHdrFastQueueForProbe;
 #else
@@ -244,6 +246,12 @@ namespace Aperture.Astcenc.Runtime
             try
             {
                 bool tiled = TryScheduleStrip(timestamp, out submittedDirectBatch);
+                if (!tiled && AstcWebGLGpuBackend.IsActivePlatform &&
+                    (m_GpuQueues[0].Count + m_GpuQueues[1].Count + m_GpuQueues[2].Count) > 0)
+                {
+                    webglBatchScope = AstcWebGLGpuBackend.BeginBatchScope();
+                    hasWebGLBatch = true;
+                }
                 while (!tiled && TryPeekHighestPriority(m_GpuQueues, out PendingJob nextGpu))
                 {
                     if (nextGpu.CancellationToken.IsCancellationRequested)
@@ -264,6 +272,7 @@ namespace Aperture.Astcenc.Runtime
 
                     if (nextGpu.OutputTexture
                         && nextGpu.Source != null
+                        && !AstcWebGLGpuBackend.IsActivePlatform
                         && AstcGpuBackend.CanUseDirectCompress(
                             nextGpu.Source,
                             nextGpu.Options.TextureType,
@@ -281,7 +290,12 @@ namespace Aperture.Astcenc.Runtime
                         TextureCreationFlags flags = TextureCreationFlags.None;
 #endif
                         if (mipCount > 1)
+                        {
                             flags |= TextureCreationFlags.MipChain;
+#if UNITY_2022_2_OR_NEWER
+                            flags |= TextureCreationFlags.IgnoreMipmapLimit;
+#endif
+                        }
 
                         var dst = new Texture2D(nextGpu.Source.width, nextGpu.Source.height, astcFormat, mipCount, flags);
                         AstcGpuBackend.HdrArguments arguments = null;
@@ -407,6 +421,10 @@ namespace Aperture.Astcenc.Runtime
             }
             finally
             {
+                if (hasWebGLBatch)
+                {
+                    webglBatchScope.Dispose();
+                }
                 if (batchGlesTails != null)
                 {
                     for (int i = 0; i < batchGlesTails.Count; i++)
@@ -490,7 +508,7 @@ namespace Aperture.Astcenc.Runtime
         private void EnqueueJob(PendingJob job)
         {
             bool useGpu = job.Options.Backend == EncodeBackend.Gpu ||
-                          (job.Options.Backend == EncodeBackend.Auto && Encoder.IsGpuSupported);
+                          (job.Options.Backend == EncodeBackend.Auto && Encoder.IsSupport(job.Source, EncodeBackend.Gpu));
             int bucket = ClampPriority(job.Priority);
             if (useGpu)
                 m_GpuQueues[bucket].Enqueue(job);
@@ -583,15 +601,35 @@ namespace Aperture.Astcenc.Runtime
 
                 using (raw)
                 {
+                    int mipCount = AstcKtxContainer.InferMipCount(raw.Length, width, height, job.Options.BlockSize);
                     GraphicsFormat targetFormat = Encoder.GetTargetAstcFormat(srcFormat, job.Options.BlockSize, job.Options.TextureType);
                     if (!Encoder.CanCreateAstcTexture(targetFormat))
                     {
+                        if (job.Options.FallbackToSoftwareDecompress)
+                        {
+                            Texture2D fallbackDst = await AstcKtxContainer.SoftwareDecompressRawToTextureAsync(
+                                raw,
+                                width,
+                                height,
+                                mipCount,
+                                job.Options.BlockSize,
+                                targetFormat,
+                                job.Options.MakeNoLongerReadable,
+                                texName,
+                                job.Options.ThreadCount <= 0 ? 1 : job.Options.ThreadCount,
+                                job.CancellationToken);
+                            if (!job.TextureTcs.TrySetResult(fallbackDst) && fallbackDst != null)
+                            {
+                                UnityEngine.Object.DestroyImmediate(fallbackDst);
+                            }
+                            return;
+                        }
+
                         Debug.LogError($"ASTC texture format '{targetFormat}' is not supported on this device. Use EnqueueToRaw instead.");
                         job.TextureTcs.TrySetResult(null);
                         return;
                     }
 
-                    int mipCount = AstcKtxContainer.InferMipCount(raw.Length, width, height, job.Options.BlockSize);
                     TextureCreationFlags flags = mipCount > 1 ? TextureCreationFlags.MipChain : TextureCreationFlags.None;
                     var dst = new Texture2D(width, height, targetFormat, mipCount, flags);
                     try

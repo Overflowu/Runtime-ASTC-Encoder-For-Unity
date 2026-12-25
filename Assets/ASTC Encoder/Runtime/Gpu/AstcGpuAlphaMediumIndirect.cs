@@ -173,7 +173,7 @@ namespace Aperture.Astcenc.Runtime
         private static AlphaMediumIndirectKernels GetAlphaMediumIndirectKernels(uint tier)
         {
 #if UNITY_2022_3_OR_NEWER
-            if (tier != 1u || Application.platform != RuntimePlatform.Android ||
+            if (tier != 1u || !AstcPlatform.IsMobileVulkanOrGlesPlatform ||
                 SystemInfo.graphicsDeviceType != GraphicsDeviceType.OpenGLES3 ||
                 !SystemInfo.supportsIndirectArgumentsBuffer)
                 return null;
@@ -219,7 +219,7 @@ namespace Aperture.Astcenc.Runtime
         private static AlphaMediumIndirectKernels GetAlphaThoroughIndirectKernels()
         {
 #if UNITY_2022_3_OR_NEWER
-            if (Application.platform != RuntimePlatform.Android ||
+            if (!AstcPlatform.IsMobileVulkanOrGlesPlatform ||
                 SystemInfo.graphicsDeviceType != GraphicsDeviceType.OpenGLES3 ||
                 !SystemInfo.supportsIndirectArgumentsBuffer)
                 return null;

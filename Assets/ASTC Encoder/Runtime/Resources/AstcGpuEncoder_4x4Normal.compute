@@ -103,7 +103,12 @@ uint2 AstcNormalWeightBytes(uint2 ranks, bool q6)
         return ranks << 4u;
     uint2 reflected = min(ranks, 5u - ranks);
     uint2 weights = (reflected * 50u) >> 2u;
+#if defined(SHADER_API_WEBGPU)
+    return uint2((ranks.x == reflected.x) ? weights.x : (64u - weights.x),
+                 (ranks.y == reflected.y) ? weights.y : (64u - weights.y));
+#else
     return (ranks == reflected) ? weights : 64u - weights;
+#endif
 }
 
 uint2 AstcNormalDecode(uint2 lo, uint2 hi, uint2 ranks, bool q6)
@@ -294,12 +299,23 @@ uint2 AstcNormalQ20Quantize(float2 weight, out uint2 decoded)
     float2 folded = min(target, 64.0 - target);
     // The generic estimate favors the outside endpoint on every midpoint tie.
     bool2 high = folded > 14.5;
+#if defined(SHADER_API_WEBGPU)
+    bool2 pair = folded > float2(high.x ? 21.0 : 4.5, high.y ? 21.0 : 4.5);
+    float2 first = float2(high.x ? (pair.x ? 24.5 : 17.5) : (pair.x ? 7.5 : 1.5),
+                          high.y ? (pair.y ? 24.5 : 17.5) : (pair.y ? 7.5 : 1.5));
+    float2 second = float2(high.x ? (pair.x ? 27.5 : 32.0) : (pair.x ? 11.0 : 32.0),
+                           high.y ? (pair.y ? 27.5 : 32.0) : (pair.y ? 11.0 : 32.0));
+    uint2 rank = uint2(high) * 5u + uint2(pair) * 2u + uint2(folded > first) + uint2(folded > second);
+    uint2 uq = 3u * rank + uint2(rank >= 4u) + uint2(rank >= 7u);
+    decoded = uint2(upper.x ? (64u - uq.x) : uq.x, upper.y ? (64u - uq.y) : uq.y);
+#else
     bool2 pair = folded > (high ? 21.0 : 4.5);
     float2 first = high ? (pair ? 24.5 : 17.5) : (pair ? 7.5 : 1.5);
     float2 second = high ? (pair ? 27.5 : 32.0) : (pair ? 11.0 : 32.0);
     uint2 rank = uint2(high) * 5u + uint2(pair) * 2u + uint2(folded > first) + uint2(folded > second);
     uint2 uq = 3u * rank + uint2(rank >= 4u) + uint2(rank >= 7u);
     decoded = upper ? 64u - uq : uq;
+#endif
     return ((rank << 2u) - 18u * uint2(rank >= 5u)) | uint2(upper);
 }
 
@@ -468,8 +484,15 @@ uint4 AstcNormal3x3(float2 pixels[16], float2 grid[9], uint2 extent, float2 low,
         total += AstcNormalSquaredError((uint2)pixels[n], original);
         fitTotal += AstcNormalSquaredError((uint2)pixels[n], fitted);
     }
+#if defined(SHADER_API_WEBGPU)
+    codesLo = uint2((fitTotal.x < total.x) ? fitCodesLo.x : codesLo.x,
+                    (fitTotal.y < total.y) ? fitCodesLo.y : codesLo.y);
+    codesHi = uint2((fitTotal.x < total.x) ? fitCodesHi.x : codesHi.x,
+                    (fitTotal.y < total.y) ? fitCodesHi.y : codesHi.y);
+#else
     codesLo = (fitTotal < total) ? fitCodesLo : codesLo;
     codesHi = (fitTotal < total) ? fitCodesHi : codesHi;
+#endif
     total = min(total, fitTotal);
 
 #if defined(ASTC_NORMAL_STATIC_SPARSE)
@@ -663,7 +686,13 @@ void AstcEncodeNormal4x4(uint2 block)
         {
             bool hasIntermediate = false;
             [unroll] for (uint j = 0u; j < 16u; ++j)
+#if defined(SHADER_API_WEBGPU)
+                hasIntermediate = hasIntermediate
+                    || ((pixels[j].x > low.x) && (pixels[j].x < high.x))
+                    || ((pixels[j].y > low.y) && (pixels[j].y < high.y));
+#else
                 hasIntermediate = hasIntermediate || any((pixels[j] > low) && (pixels[j] < high));
+#endif
             useQ6 = hasIntermediate;
         }
         uint2 denseError;
@@ -701,7 +730,13 @@ void AstcEncodeNormal4x4(uint2 block)
     {
         bool hasIntermediate = false;
         [unroll] for (uint j = 0u; j < 16u; ++j)
+#if defined(SHADER_API_WEBGPU)
+            hasIntermediate = hasIntermediate
+                || ((pixels[j].x > low.x) && (pixels[j].x < high.x))
+                || ((pixels[j].y > low.y) && (pixels[j].y < high.y));
+#else
             hasIntermediate = hasIntermediate || any((pixels[j] > low) && (pixels[j] < high));
+#endif
         useQ6 = hasIntermediate;
     }
 #endif

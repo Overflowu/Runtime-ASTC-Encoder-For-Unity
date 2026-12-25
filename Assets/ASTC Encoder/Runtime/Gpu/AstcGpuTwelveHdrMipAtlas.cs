@@ -46,6 +46,8 @@ namespace Aperture.Astcenc.Runtime
 
         private static bool EnsureTwelveHdrMipAtlasLoaded(bool hasTail)
         {
+            if (!IsVulkanOrGles3Device)
+                return false;
             if (!s_Hdr12MipAtlasAttempted)
             {
                 s_Hdr12MipAtlasAttempted = true;

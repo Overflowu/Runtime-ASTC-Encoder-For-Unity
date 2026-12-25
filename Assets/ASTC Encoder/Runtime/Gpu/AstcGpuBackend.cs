@@ -167,12 +167,76 @@ namespace Aperture.Astcenc.Runtime
         private static readonly int s_PropTempMipA = Shader.PropertyToID("_AstcTempMipA");
         private static readonly int s_PropTempMipB = Shader.PropertyToID("_AstcTempMipB");
 
+        /// <summary>
+        /// True when the active Unity graphics device is WebGPU (Unity 6000.0+).
+        /// Always returns <c>false</c> on Unity 2022.3 where <c>GraphicsDeviceType.WebGPU</c> does not exist.
+        /// </summary>
+        internal static bool IsWebGpuDevice
+        {
+            get
+            {
+#if UNITY_6000_0_OR_NEWER
+                return SystemInfo.graphicsDeviceType == GraphicsDeviceType.WebGPU;
+#else
+                return false;
+#endif
+            }
+        }
+
+        /// <summary>
+        /// True when synchronous blocking GPU ASTC compression is supported on the active graphics device.
+        /// WebGPU runs inside the browser's single-threaded event loop where blocking GPU readbacks
+        /// (<c>WaitForCompletion</c> / <c>ComputeBuffer.GetData</c>) deadlock or throw, so synchronous GPU calls
+        /// are unsupported on WebGPU (<c>EncodeBackend.Auto</c> routes synchronous calls to WASM CPU instead).
+        /// </summary>
+        internal static bool SupportsSyncEncode => IsSupported && !IsWebGpuDevice;
+
+        internal static bool IsVulkanOrGles3Device
+        {
+            get
+            {
+                if (IsWebGpuDevice)
+                    return false;
+                GraphicsDeviceType api = SystemInfo.graphicsDeviceType;
+                return api == GraphicsDeviceType.Vulkan || api == GraphicsDeviceType.OpenGLES3;
+            }
+        }
+
+        internal static bool IsAndroidMobileGpu =>
+            Application.platform == RuntimePlatform.Android && IsVulkanOrGles3Device;
+
         private static bool IsLoadStoreSupported(GraphicsFormat format)
         {
 #if UNITY_2023_2_OR_NEWER
             return SystemInfo.IsFormatSupported(format, GraphicsFormatUsage.LoadStore);
 #else
             return SystemInfo.IsFormatSupported(format, FormatUsage.LoadStore);
+#endif
+        }
+
+        private static bool IsWriteOnlyStorageSupported(GraphicsFormat format)
+        {
+            if (IsLoadStoreSupported(format))
+                return true;
+
+            // W3C WebGPU core mandates write-only storage texture binding support for
+            // rgba8unorm, rgba16float, and rgba32uint even when Unity's read-write LoadStore query reports false.
+            if (IsWebGpuDevice)
+            {
+                return format == GraphicsFormat.R32G32B32A32_UInt
+                    || format == GraphicsFormat.R16G16B16A16_SFloat
+                    || format == GraphicsFormat.R8G8B8A8_UNorm;
+            }
+
+            return false;
+        }
+
+        private static bool IsRenderSupported(GraphicsFormat format)
+        {
+#if UNITY_2023_2_OR_NEWER
+            return SystemInfo.IsFormatSupported(format, GraphicsFormatUsage.Render);
+#else
+            return SystemInfo.IsFormatSupported(format, FormatUsage.Render);
 #endif
         }
 
@@ -185,6 +249,21 @@ namespace Aperture.Astcenc.Runtime
 #endif
         }
 
+        private static void EnsureSourceCreated(Texture source)
+        {
+            if (source is RenderTexture rt && !rt.IsCreated())
+                rt.Create();
+        }
+
+        private static InvalidOperationException CreateWebGpuSyncNotSupportedException(string apiName)
+        {
+            return new InvalidOperationException(
+                $"Synchronous GPU ASTC compression ({apiName}) is not supported on WebGPU because blocking GPU readbacks " +
+                "(WaitForCompletion / ComputeBuffer.GetData) deadlock or throw on the browser single-threaded event loop. " +
+                "Use the *Async APIs (e.g. CompressToTextureAsync / CompressTextureAsync / EncodeToASTCAsync), AstcCompressionQueue, " +
+                "or EncodeBackend.Auto (which falls back to WASM CPU for synchronous calls).");
+        }
+
         internal static bool IsSupported
         {
             get
@@ -192,7 +271,7 @@ namespace Aperture.Astcenc.Runtime
                 if (!SystemInfo.supportsComputeShaders)
                     return false;
 
-                if (!IsLoadStoreSupported(GraphicsFormat.R32G32B32A32_UInt))
+                if (!IsWriteOnlyStorageSupported(GraphicsFormat.R32G32B32A32_UInt))
                     return false;
 
                 return EnsureCopyShaderLoaded();
@@ -271,7 +350,8 @@ namespace Aperture.Astcenc.Runtime
 
         internal static bool SupportsDirectCopy(BlockSize blockSize, bool srgb, bool isHdr)
         {
-            if (!IsSupported)
+            // W3C WebGPU copyTextureToTexture forbids cross-format rgba32uint -> astc-* copies.
+            if (!IsSupported || IsWebGpuDevice)
                 return false;
 
             if ((SystemInfo.copyTextureSupport & CopyTextureSupport.RTToTexture) == 0)
@@ -283,7 +363,7 @@ namespace Aperture.Astcenc.Runtime
 
         internal static bool CanUseDirectCopy(int width, int height, int mipCount, BlockSize blockSize, GraphicsFormat astcFormat)
         {
-            if (width <= 0 || height <= 0 || mipCount <= 0)
+            if (IsWebGpuDevice || width <= 0 || height <= 0 || mipCount <= 0)
                 return false;
 
             if ((SystemInfo.copyTextureSupport & CopyTextureSupport.RTToTexture) == 0)
@@ -310,8 +390,8 @@ namespace Aperture.Astcenc.Runtime
             return true;
         }
 
-        // Android's region copy checks the rounded ASTC block extent against the logical mip size.
-        private static bool RequiresAlignedDirectCopy => Application.platform == RuntimePlatform.Android;
+        // Mobile Vulkan/GLES region copies check the rounded ASTC block extent against the logical mip size.
+        private static bool RequiresAlignedDirectCopy => AstcPlatform.IsMobileVulkanOrGlesPlatform;
 
         // Vulkan's whole-subresource copy accepts non-block-aligned extents for all ASTC mip dimensions.
         private static bool CanCopyAndroidMipTail(int width, int height, BlockSize blockSize) =>
@@ -319,6 +399,9 @@ namespace Aperture.Astcenc.Runtime
 
         private static bool CanUseGlesEdgeTransfer(int width, int height, int mipCount, BlockSize blockSize, GraphicsFormat format)
         {
+            if (IsWebGpuDevice)
+                return false;
+
             return width > 0 && height > 0 && mipCount > 0 &&
                 (SystemInfo.copyTextureSupport & CopyTextureSupport.RTToTexture) != 0 &&
                 IsSampleSupported(format) &&
@@ -531,10 +614,10 @@ namespace Aperture.Astcenc.Runtime
                     }
 
                     s_SpecializedFourShaders[variant] = shader;
-                    s_SpecializedFourKernels[variant, 0] = AstcStripConfig.IsFastQualityEnabled ? shader.FindKernel("EncodeFast") : -1;
-                    s_SpecializedFourKernels[variant, 1] = AstcStripConfig.IsMediumQualityEnabled ? shader.FindKernel("EncodeMed") : -1;
-                    s_SpecializedFourKernels[variant, 2] = AstcStripConfig.IsFullQualityEnabled ? shader.FindKernel("EncodeFull") : -1;
-                    if (useNormalFour && Application.platform == RuntimePlatform.Android &&
+                    s_SpecializedFourKernels[variant, 0] = AstcStripConfig.IsFastQualityEnabled ? FindSupportedHdrKernel(shader, "EncodeFast") : -1;
+                    s_SpecializedFourKernels[variant, 1] = AstcStripConfig.IsMediumQualityEnabled ? FindSupportedHdrKernel(shader, "EncodeMed") : -1;
+                    s_SpecializedFourKernels[variant, 2] = AstcStripConfig.IsFullQualityEnabled ? FindSupportedHdrKernel(shader, "EncodeFull") : -1;
+                    if (useNormalFour && AstcPlatform.IsMobileVulkanOrGlesPlatform &&
                         (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Vulkan ||
                          SystemInfo.graphicsDeviceType == GraphicsDeviceType.OpenGLES3))
                     {
@@ -574,7 +657,7 @@ namespace Aperture.Astcenc.Runtime
                         s_VulkanSrgbFastFourKernel = FindSupportedHdrKernel(shader, "EncodeFastSrgb");
                     }
                     if (!useNormalFour && AstcStripConfig.IsFastQualityEnabled &&
-                        Application.platform == RuntimePlatform.Android &&
+                        AstcPlatform.IsMobileVulkanOrGlesPlatform &&
                         (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Vulkan ||
                          SystemInfo.graphicsDeviceType == GraphicsDeviceType.OpenGLES3))
                     {
@@ -589,7 +672,9 @@ namespace Aperture.Astcenc.Runtime
                     if (specializedFast >= 0)
                         kernel = specializedFast;
                 }
-                return kernel >= 0;
+                if (kernel >= 0)
+                    return true;
+                shader = null;
             }
 
             ComputeShader[] shaders = isHdr ? s_HdrShaders : s_LdrShaders;
@@ -629,10 +714,19 @@ namespace Aperture.Astcenc.Runtime
         private static readonly int[] s_LdrFastLargeKernels = { -1, -1, -1, -1, -1, -1 };
         private static readonly bool[] s_LdrFastLargeAttempted = new bool[6];
 
+        private static bool IsMaleoonVulkan =>
+            SystemInfo.graphicsDeviceType == GraphicsDeviceType.Vulkan &&
+            SystemInfo.graphicsDeviceName != null &&
+            SystemInfo.graphicsDeviceName.IndexOf("Maleoon", StringComparison.OrdinalIgnoreCase) >= 0;
+
         private static bool TryGetLdrFastLarge(int slot, out ComputeShader shader, out int kernel)
         {
             shader = null;
             kernel = -1;
+            // Huawei Maleoon Vulkan driver triggers a GPU queue reset (device lost) when executing
+            // AstcGpuEncoder_Trial12packed; fall back to the universal AstcGpuEncoder_12x12 Fast kernel.
+            if (slot == 5 && IsMaleoonVulkan)
+                return false;
             if (!s_LdrFastLargeAttempted[slot])
             {
                 s_LdrFastLargeAttempted[slot] = true;
@@ -647,10 +741,11 @@ namespace Aperture.Astcenc.Runtime
                     default: return false;
                 }
                 var loaded = Resources.Load<ComputeShader>(resource);
-                if (loaded != null && loaded.HasKernel(entry))
+                int found = FindSupportedHdrKernel(loaded, entry);
+                if (found >= 0)
                 {
                     s_LdrFastLarge[slot] = loaded;
-                    s_LdrFastLargeKernels[slot] = loaded.FindKernel(entry);
+                    s_LdrFastLargeKernels[slot] = found;
                 }
             }
             shader = s_LdrFastLarge[slot];
@@ -852,7 +947,7 @@ namespace Aperture.Astcenc.Runtime
                         shader.SetTexture(kernel, s_PropDestTex, rt);
                         shader.Dispatch(kernel, 1, 1, 1);
                         if (!isHdr && blockSize == AstcEnumValues.Block4x4 && TryGetEncoderShader(slot, false, tier,
-                                out var ldrFour, out int ldrKernel, useLdrFour: true))
+                                out var ldrFour, out int ldrKernel, useLdrFour: true) && ldrFour != shader)
                         {
                             SetCommonUniforms(ldrFour, 4, 4, 0, 1, 1, mode, false, false, tier);
                             ldrFour.SetTexture(ldrKernel, s_PropSourceTex, dummySrc);
@@ -860,7 +955,7 @@ namespace Aperture.Astcenc.Runtime
                             ldrFour.Dispatch(ldrKernel, 1, 1, 1);
                         }
                         if (!isHdr && blockSize == AstcEnumValues.Block4x4 && TryGetEncoderShader(slot, false, tier,
-                                out var normalFour, out int normalKernel, useNormalFour: true))
+                                out var normalFour, out int normalKernel, useNormalFour: true) && normalFour != shader)
                         {
                             SetCommonUniforms(normalFour, 4, 4, 0, 1, 1, k_ModeLdrNormal, false, false, tier);
                             normalFour.SetTexture(normalKernel, s_PropSourceTex, dummySrc);
@@ -957,7 +1052,7 @@ namespace Aperture.Astcenc.Runtime
 
             s_MipKernelColor = s_MipShader.FindKernel("DownsampleColor");
             s_MipKernelNormal = s_MipShader.FindKernel("DownsampleNormal");
-            if (Application.platform == RuntimePlatform.Android &&
+            if (AstcPlatform.IsMobileVulkanOrGlesPlatform &&
                 (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Vulkan ||
                  SystemInfo.graphicsDeviceType == GraphicsDeviceType.OpenGLES3))
                 s_MipKernelNormal2x2 = FindSupportedHdrKernel(s_MipShader, "DownsampleNormal2x2");
@@ -1014,7 +1109,7 @@ namespace Aperture.Astcenc.Runtime
             if (generateMipmaps && srcMips <= 1 && (source.width > 1 || source.height > 1) && EnsureMipShaderLoaded())
             {
                 bool isHdrSrc = IsFloatingPointFormat(source.graphicsFormat);
-                if (!isHdrSrc || IsLoadStoreSupported(GraphicsFormat.R16G16B16A16_SFloat))
+                if (!isHdrSrc || IsWriteOnlyStorageSupported(GraphicsFormat.R16G16B16A16_SFloat))
                 {
                     willGenerateMips = true;
                     return CalculateFullMipCount(source.width, source.height);
@@ -1026,7 +1121,7 @@ namespace Aperture.Astcenc.Runtime
 
         private static RenderTextureDescriptor CreateMipRTDescriptor(int width, int height, bool useFloat16)
         {
-            GraphicsFormat fmt = useFloat16 && IsLoadStoreSupported(GraphicsFormat.R16G16B16A16_SFloat)
+            GraphicsFormat fmt = useFloat16 && IsWriteOnlyStorageSupported(GraphicsFormat.R16G16B16A16_SFloat)
                 ? GraphicsFormat.R16G16B16A16_SFloat
                 : GraphicsFormat.R8G8B8A8_UNorm;
 
@@ -1380,22 +1475,63 @@ namespace Aperture.Astcenc.Runtime
             out int totalBytes,
             out uint bufferGeneration)
         {
+            return DispatchSlicesToBuffer(
+                source,
+                sliceCount: 1,
+                textureType,
+                blockSize,
+                quality,
+                mipCount,
+                useAlphaWeight,
+                generateMipmaps,
+                out totalBytes,
+                out bufferGeneration);
+        }
+
+        private static ComputeBuffer DispatchSlicesToBuffer(
+            Texture source,
+            int sliceCount,
+            TextureType textureType,
+            BlockSize blockSize,
+            CompressQuality quality,
+            int mipCount,
+            bool useAlphaWeight,
+            bool generateMipmaps,
+            out int totalBytes,
+            out uint bufferGeneration)
+        {
             totalBytes = 0;
             bufferGeneration = s_BufferPoolGeneration;
-            if (!IsSupported || !IsInputSupported(source))
+            bool allowSliced = sliceCount > 1;
+            if (!IsSupported || sliceCount <= 0 || !(allowSliced ? IsSliceableInputSupported(source) : IsInputSupported(source)))
                 return null;
+
+            EnsureSourceCreated(source);
 
             int slot = BlockSizeToSlot(blockSize);
             if (slot < 0 || !Encoder.GetBlockSize(blockSize, out uint bx, out uint by, out _))
                 return null;
 
-            int totalBlocks = CalculateTotalBlocks(source.width, source.height, mipCount, bx, by);
-            if (totalBlocks <= 0 || totalBlocks > int.MaxValue / k_BytesPerBlock)
+            int blocksPerSlice = CalculateTotalBlocks(source.width, source.height, mipCount, bx, by);
+            long totalBlocksLong = (long)blocksPerSlice * sliceCount;
+            if (blocksPerSlice <= 0 || totalBlocksLong <= 0 || totalBlocksLong > int.MaxValue / k_BytesPerBlock)
                 return null;
+            int totalBlocks = (int)totalBlocksLong;
 
             uint mode = ResolveShaderMode(source.graphicsFormat, textureType, out bool isSRGB, out bool isHdr);
             if (!AstcStripConfig.ValidateEncodingArgsWithLog(blockSize, quality, isHdr))
                 return null;
+
+            bool canGpuExtractSlice = !allowSliced ||
+                (((SystemInfo.copyTextureSupport & CopyTextureSupport.TextureToRT) != 0) &&
+                 IsRenderSupported(source.graphicsFormat));
+            bool canCpuExtractSlice = allowSliced &&
+                ((source is Cubemap cube && cube.isReadable) || (source is Texture2DArray arr && arr.isReadable));
+            if (allowSliced && !canGpuExtractSlice && !canCpuExtractSlice)
+            {
+                Debug.LogError($"GPU ASTC sliced buffer compression for '{source.graphicsFormat}' requires CopyTextureSupport.TextureToRT with a renderable format or isReadable == true.");
+                return null;
+            }
 
             uint qualityTier = MapQualityTier(quality);
             if (!TryGetEncoderShader(slot, isHdr, qualityTier, out ComputeShader shader, out int kernel,
@@ -1411,115 +1547,213 @@ namespace Aperture.Astcenc.Runtime
             RenderTexture prevMipRT = null;
             RenderTexture currMipRT = null;
             RenderTexture blockRT = null;
+            RenderTexture sliceRT = null;
+            Texture2D sliceCpuTex = null;
             try
             {
                 int blockOffset = 0;
-                for (int mip = 0; mip < mipCount; mip++)
+                for (int slice = 0; slice < sliceCount; slice++)
                 {
-                    int mipW = Math.Max(1, source.width >> mip);
-                    int mipH = Math.Max(1, source.height >> mip);
-                    int blockCountX = (mipW + (int)bx - 1) / (int)bx;
-                    int blockCountY = (mipH + (int)by - 1) / (int)by;
-
-                    Texture encodeSrc = source;
-                    int encodeSrcMip = mip;
-                    bool encodeIsSRGB = isSRGB;
-
-                    if (generateMipmaps && mip > 0)
+                    for (int mip = 0; mip < mipCount; mip++)
                     {
-                        int prevW = Math.Max(1, source.width >> (mip - 1));
-                        int prevH = Math.Max(1, source.height >> (mip - 1));
-                        Texture downSrc = (mip == 1) ? source : (Texture)prevMipRT;
-                        bool downSrcIsSRGB = (mip == 1) && isSRGB;
+                        int mipW = Math.Max(1, source.width >> mip);
+                        int mipH = Math.Max(1, source.height >> mip);
+                        int blockCountX = (mipW + (int)bx - 1) / (int)bx;
+                        int blockCountY = (mipH + (int)by - 1) / (int)by;
 
-                        currMipRT = RenderTexture.GetTemporary(CreateMipRTDescriptor(mipW, mipH, useFloat16Mip));
-                        currMipRT.Create();
+                        Texture encodeSrc = source;
+                        int encodeSrcMip = mip;
+                        bool encodeIsSRGB = isSRGB;
 
-                        s_MipShader.SetTexture(mipKernel, s_PropMipSrcTex, downSrc);
-                        s_MipShader.SetTexture(mipKernel, s_PropMipDstTex, currMipRT);
-                        s_MipShader.SetInt(s_PropMipSrcWidth, prevW);
-                        s_MipShader.SetInt(s_PropMipSrcHeight, prevH);
-                        s_MipShader.SetInt(s_PropMipDstWidth, mipW);
-                        s_MipShader.SetInt(s_PropMipDstHeight, mipH);
-                        s_MipShader.SetInt(s_PropMipSrcLevel, 0);
-                        s_MipShader.SetInt(s_PropMipIsSRGBSrc, downSrcIsSRGB ? 1 : 0);
-                        s_MipShader.SetInt(s_PropMipIsAlphaWeighted, useAlphaWeight ? 1 : 0);
-                        s_MipShader.SetInt(s_PropMipIsHdr, isHdr ? 1 : 0);
-                        s_MipShader.Dispatch(mipKernel, (mipW + 7) >> 3, (mipH + 7) >> 3, 1);
-
-                        if (prevMipRT != null)
+                        if (allowSliced && (!generateMipmaps || mip == 0))
                         {
-                            RenderTexture.ReleaseTemporary(prevMipRT);
-                        }
-                        prevMipRT = currMipRT;
-                        currMipRT = null;
+                            if (sliceRT != null)
+                            {
+                                RenderTexture.ReleaseTemporary(sliceRT);
+                                sliceRT = null;
+                            }
+                            if (sliceCpuTex != null)
+                            {
+                                UnityEngine.Object.DestroyImmediate(sliceCpuTex);
+                                sliceCpuTex = null;
+                            }
 
-                        encodeSrc = prevMipRT;
-                        encodeSrcMip = 0;
-                        // Normal downsampler outputs linear UNorm [0,1]; sRGB color downsampler keeps linear FP16 so encoder still converts to sRGB.
-                        encodeIsSRGB = isSRGB && textureType != TextureType.Normal;
+                            if (canGpuExtractSlice)
+                            {
+                                var sliceDesc = new RenderTextureDescriptor(mipW, mipH, source.graphicsFormat, 0)
+                                {
+                                    enableRandomWrite = false,
+                                    useMipMap = false,
+                                    autoGenerateMips = false,
+                                    msaaSamples = 1,
+                                };
+                                sliceRT = RenderTexture.GetTemporary(sliceDesc);
+                                sliceRT.Create();
+                                Graphics.CopyTexture(source, slice, mip, 0, 0, mipW, mipH, sliceRT, 0, 0, 0, 0);
+                                encodeSrc = sliceRT;
+                            }
+                            else
+                            {
+                                GraphicsFormat stagingFormat = isHdr
+                                    ? GraphicsFormat.R32G32B32A32_SFloat
+                                    : (isSRGB ? GraphicsFormat.R8G8B8A8_SRGB : GraphicsFormat.R8G8B8A8_UNorm);
+                                sliceCpuTex = new Texture2D(mipW, mipH, stagingFormat, TextureCreationFlags.None);
+                                Color[] pixels = source is Cubemap readableCube
+                                    ? readableCube.GetPixels((CubemapFace)slice, mip)
+                                    : ((Texture2DArray)source).GetPixels(slice, mip);
+                                sliceCpuTex.SetPixels(pixels);
+                                sliceCpuTex.Apply(false, false);
+                                encodeSrc = sliceCpuTex;
+                            }
+                            encodeSrcMip = 0;
+                        }
+                        else if (generateMipmaps && mip > 0)
+                        {
+                            int prevW = Math.Max(1, source.width >> (mip - 1));
+                            int prevH = Math.Max(1, source.height >> (mip - 1));
+                            Texture mip0Source = allowSliced ? ((Texture)sliceRT ?? sliceCpuTex) : source;
+                            Texture downSrc = (mip == 1) ? mip0Source : (Texture)prevMipRT;
+                            bool downSrcIsSRGB = (mip == 1) && isSRGB;
+
+                            currMipRT = RenderTexture.GetTemporary(CreateMipRTDescriptor(mipW, mipH, useFloat16Mip));
+                            currMipRT.Create();
+
+                            s_MipShader.SetTexture(mipKernel, s_PropMipSrcTex, downSrc);
+                            s_MipShader.SetTexture(mipKernel, s_PropMipDstTex, currMipRT);
+                            s_MipShader.SetInt(s_PropMipSrcWidth, prevW);
+                            s_MipShader.SetInt(s_PropMipSrcHeight, prevH);
+                            s_MipShader.SetInt(s_PropMipDstWidth, mipW);
+                            s_MipShader.SetInt(s_PropMipDstHeight, mipH);
+                            s_MipShader.SetInt(s_PropMipSrcLevel, 0);
+                            s_MipShader.SetInt(s_PropMipIsSRGBSrc, downSrcIsSRGB ? 1 : 0);
+                            s_MipShader.SetInt(s_PropMipIsAlphaWeighted, useAlphaWeight ? 1 : 0);
+                            s_MipShader.SetInt(s_PropMipIsHdr, isHdr ? 1 : 0);
+                            s_MipShader.Dispatch(mipKernel, (mipW + 7) >> 3, (mipH + 7) >> 3, 1);
+
+                            if (prevMipRT != null)
+                            {
+                                RenderTexture.ReleaseTemporary(prevMipRT);
+                            }
+                            prevMipRT = currMipRT;
+                            currMipRT = null;
+
+                            if (mip == 1)
+                            {
+                                if (sliceRT != null)
+                                {
+                                    RenderTexture.ReleaseTemporary(sliceRT);
+                                    sliceRT = null;
+                                }
+                                if (sliceCpuTex != null)
+                                {
+                                    UnityEngine.Object.DestroyImmediate(sliceCpuTex);
+                                    sliceCpuTex = null;
+                                }
+                            }
+
+                            encodeSrc = prevMipRT;
+                            encodeSrcMip = 0;
+                            // Normal downsampler outputs linear UNorm [0,1]; sRGB color downsampler keeps linear FP16 so encoder still converts to sRGB.
+                            encodeIsSRGB = isSRGB && textureType != TextureType.Normal;
+                        }
+
+                        blockRT = RenderTexture.GetTemporary(CreateBlockRTDescriptor(blockCountX, blockCountY));
+                        blockRT.Create();
+
+                        bool sixLdr = false;
+                        bool alphaFour = false;
+                        bool weathered = !allowSliced && mip == 0 && TryDispatchOwnedWeatheredFour(source, blockRT, textureType, blockSize,
+                            qualityTier, mode, useAlphaWeight);
+                        if (!weathered && !(sixLdr = TryDispatchFiveLdr(encodeSrc, encodeSrcMip, blockRT, mipW, mipH,
+                            blockCountX, blockCountY, blockSize, qualityTier, mode, encodeIsSRGB, useAlphaWeight) ||
+                            TryDispatchFiveHdr(encodeSrc, encodeSrcMip, blockRT, mipW, mipH,
+                            blockCountX, blockCountY, blockSize, qualityTier, mode, useAlphaWeight) ||
+                            TryDispatchSixLdr(encodeSrc, encodeSrcMip, blockRT, mipW, mipH,
+                            blockCountX, blockCountY, blockSize, qualityTier, mode, encodeIsSRGB, useAlphaWeight) ||
+                            TryDispatchSixHdr(encodeSrc, encodeSrcMip, blockRT, mipW, mipH,
+                            blockCountX, blockCountY, blockSize, qualityTier, mode, useAlphaWeight) ||
+                            TryDispatchEightLdr(encodeSrc, encodeSrcMip, blockRT, mipW, mipH,
+                            blockCountX, blockCountY, blockSize, qualityTier, mode, encodeIsSRGB, useAlphaWeight) ||
+                            TryDispatchEightHdr(encodeSrc, encodeSrcMip, blockRT, mipW, mipH,
+                            blockCountX, blockCountY, blockSize, qualityTier, mode, useAlphaWeight) ||
+                            TryDispatchTenLdr(encodeSrc, encodeSrcMip, blockRT, mipW, mipH,
+                            blockCountX, blockCountY, blockSize, qualityTier, mode, encodeIsSRGB, useAlphaWeight) ||
+                            TryDispatchTenHdr(encodeSrc, encodeSrcMip, blockRT, mipW, mipH,
+                            blockCountX, blockCountY, blockSize, qualityTier, mode, useAlphaWeight) ||
+                            TryDispatchTwelveLdr(encodeSrc, encodeSrcMip, blockRT, mipW, mipH,
+                            blockCountX, blockCountY, blockSize, qualityTier, mode, encodeIsSRGB, useAlphaWeight) ||
+                            TryDispatchTwelveHdr(encodeSrc, encodeSrcMip, blockRT, mipW, mipH,
+                            blockCountX, blockCountY, blockSize, qualityTier, mode, useAlphaWeight)) &&
+                            CanSelectBlocks(source.graphicsFormat, textureType, useAlphaWeight, blockSize, qualityTier, mipW, mipH))
+                            SelectBlocksImmediate(encodeSrc, encodeSrcMip, blockRT, mipW, mipH, blockSize, qualityTier, mode, refinementKernel);
+                        else if (!weathered && !sixLdr && !(alphaFour = TryDispatchAlphaFour(encodeSrc, blockRT, mipW, mipH, encodeSrcMip,
+                            blockCountX, blockCountY, textureType, useAlphaWeight, blockSize, qualityTier, mode)) &&
+                            !TryDispatchGradientFour(shader, encodeSrc, blockRT, mipW, mipH, encodeSrcMip,
+                            blockCountX, blockCountY, mode, qualityTier) &&
+                            !TryDispatchHdrFourTiers(encodeSrc, blockRT, mipW, mipH, encodeSrcMip,
+                            blockCountX, blockCountY, blockSize, qualityTier, mode))
+                        {
+                            int mipEncodeKernel = GetNormalAlignedKernel(shader, kernel, qualityTier, mipW, mipH);
+                            if (CanGatherNormalFour(shader, encodeSrc, mipEncodeKernel, encodeSrcMip, out int gatherKernel))
+                            {
+                                mipEncodeKernel = gatherKernel;
+                                shader.SetVector(s_NormalGatherInvSize, new Vector4(1f / mipW, 1f / mipH, 0f, 0f));
+                            }
+                            shader.SetTexture(mipEncodeKernel, s_PropSourceTex, encodeSrc);
+                            shader.SetTexture(mipEncodeKernel, s_PropDestTex, blockRT);
+                            SetCommonUniforms(shader, mipW, mipH, encodeSrcMip, blockCountX, blockCountY, mode, encodeIsSRGB, useAlphaWeight, qualityTier);
+
+                            var groups = GetEncoderDispatchSize(blockCountX, blockCountY, blockSize, isHdr, qualityTier);
+                            shader.Dispatch(mipEncodeKernel, groups.x, groups.y, groups.z);
+
+                        }
+                        if (!sixLdr && refinementKernel >= 0)
+                            blockRT = RefineBlocks(refinementKernel, encodeSrc, blockRT, mipW, mipH, encodeSrcMip, mode);
+                        if (!weathered && !alphaFour && SupportsAlphaEndpointFour(source.graphicsFormat, textureType,
+                                useAlphaWeight, blockSize, qualityTier, mode, mipW, mipH))
+                            blockRT = RefineAlphaEndpointFour(encodeSrc, blockRT, mipW, mipH, encodeSrcMip);
+                        s_CopyShader.SetTexture(s_CopyKernel, s_PropSrcBlockTex, blockRT);
+                        s_CopyShader.SetBuffer(s_CopyKernel, s_PropDestBuffer, buffer);
+                        s_CopyShader.SetInt(s_PropBlockCountX, blockCountX);
+                        s_CopyShader.SetInt(s_PropBlockCountY, blockCountY);
+                        s_CopyShader.SetInt(s_PropBufferBlockOffset, blockOffset);
+                        s_CopyShader.Dispatch(s_CopyKernel, (blockCountX + 7) >> 3, (blockCountY + 7) >> 3, 1);
+
+                        RenderTexture.ReleaseTemporary(blockRT);
+                        blockRT = null;
+
+                        if (!generateMipmaps)
+                        {
+                            if (sliceRT != null)
+                            {
+                                RenderTexture.ReleaseTemporary(sliceRT);
+                                sliceRT = null;
+                            }
+                            if (sliceCpuTex != null)
+                            {
+                                UnityEngine.Object.DestroyImmediate(sliceCpuTex);
+                                sliceCpuTex = null;
+                            }
+                        }
+
+                        blockOffset += blockCountX * blockCountY;
                     }
 
-                    blockRT = RenderTexture.GetTemporary(CreateBlockRTDescriptor(blockCountX, blockCountY));
-                    blockRT.Create();
-
-                    bool sixLdr = false;
-                    bool alphaFour = false;
-                    bool weathered = mip == 0 && TryDispatchOwnedWeatheredFour(source, blockRT, textureType, blockSize,
-                        qualityTier, mode, useAlphaWeight);
-                    if (!weathered && !(sixLdr = TryDispatchFiveLdr(encodeSrc, encodeSrcMip, blockRT, mipW, mipH,
-                        blockCountX, blockCountY, blockSize, qualityTier, mode, encodeIsSRGB, useAlphaWeight) ||
-                        TryDispatchFiveHdr(encodeSrc, encodeSrcMip, blockRT, mipW, mipH,
-                        blockCountX, blockCountY, blockSize, qualityTier, mode, useAlphaWeight) ||
-                        TryDispatchSixLdr(encodeSrc, encodeSrcMip, blockRT, mipW, mipH,
-                        blockCountX, blockCountY, blockSize, qualityTier, mode, encodeIsSRGB, useAlphaWeight) ||
-                        TryDispatchTenLdr(encodeSrc, encodeSrcMip, blockRT, mipW, mipH,
-                        blockCountX, blockCountY, blockSize, qualityTier, mode, encodeIsSRGB, useAlphaWeight) ||
-                        TryDispatchTenHdr(encodeSrc, encodeSrcMip, blockRT, mipW, mipH,
-                        blockCountX, blockCountY, blockSize, qualityTier, mode, useAlphaWeight) ||
-                        TryDispatchTwelveLdr(encodeSrc, encodeSrcMip, blockRT, mipW, mipH,
-                        blockCountX, blockCountY, blockSize, qualityTier, mode, encodeIsSRGB, useAlphaWeight) ||
-                        TryDispatchTwelveHdr(encodeSrc, encodeSrcMip, blockRT, mipW, mipH,
-                        blockCountX, blockCountY, blockSize, qualityTier, mode, useAlphaWeight)) &&
-                        CanSelectBlocks(source.graphicsFormat, textureType, useAlphaWeight, blockSize, qualityTier, mipW, mipH))
-                        SelectBlocksImmediate(encodeSrc, encodeSrcMip, blockRT, mipW, mipH, blockSize, qualityTier, mode, refinementKernel);
-                    else if (!weathered && !sixLdr && !(alphaFour = TryDispatchAlphaFour(encodeSrc, blockRT, mipW, mipH, encodeSrcMip,
-                        blockCountX, blockCountY, textureType, useAlphaWeight, blockSize, qualityTier, mode)) &&
-                        !TryDispatchGradientFour(shader, encodeSrc, blockRT, mipW, mipH, encodeSrcMip,
-                        blockCountX, blockCountY, mode, qualityTier) &&
-                        !TryDispatchHdrFourTiers(encodeSrc, blockRT, mipW, mipH, encodeSrcMip,
-                        blockCountX, blockCountY, blockSize, qualityTier, mode))
+                    if (prevMipRT != null)
                     {
-                        int mipEncodeKernel = GetNormalAlignedKernel(shader, kernel, qualityTier, mipW, mipH);
-                        if (CanGatherNormalFour(shader, encodeSrc, mipEncodeKernel, encodeSrcMip, out int gatherKernel))
-                        {
-                            mipEncodeKernel = gatherKernel;
-                            shader.SetVector(s_NormalGatherInvSize, new Vector4(1f / mipW, 1f / mipH, 0f, 0f));
-                        }
-                        shader.SetTexture(mipEncodeKernel, s_PropSourceTex, encodeSrc);
-                        shader.SetTexture(mipEncodeKernel, s_PropDestTex, blockRT);
-                        SetCommonUniforms(shader, mipW, mipH, encodeSrcMip, blockCountX, blockCountY, mode, encodeIsSRGB, useAlphaWeight, qualityTier);
-
-                        var groups = GetEncoderDispatchSize(blockCountX, blockCountY, blockSize, isHdr, qualityTier);
-                        shader.Dispatch(mipEncodeKernel, groups.x, groups.y, groups.z);
-
+                        RenderTexture.ReleaseTemporary(prevMipRT);
+                        prevMipRT = null;
                     }
-                    if (!sixLdr && refinementKernel >= 0)
-                        blockRT = RefineBlocks(refinementKernel, encodeSrc, blockRT, mipW, mipH, encodeSrcMip, mode);
-                    if (!weathered && !alphaFour && SupportsAlphaEndpointFour(source.graphicsFormat, textureType,
-                            useAlphaWeight, blockSize, qualityTier, mode, mipW, mipH))
-                        blockRT = RefineAlphaEndpointFour(encodeSrc, blockRT, mipW, mipH, encodeSrcMip);
-                    s_CopyShader.SetTexture(s_CopyKernel, s_PropSrcBlockTex, blockRT);
-                    s_CopyShader.SetBuffer(s_CopyKernel, s_PropDestBuffer, buffer);
-                    s_CopyShader.SetInt(s_PropBlockCountX, blockCountX);
-                    s_CopyShader.SetInt(s_PropBlockCountY, blockCountY);
-                    s_CopyShader.SetInt(s_PropBufferBlockOffset, blockOffset);
-                    s_CopyShader.Dispatch(s_CopyKernel, (blockCountX + 7) >> 3, (blockCountY + 7) >> 3, 1);
-
-                    RenderTexture.ReleaseTemporary(blockRT);
-                    blockRT = null;
-
-                    blockOffset += blockCountX * blockCountY;
+                    if (sliceRT != null)
+                    {
+                        RenderTexture.ReleaseTemporary(sliceRT);
+                        sliceRT = null;
+                    }
+                    if (sliceCpuTex != null)
+                    {
+                        UnityEngine.Object.DestroyImmediate(sliceCpuTex);
+                        sliceCpuTex = null;
+                    }
                 }
 
                 totalBytes = totalBlocks * k_BytesPerBlock;
@@ -1538,6 +1772,152 @@ namespace Aperture.Astcenc.Runtime
                     RenderTexture.ReleaseTemporary(currMipRT);
                 if (prevMipRT != null)
                     RenderTexture.ReleaseTemporary(prevMipRT);
+                if (sliceRT != null)
+                    RenderTexture.ReleaseTemporary(sliceRT);
+                if (sliceCpuTex != null)
+                    UnityEngine.Object.DestroyImmediate(sliceCpuTex);
+            }
+        }
+
+        internal static ComputeBuffer DispatchToBuffer(
+            Texture source,
+            TextureType textureType,
+            BlockSize blockSize,
+            CompressQuality quality,
+            bool includeMipmaps,
+            bool useAlphaWeight,
+            bool generateMipmaps,
+            out int mipCount,
+            out int totalBytes,
+            out uint bufferGeneration)
+        {
+            mipCount = 1;
+            totalBytes = 0;
+            bufferGeneration = s_BufferPoolGeneration;
+            if (!IsSupported || !IsInputSupported(source))
+                return null;
+
+            EnsureSourceCreated(source);
+            mipCount = ResolveEffectiveMipCount(source, includeMipmaps, generateMipmaps, out bool willGenMips);
+            return DispatchAllMipsToBuffer(source, textureType, blockSize, quality, mipCount, useAlphaWeight, willGenMips, out totalBytes, out bufferGeneration);
+        }
+
+        internal static Task<AstcRaw> ReadbackBufferToRawAsync(
+            ComputeBuffer buffer,
+            int totalBytes,
+            uint bufferGeneration,
+            CancellationToken cancellationToken)
+        {
+            if (buffer == null)
+                return Task.FromResult<AstcRaw>(null);
+
+            if (cancellationToken.IsCancellationRequested)
+            {
+                ReturnBlockBuffer(buffer, bufferGeneration);
+                return Task.FromCanceled<AstcRaw>(cancellationToken);
+            }
+
+            var tcs = new TaskCompletionSource<AstcRaw>(TaskCreationOptions.RunContinuationsAsynchronously);
+            CancellationTokenRegistration cancelReg = default;
+            if (cancellationToken.CanBeCanceled)
+            {
+                cancelReg = cancellationToken.Register(() => tcs.TrySetCanceled(cancellationToken));
+            }
+
+            try
+            {
+                AsyncGPUReadback.Request(buffer, totalBytes, 0, request =>
+                {
+                    cancelReg.Dispose();
+                    try
+                    {
+                        if (cancellationToken.IsCancellationRequested || tcs.Task.IsCanceled)
+                        {
+                            tcs.TrySetCanceled(cancellationToken);
+                            return;
+                        }
+
+                        if (request.hasError)
+                        {
+                            Debug.LogError("GPU ASTC async readback failed.");
+                            tcs.TrySetResult(null);
+                            return;
+                        }
+
+                        NativeArray<byte> data = request.GetData<byte>();
+                        int byteLen = data.Length;
+                        IntPtr unmanaged = Marshal.AllocHGlobal(byteLen);
+                        AstcRaw raw = null;
+                        try
+                        {
+                            unsafe
+                            {
+                                UnsafeUtility.MemCpy((void*)unmanaged, NativeArrayUnsafeUtility.GetUnsafeReadOnlyPtr(data), byteLen);
+                            }
+
+                            // Ownership of the unmanaged block moves to AstcRaw from here on; never free it directly again.
+                            raw = new AstcRaw(unmanaged, byteLen);
+                            if (!tcs.TrySetResult(raw))
+                            {
+                                raw.Dispose();
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            if (raw != null)
+                                raw.Dispose();
+                            else
+                                Marshal.FreeHGlobal(unmanaged);
+                            tcs.TrySetException(ex);
+                        }
+                    }
+                    finally
+                    {
+                        ReturnBlockBuffer(buffer, bufferGeneration);
+                    }
+                });
+            }
+            catch
+            {
+                cancelReg.Dispose();
+                ReturnBlockBuffer(buffer, bufferGeneration);
+                throw;
+            }
+
+            return tcs.Task;
+        }
+
+        internal static async Task<Texture2D> ReadbackBufferToTexture2DAsync(
+            ComputeBuffer buffer,
+            int totalBytes,
+            uint bufferGeneration,
+            int width,
+            int height,
+            int mipCount,
+            GraphicsFormat astcFormat,
+            string texName,
+            bool makeNoLongerReadable,
+            CancellationToken cancellationToken)
+        {
+            using AstcRaw raw = await ReadbackBufferToRawAsync(buffer, totalBytes, bufferGeneration, cancellationToken);
+            if (raw == null)
+                return null;
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            TextureCreationFlags flags = mipCount > 1 ? TextureCreationFlags.MipChain : TextureCreationFlags.None;
+            var result = new Texture2D(width, height, astcFormat, mipCount, flags);
+            try
+            {
+                result.name = texName;
+                result.LoadRawTextureData(raw);
+                result.Apply(false, makeNoLongerReadable);
+                return result;
+            }
+            catch
+            {
+                UnityEngine.Object.DestroyImmediate(result);
+                throw;
             }
         }
 
@@ -1559,6 +1939,9 @@ namespace Aperture.Astcenc.Runtime
             bool useAlphaWeight,
             bool generateMipmaps = false)
         {
+            if (IsWebGpuDevice)
+                throw CreateWebGpuSyncNotSupportedException(nameof(CompressTextureSync));
+
             if (!IsSupported)
             {
                 Debug.LogError("GPU ASTC compression is not supported on this device.");
@@ -1662,82 +2045,27 @@ namespace Aperture.Astcenc.Runtime
 
             if (!SystemInfo.supportsAsyncGPUReadback)
             {
+                if (IsWebGpuDevice)
+                {
+                    Debug.LogError("WebGPU ASTC compression requires non-blocking AsyncGPUReadback support.");
+                    return Task.FromResult<AstcRaw>(null);
+                }
+
                 return Task.FromResult(CompressTextureSync(source, textureType, blockSize, quality, includeMipmaps, useAlphaWeight, generateMipmaps));
             }
 
-            int mipCount = ResolveEffectiveMipCount(source, includeMipmaps, generateMipmaps, out bool willGenMips);
-            ComputeBuffer buffer = DispatchAllMipsToBuffer(source, textureType, blockSize, quality, mipCount, useAlphaWeight, willGenMips, out int totalBytes, out uint bufferGeneration);
-            if (buffer == null)
-                return Task.FromResult<AstcRaw>(null);
-
-            var tcs = new TaskCompletionSource<AstcRaw>(TaskCreationOptions.RunContinuationsAsynchronously);
-            CancellationTokenRegistration cancelReg = default;
-            if (cancellationToken.CanBeCanceled)
-            {
-                cancelReg = cancellationToken.Register(() => tcs.TrySetCanceled(cancellationToken));
-            }
-
-            try
-            {
-                AsyncGPUReadback.Request(buffer, totalBytes, 0, request =>
-                {
-                    cancelReg.Dispose();
-                    try
-                    {
-                        if (cancellationToken.IsCancellationRequested || tcs.Task.IsCanceled)
-                        {
-                            tcs.TrySetCanceled(cancellationToken);
-                            return;
-                        }
-
-                        if (request.hasError)
-                        {
-                            Debug.LogError("GPU ASTC async readback failed.");
-                            tcs.TrySetResult(null);
-                            return;
-                        }
-
-                        NativeArray<byte> data = request.GetData<byte>();
-                        int byteLen = data.Length;
-                        IntPtr unmanaged = Marshal.AllocHGlobal(byteLen);
-                        AstcRaw raw = null;
-                        try
-                        {
-                            unsafe
-                            {
-                                UnsafeUtility.MemCpy((void*)unmanaged, NativeArrayUnsafeUtility.GetUnsafeReadOnlyPtr(data), byteLen);
-                            }
-
-                            // Ownership of the unmanaged block moves to AstcRaw from here on; never free it directly again.
-                            raw = new AstcRaw(unmanaged, byteLen);
-                            if (!tcs.TrySetResult(raw))
-                            {
-                                raw.Dispose();
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            if (raw != null)
-                                raw.Dispose();
-                            else
-                                Marshal.FreeHGlobal(unmanaged);
-                            tcs.TrySetException(ex);
-                        }
-                    }
-                    finally
-                    {
-                        ReturnBlockBuffer(buffer, bufferGeneration);
-                    }
-                });
-            }
-            catch
-            {
-                cancelReg.Dispose();
-                ReturnBlockBuffer(buffer, bufferGeneration);
-                throw;
-            }
-
-            return tcs.Task;
+            ComputeBuffer buffer = DispatchToBuffer(
+                source,
+                textureType,
+                blockSize,
+                quality,
+                includeMipmaps,
+                useAlphaWeight,
+                generateMipmaps,
+                out _,
+                out int totalBytes,
+                out uint bufferGeneration);
+            return ReadbackBufferToRawAsync(buffer, totalBytes, bufferGeneration, cancellationToken);
         }
 
         private static void ValidateSliceIndex(Texture texture, int slice, string paramName)
@@ -1791,11 +2119,17 @@ namespace Aperture.Astcenc.Runtime
             if (!IsSupported)
                 throw new NotSupportedException("GPU ASTC compression is not supported on this device.");
 
+            if (IsWebGpuDevice)
+                throw new NotSupportedException(
+                    "Direct GPU CopyTexture from R32G32B32A32_UInt RenderTexture to compressed ASTC texture is forbidden by the W3C WebGPU specification. Use CompressToTextureAsync, CompressTextureAsync, or AstcCompressionQueue instead.");
+
             if ((SystemInfo.copyTextureSupport & CopyTextureSupport.RTToTexture) == 0)
                 throw new NotSupportedException("GPU direct CopyTexture from RenderTexture to Texture is not supported on this device.");
 
             if (!IsSliceableInputSupported(source))
                 throw new ArgumentException("Source texture is not a supported 2D, Texture2DArray, or Cubemap texture for GPU ASTC encoding.", nameof(source));
+
+            EnsureSourceCreated(source);
 
             int slot = BlockSizeToSlot(blockSize);
             if (slot < 0 || !Encoder.GetBlockSize(blockSize, out uint bx, out uint by, out _))
@@ -1986,6 +2320,9 @@ namespace Aperture.Astcenc.Runtime
             bool includeMipmaps,
             bool useAlphaWeight)
         {
+            if (IsWebGpuDevice)
+                throw CreateWebGpuSyncNotSupportedException(nameof(CompressCubemap));
+
             if (!IsSupported || !IsSliceableInputSupported(source) || source.dimension != TextureDimension.Cube)
             {
                 Debug.LogError("GPU ASTC Cubemap compression requires a valid Cubemap and GPU compute support.");
@@ -2046,6 +2383,9 @@ namespace Aperture.Astcenc.Runtime
             bool includeMipmaps,
             bool useAlphaWeight)
         {
+            if (IsWebGpuDevice)
+                throw CreateWebGpuSyncNotSupportedException(nameof(CompressTexture2DArray));
+
             if (!IsSupported || !IsSliceableInputSupported(source) || source.dimension != TextureDimension.Tex2DArray)
             {
                 Debug.LogError("GPU ASTC Texture2DArray compression requires a valid Texture2DArray and GPU compute support.");
@@ -2068,7 +2408,12 @@ namespace Aperture.Astcenc.Runtime
             TextureCreationFlags flags = TextureCreationFlags.None;
 #endif
             if (mipCount > 1)
+            {
                 flags |= TextureCreationFlags.MipChain;
+#if UNITY_2022_2_OR_NEWER
+                flags |= TextureCreationFlags.IgnoreMipmapLimit;
+#endif
+            }
 
             int depth = source.depth;
             var dst = new Texture2DArray(source.width, source.height, depth, astcFormat, flags, mipCount);
@@ -2098,6 +2443,264 @@ namespace Aperture.Astcenc.Runtime
             }
         }
 
+        internal static unsafe void UploadSliceMipsFromRaw(
+            AstcRaw raw,
+            int width,
+            int height,
+            int mipCount,
+            int sliceCount,
+            BlockSize blockSize,
+            Action<NativeArray<byte>, int, int> setMipData)
+        {
+            raw.ThrowIfDisposed();
+            if (!Encoder.GetBlockSize(blockSize, out uint bx, out uint by, out _))
+                throw new ArgumentException($"Unsupported ASTC block size: {blockSize}", nameof(blockSize));
+
+            byte* basePtr = (byte*)raw.Data;
+            int byteOffset = 0;
+            for (int slice = 0; slice < sliceCount; slice++)
+            {
+                for (int mip = 0; mip < mipCount; mip++)
+                {
+                    int mipW = Math.Max(1, width >> mip);
+                    int mipH = Math.Max(1, height >> mip);
+                    int mipBlocks = ((mipW + (int)bx - 1) / (int)bx) * ((mipH + (int)by - 1) / (int)by);
+                    int mipBytes = mipBlocks * k_BytesPerBlock;
+                    if (byteOffset + mipBytes > raw.Length)
+                        throw new InvalidOperationException("Encoded ASTC payload is smaller than expected for slice/mip chain.");
+
+                    NativeArray<byte> view = NativeArrayUnsafeUtility.ConvertExistingDataToNativeArray<byte>(
+                        basePtr + byteOffset, mipBytes, Allocator.None);
+#if ENABLE_UNITY_COLLECTIONS_CHECKS
+                    AtomicSafetyHandle safety = AtomicSafetyHandle.Create();
+                    NativeArrayUnsafeUtility.SetAtomicSafetyHandle(ref view, safety);
+                    try
+                    {
+                        setMipData(view, slice, mip);
+                    }
+                    finally
+                    {
+                        AtomicSafetyHandle.Release(safety);
+                    }
+#else
+                    setMipData(view, slice, mip);
+#endif
+                    byteOffset += mipBytes;
+                }
+            }
+        }
+
+        internal static Task<AstcRaw> CompressCubemapRawAsync(
+            Cubemap source,
+            TextureType textureType,
+            BlockSize blockSize,
+            CompressQuality quality,
+            bool includeMipmaps,
+            bool useAlphaWeight,
+            CancellationToken cancellationToken = default,
+            bool generateMipmaps = false)
+        {
+            if (cancellationToken.IsCancellationRequested)
+                return Task.FromCanceled<AstcRaw>(cancellationToken);
+
+            if (!IsSupported || !IsSliceableInputSupported(source) || source.dimension != TextureDimension.Cube)
+            {
+                Debug.LogError("GPU ASTC Cubemap compression requires a valid Cubemap and GPU compute support.");
+                return Task.FromResult<AstcRaw>(null);
+            }
+
+            if (!SystemInfo.supportsAsyncGPUReadback)
+            {
+                Debug.LogError("GPU async ASTC Cubemap buffer compression requires AsyncGPUReadback support.");
+                return Task.FromResult<AstcRaw>(null);
+            }
+
+            int mipCount = ResolveEffectiveMipCount(source, includeMipmaps, generateMipmaps, out bool willGenMips);
+            ComputeBuffer buffer = DispatchSlicesToBuffer(
+                source,
+                sliceCount: 6,
+                textureType,
+                blockSize,
+                quality,
+                mipCount,
+                useAlphaWeight,
+                willGenMips,
+                out int totalBytes,
+                out uint bufferGeneration);
+            return ReadbackBufferToRawAsync(buffer, totalBytes, bufferGeneration, cancellationToken);
+        }
+
+        internal static async Task<Cubemap> CompressCubemapAsync(
+            Cubemap source,
+            TextureType textureType,
+            BlockSize blockSize,
+            CompressQuality quality,
+            bool includeMipmaps,
+            bool useAlphaWeight,
+            CancellationToken cancellationToken = default,
+            bool generateMipmaps = false,
+            bool makeNoLongerReadable = true)
+        {
+            if (cancellationToken.IsCancellationRequested)
+                throw new OperationCanceledException(cancellationToken);
+
+            if (!IsSupported || !IsSliceableInputSupported(source) || source.dimension != TextureDimension.Cube)
+            {
+                Debug.LogError("GPU ASTC Cubemap compression requires a valid Cubemap and GPU compute support.");
+                return null;
+            }
+
+            GraphicsFormat astcFormat = ResolveTargetAstcFormat(source.graphicsFormat, textureType, blockSize, out _, out bool isHdr);
+            if (!AstcStripConfig.ValidateEncodingArgsWithLog(blockSize, quality, isHdr))
+                return null;
+
+            if (!Encoder.CanCreateAstcTexture(astcFormat))
+            {
+                Debug.LogError($"ASTC Cubemap format '{astcFormat}' is not supported on this device.");
+                return null;
+            }
+
+            int width = source.width;
+            int height = source.height;
+            int mipCount = ResolveEffectiveMipCount(source, includeMipmaps, generateMipmaps, out bool willGenMips);
+            string texName = source.name;
+
+            if (!IsWebGpuDevice && !willGenMips && makeNoLongerReadable &&
+                CanUseDirectCopy(width, height, mipCount, blockSize, astcFormat))
+            {
+                return CompressCubemap(source, textureType, blockSize, quality, includeMipmaps, useAlphaWeight);
+            }
+
+            using AstcRaw raw = await CompressCubemapRawAsync(
+                source, textureType, blockSize, quality, includeMipmaps, useAlphaWeight, cancellationToken, generateMipmaps);
+            if (raw == null)
+                return null;
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            TextureCreationFlags flags = mipCount > 1 ? TextureCreationFlags.MipChain : TextureCreationFlags.None;
+            var dst = new Cubemap(width, astcFormat, flags, mipCount);
+            try
+            {
+                dst.name = texName;
+                UploadSliceMipsFromRaw(raw, width, height, mipCount, sliceCount: 6, blockSize,
+                    (view, face, mip) => dst.SetPixelData(view, mip, (CubemapFace)face));
+                dst.Apply(false, makeNoLongerReadable);
+                return dst;
+            }
+            catch
+            {
+                UnityEngine.Object.DestroyImmediate(dst);
+                throw;
+            }
+        }
+
+        internal static Task<AstcRaw> CompressTexture2DArrayRawAsync(
+            Texture2DArray source,
+            TextureType textureType,
+            BlockSize blockSize,
+            CompressQuality quality,
+            bool includeMipmaps,
+            bool useAlphaWeight,
+            CancellationToken cancellationToken = default,
+            bool generateMipmaps = false)
+        {
+            if (cancellationToken.IsCancellationRequested)
+                return Task.FromCanceled<AstcRaw>(cancellationToken);
+
+            if (!IsSupported || !IsSliceableInputSupported(source) || source.dimension != TextureDimension.Tex2DArray || source.depth <= 0)
+            {
+                Debug.LogError("GPU ASTC Texture2DArray compression requires a valid Texture2DArray and GPU compute support.");
+                return Task.FromResult<AstcRaw>(null);
+            }
+
+            if (!SystemInfo.supportsAsyncGPUReadback)
+            {
+                Debug.LogError("GPU async ASTC Texture2DArray buffer compression requires AsyncGPUReadback support.");
+                return Task.FromResult<AstcRaw>(null);
+            }
+
+            int mipCount = ResolveEffectiveMipCount(source, includeMipmaps, generateMipmaps, out bool willGenMips);
+            ComputeBuffer buffer = DispatchSlicesToBuffer(
+                source,
+                sliceCount: source.depth,
+                textureType,
+                blockSize,
+                quality,
+                mipCount,
+                useAlphaWeight,
+                willGenMips,
+                out int totalBytes,
+                out uint bufferGeneration);
+            return ReadbackBufferToRawAsync(buffer, totalBytes, bufferGeneration, cancellationToken);
+        }
+
+        internal static async Task<Texture2DArray> CompressTexture2DArrayAsync(
+            Texture2DArray source,
+            TextureType textureType,
+            BlockSize blockSize,
+            CompressQuality quality,
+            bool includeMipmaps,
+            bool useAlphaWeight,
+            CancellationToken cancellationToken = default,
+            bool generateMipmaps = false,
+            bool makeNoLongerReadable = true)
+        {
+            if (cancellationToken.IsCancellationRequested)
+                throw new OperationCanceledException(cancellationToken);
+
+            if (!IsSupported || !IsSliceableInputSupported(source) || source.dimension != TextureDimension.Tex2DArray || source.depth <= 0)
+            {
+                Debug.LogError("GPU ASTC Texture2DArray compression requires a valid Texture2DArray and GPU compute support.");
+                return null;
+            }
+
+            GraphicsFormat astcFormat = ResolveTargetAstcFormat(source.graphicsFormat, textureType, blockSize, out _, out bool isHdr);
+            if (!AstcStripConfig.ValidateEncodingArgsWithLog(blockSize, quality, isHdr))
+                return null;
+
+            if (!Encoder.CanCreateAstcTexture(astcFormat))
+            {
+                Debug.LogError($"ASTC Texture2DArray format '{astcFormat}' is not supported on this device.");
+                return null;
+            }
+
+            int width = source.width;
+            int height = source.height;
+            int depth = source.depth;
+            int mipCount = ResolveEffectiveMipCount(source, includeMipmaps, generateMipmaps, out bool willGenMips);
+            string texName = source.name;
+
+            if (!IsWebGpuDevice && !willGenMips && makeNoLongerReadable &&
+                CanUseDirectCopy(width, height, mipCount, blockSize, astcFormat))
+            {
+                return CompressTexture2DArray(source, textureType, blockSize, quality, includeMipmaps, useAlphaWeight);
+            }
+
+            using AstcRaw raw = await CompressTexture2DArrayRawAsync(
+                source, textureType, blockSize, quality, includeMipmaps, useAlphaWeight, cancellationToken, generateMipmaps);
+            if (raw == null)
+                return null;
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            TextureCreationFlags flags = mipCount > 1 ? TextureCreationFlags.MipChain : TextureCreationFlags.None;
+            var dst = new Texture2DArray(width, height, depth, astcFormat, flags, mipCount);
+            try
+            {
+                dst.name = texName;
+                UploadSliceMipsFromRaw(raw, width, height, mipCount, sliceCount: depth, blockSize,
+                    (view, slice, mip) => dst.SetPixelData(view, mip, slice));
+                dst.Apply(false, makeNoLongerReadable);
+                return dst;
+            }
+            catch
+            {
+                UnityEngine.Object.DestroyImmediate(dst);
+                throw;
+            }
+        }
+
         internal static void RecordDirectCompressToTexture(
             CommandBuffer cmd,
             Texture source,
@@ -2112,6 +2715,7 @@ namespace Aperture.Astcenc.Runtime
             HdrArguments hdrArguments = null,
             HdrArguments mediumAtlas = null)
         {
+            EnsureSourceCreated(source);
             if (!willGenMips)
             {
                 bool reuseHdrQueue = hdrArguments != null && textureType != TextureType.Normal &&
@@ -2395,7 +2999,7 @@ namespace Aperture.Astcenc.Runtime
             astcFormat = GraphicsFormat.None;
             mipCount = 1;
             willGenMips = false;
-            if (!IsSupported || !IsInputSupported(source))
+            if (!IsSupported || IsWebGpuDevice || !IsInputSupported(source))
                 return false;
 
             astcFormat = ResolveTargetAstcFormat(source.graphicsFormat, textureType, blockSize, out _, out _);
@@ -2416,6 +3020,9 @@ namespace Aperture.Astcenc.Runtime
             bool useAlphaWeight,
             bool generateMipmaps = false)
         {
+            if (IsWebGpuDevice)
+                throw CreateWebGpuSyncNotSupportedException(nameof(CompressToTexture));
+
             if (!IsSupported)
             {
                 Debug.LogError("GPU ASTC compression is not supported on this device.");
@@ -2449,7 +3056,12 @@ namespace Aperture.Astcenc.Runtime
                 TextureCreationFlags flags = TextureCreationFlags.None;
 #endif
                 if (mipCount > 1)
+                {
                     flags |= TextureCreationFlags.MipChain;
+#if UNITY_2022_2_OR_NEWER
+                    flags |= TextureCreationFlags.IgnoreMipmapLimit;
+#endif
+                }
 
                 var dst = new Texture2D(source.width, source.height, astcFormat, mipCount, flags);
                 var cmd = new CommandBuffer { name = "AstcGpuCompressToTexture" };
@@ -2506,6 +3118,10 @@ namespace Aperture.Astcenc.Runtime
                 return null;
 
             TextureCreationFlags fallbackFlags = mipCount > 1 ? TextureCreationFlags.MipChain : TextureCreationFlags.None;
+#if UNITY_2022_2_OR_NEWER
+            if (mipCount > 1)
+                fallbackFlags |= TextureCreationFlags.IgnoreMipmapLimit;
+#endif
             var fallbackTex = new Texture2D(source.width, source.height, astcFormat, mipCount, fallbackFlags);
             try
             {
@@ -2529,7 +3145,8 @@ namespace Aperture.Astcenc.Runtime
             bool includeMipmaps,
             bool useAlphaWeight,
             CancellationToken cancellationToken,
-            bool generateMipmaps = false)
+            bool generateMipmaps = false,
+            bool makeNoLongerReadable = true)
         {
             if (cancellationToken.IsCancellationRequested)
             {
@@ -2560,17 +3177,18 @@ namespace Aperture.Astcenc.Runtime
 
             int width = source.width;
             int height = source.height;
-            int mipCount = ResolveEffectiveMipCount(source, includeMipmaps, generateMipmaps, out bool willGenMips);
+            int mipCount = ResolveEffectiveMipCount(source, includeMipmaps, generateMipmaps, out _);
             string texName = source.name;
 
             // Zero-readback GPU-only path (including generated mipmaps) is already non-blocking on the CPU.
-            if (CanUseDirectCopy(width, height, mipCount, blockSize, astcFormat) ||
-                CanUseGlesEdgeTransfer(width, height, mipCount, blockSize, astcFormat))
+            if (!IsWebGpuDevice && makeNoLongerReadable &&
+                (CanUseDirectCopy(width, height, mipCount, blockSize, astcFormat) ||
+                 CanUseGlesEdgeTransfer(width, height, mipCount, blockSize, astcFormat)))
             {
                 return CompressToTexture(source, textureType, blockSize, quality, includeMipmaps, useAlphaWeight, generateMipmaps);
             }
 
-            // Non-blocking AsyncGPUReadback path for generated mipmaps, mipmapped, or non-block-aligned textures.
+            // Non-blocking AsyncGPUReadback path for WebGPU, generated mipmaps, mipmapped, or non-block-aligned textures.
             using AstcRaw raw = await CompressTextureAsync(source, textureType, blockSize, quality, includeMipmaps, useAlphaWeight, cancellationToken, generateMipmaps);
             if (raw == null)
                 return null;
@@ -2578,12 +3196,16 @@ namespace Aperture.Astcenc.Runtime
             cancellationToken.ThrowIfCancellationRequested();
 
             TextureCreationFlags flags = mipCount > 1 ? TextureCreationFlags.MipChain : TextureCreationFlags.None;
+#if UNITY_2022_2_OR_NEWER
+            if (mipCount > 1)
+                flags |= TextureCreationFlags.IgnoreMipmapLimit;
+#endif
             var result = new Texture2D(width, height, astcFormat, mipCount, flags);
             try
             {
                 result.name = texName;
                 result.LoadRawTextureData(raw);
-                result.Apply(false, true);
+                result.Apply(false, makeNoLongerReadable);
                 return result;
             }
             catch
@@ -2602,6 +3224,9 @@ namespace Aperture.Astcenc.Runtime
             bool useAlphaWeight,
             bool generateMipmaps = false)
         {
+            if (IsWebGpuDevice)
+                throw CreateWebGpuSyncNotSupportedException(nameof(CompressInPlace));
+
             if (!IsSupported)
             {
                 Debug.LogError("GPU ASTC compression is not supported on this device.");
@@ -2674,6 +3299,14 @@ namespace Aperture.Astcenc.Runtime
                         bool dedicatedFive = TryDispatchFiveLdr(inputTexture, mip, rt, mipW, mipH,
                             blockW, blockH, blockSize, qualityTier, mode, isSRGB, useAlphaWeight) ||
                             TryDispatchFiveHdr(inputTexture, mip, rt, mipW, mipH,
+                            blockW, blockH, blockSize, qualityTier, mode, useAlphaWeight) ||
+                            TryDispatchSixLdr(inputTexture, mip, rt, mipW, mipH,
+                            blockW, blockH, blockSize, qualityTier, mode, isSRGB, useAlphaWeight) ||
+                            TryDispatchSixHdr(inputTexture, mip, rt, mipW, mipH,
+                            blockW, blockH, blockSize, qualityTier, mode, useAlphaWeight) ||
+                            TryDispatchEightLdr(inputTexture, mip, rt, mipW, mipH,
+                            blockW, blockH, blockSize, qualityTier, mode, isSRGB, useAlphaWeight) ||
+                            TryDispatchEightHdr(inputTexture, mip, rt, mipW, mipH,
                             blockW, blockH, blockSize, qualityTier, mode, useAlphaWeight) ||
                             TryDispatchTenLdr(inputTexture, mip, rt, mipW, mipH,
                             blockW, blockH, blockSize, qualityTier, mode, isSRGB, useAlphaWeight) ||
