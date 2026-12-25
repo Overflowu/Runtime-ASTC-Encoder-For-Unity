@@ -76,6 +76,37 @@ UNUSED_ISA_SUBHEADERS = {
 }
 
 LOCAL_INCLUDE_RE = re.compile(r'^\s*#\s*include\s+"([^"]+)"\s*(?://.*)?$')
+SYSTEM_INCLUDE_RE = re.compile(r'^\s*#\s*include\s*<([^>]+)>\s*(?://.*)?$')
+
+# Standard library & SIMD headers hoisted to global scope before opening the internal C++ namespace.
+HOISTED_SYSTEM_HEADERS = {
+    "algorithm",
+    "array",
+    "assert.h",
+    "atomic",
+    "cassert",
+    "cfenv",
+    "cfloat",
+    "cmath",
+    "condition_variable",
+    "cstdarg",
+    "cstddef",
+    "cstdint",
+    "cstdio",
+    "cstdlib",
+    "cstring",
+    "functional",
+    "immintrin.h",
+    "limits",
+    "mutex",
+    "new",
+    "stdbool.h",
+    "stddef.h",
+    "stdint.h",
+    "stdio.h",
+    "type_traits",
+    "utility",
+}
 
 
 def deterministic_guid(rel_asset_path: str) -> str:
@@ -271,13 +302,20 @@ def detect_unclosed_defines(cpp_text: str) -> list[str]:
     return [name for name in defined_order if name in active]
 
 
+def filter_system_include(line: str) -> str:
+    sm = SYSTEM_INCLUDE_RE.match(line)
+    if sm and sm.group(1) in HOISTED_SYSTEM_HEADERS:
+        return f"// [sync-webgl-cpu-plugin] <{sm.group(1)}> hoisted to global scope"
+    return line
+
+
 def expand_vecmathlib(source_dir: Path) -> str:
     vec_lines = read_lf(source_dir / "astcenc_vecmathlib.h").split("\n")
     out: list[str] = []
     for line in vec_lines:
         m = LOCAL_INCLUDE_RE.match(line)
         if not m:
-            out.append(line)
+            out.append(filter_system_include(line))
             continue
         inc_name = m.group(1)
         if inc_name in WASM_VECMATH_SUBHEADERS:
@@ -287,7 +325,7 @@ def expand_vecmathlib(source_dir: Path) -> str:
                 sub_m = LOCAL_INCLUDE_RE.match(sub_line)
                 if sub_m:
                     raise RuntimeError(f"Unexpected nested local include '{sub_m.group(1)}' inside {inc_name}")
-                out.append(sub_line)
+                out.append(filter_system_include(sub_line))
             out.append(f"// --- END INLINED {inc_name} ---")
         elif inc_name in UNUSED_ISA_SUBHEADERS:
             out.append(f'#error "{inc_name} should not be included in WebAssembly target builds"')
@@ -308,7 +346,7 @@ def expand_top_header(source_dir: Path, header_name: str, emitted: set[str]) -> 
     for line in lines:
         m = LOCAL_INCLUDE_RE.match(line)
         if not m:
-            out.append(line)
+            out.append(filter_system_include(line))
             continue
         inc_name = m.group(1)
         if inc_name in emitted:
@@ -409,6 +447,48 @@ def generate_unity_build_cpp(submodule_dir: Path) -> str:
     #define ASTCENC_SVE 0
     #define ASTCENC_X86_GATHERS 0
 #endif
+
+// Hoist standard C/C++ and SIMD headers to global scope before opening the internal namespace.
+#include <algorithm>
+#include <array>
+#include <assert.h>
+#include <atomic>
+#include <cassert>
+#include <cfenv>
+#include <cfloat>
+#include <cmath>
+#include <condition_variable>
+#include <cstdarg>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <mutex>
+#include <new>
+#include <stdio.h>
+#include <type_traits>
+#include <utility>
+#if ASTCENC_SSE != 0 || ASTCENC_AVX != 0 || ASTCENC_POPCNT != 0
+    #include <immintrin.h>
+#endif
+
+// Isolate all internal C++ symbols of ARM astc-encoder inside a dedicated namespace so wasm-ld
+// does not collide with Unity's WebGLSupport_CoreModule_Dynamic.a built-in ASTC codec symbols
+// (e.g. init_partition_tables, quant_mode_table, encode_ise, decode_ise, astc::rand, float_to_sf16).
+// Public `extern "C"` astcenc_* API functions keep unmangled global C linkage for IL2CPP P/Invoke.
+namespace aperture_astcenc_webgl {{
+// Preserve standard math overloads (e.g. abs(int)) alongside astcenc's vfloat4/vint4 vector overloads.
+using std::abs;
+using std::ceil;
+using std::fabs;
+using std::floor;
+using std::max;
+using std::min;
+using std::round;
+using std::sqrt;
 """
     )
 
@@ -446,7 +526,7 @@ def generate_unity_build_cpp(submodule_dir: Path) -> str:
                     raise RuntimeError(f"Unresolved local include '{inc_name}' in {cpp_name}")
                 unit_lines.append(f'// [sync-webgl-cpu-plugin] "{inc_name}" inlined above')
             else:
-                unit_lines.append(line)
+                unit_lines.append(filter_system_include(line))
 
         for macro_name in unclosed_defs:
             unit_lines.append(f"#ifdef {macro_name}")
@@ -461,6 +541,8 @@ def generate_unity_build_cpp(submodule_dir: Path) -> str:
 
     chunks.append(
         """
+} // namespace aperture_astcenc_webgl
+
 // Diagnostic helper queryable by WebAssembly test harnesses to verify active compile-time ISA path
 // (returns 41 when compiled with -msimd128 -> SSE4.1-on-Wasm-SIMD128, or 0 for 4-wide scalar fallback).
 extern "C" int astcenc_webgl_compiled_isa()

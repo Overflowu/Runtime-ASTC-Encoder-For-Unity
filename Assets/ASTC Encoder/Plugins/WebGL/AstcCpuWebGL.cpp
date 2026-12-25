@@ -80,6 +80,48 @@
     #define ASTCENC_X86_GATHERS 0
 #endif
 
+// Hoist standard C/C++ and SIMD headers to global scope before opening the internal namespace.
+#include <algorithm>
+#include <array>
+#include <assert.h>
+#include <atomic>
+#include <cassert>
+#include <cfenv>
+#include <cfloat>
+#include <cmath>
+#include <condition_variable>
+#include <cstdarg>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <mutex>
+#include <new>
+#include <stdio.h>
+#include <type_traits>
+#include <utility>
+#if ASTCENC_SSE != 0 || ASTCENC_AVX != 0 || ASTCENC_POPCNT != 0
+    #include <immintrin.h>
+#endif
+
+// Isolate all internal C++ symbols of ARM astc-encoder inside a dedicated namespace so wasm-ld
+// does not collide with Unity's WebGLSupport_CoreModule_Dynamic.a built-in ASTC codec symbols
+// (e.g. init_partition_tables, quant_mode_table, encode_ise, decode_ise, astc::rand, float_to_sf16).
+// Public `extern "C"` astcenc_* API functions keep unmangled global C linkage for IL2CPP P/Invoke.
+namespace aperture_astcenc_webgl {
+// Preserve standard math overloads (e.g. abs(int)) alongside astcenc's vfloat4/vint4 vector overloads.
+using std::abs;
+using std::ceil;
+using std::fabs;
+using std::floor;
+using std::max;
+using std::min;
+using std::round;
+using std::sqrt;
+
 // ============================================================================
 // BEGIN HEADER: astcenc.h
 // ============================================================================
@@ -255,14 +297,14 @@
 #define ASTCENC_INCLUDED
 
 #if defined(__cplusplus)
-	#include <cstddef>
-	#include <cstdint>
+// [sync-webgl-cpu-plugin] <cstddef> hoisted to global scope
+// [sync-webgl-cpu-plugin] <cstdint> hoisted to global scope
 
 	#define ASTCENC_EXTERN_C extern "C"
 #else
-	#include <stddef.h>
-	#include <stdint.h>
-	#include <stdbool.h>
+// [sync-webgl-cpu-plugin] <stddef.h> hoisted to global scope
+// [sync-webgl-cpu-plugin] <stdint.h> hoisted to global scope
+// [sync-webgl-cpu-plugin] <stdbool.h> hoisted to global scope
 
 	#define ASTCENC_EXTERN_C
 #endif
@@ -1009,10 +1051,10 @@ ASTCENC_PUBLIC const char* astcenc_get_error_string(
 #ifndef ASTC_MATHLIB_H_INCLUDED
 #define ASTC_MATHLIB_H_INCLUDED
 
-#include <cassert>
-#include <cstdint>
-#include <cmath>
-#include <cstring>
+// [sync-webgl-cpu-plugin] <cassert> hoisted to global scope
+// [sync-webgl-cpu-plugin] <cstdint> hoisted to global scope
+// [sync-webgl-cpu-plugin] <cmath> hoisted to global scope
+// [sync-webgl-cpu-plugin] <cstring> hoisted to global scope
 
 #ifndef ASTCENC_POPCNT
   #if defined(__POPCNT__)
@@ -1096,7 +1138,7 @@ ASTCENC_PUBLIC const char* astcenc_get_error_string(
 #endif
 
 #if ASTCENC_SSE != 0 || ASTCENC_AVX != 0 || ASTCENC_POPCNT != 0
-	#include <immintrin.h>
+// [sync-webgl-cpu-plugin] <immintrin.h> hoisted to global scope
 #endif
 
 /* ============================================================================
@@ -1610,7 +1652,7 @@ uint64_t rand(uint64_t state[2]);
 #define ASTC_VECMATHLIB_H_INCLUDED
 
 #if ASTCENC_SSE != 0 || ASTCENC_AVX != 0
-	#include <immintrin.h>
+// [sync-webgl-cpu-plugin] <immintrin.h> hoisted to global scope
 #endif
 
 #if ASTCENC_SVE != 0
@@ -1678,8 +1720,8 @@ template<typename T> T gatherf_byte_inds(const float* base, const uint8_t* indic
 	#error "Include astcenc_vecmathlib.h, do not include directly"
 #endif
 
-#include <cstdio>
-#include <cstring>
+// [sync-webgl-cpu-plugin] <cstdio> hoisted to global scope
+// [sync-webgl-cpu-plugin] <cstring> hoisted to global scope
 
 // ============================================================================
 // vfloat4 data type
@@ -3023,8 +3065,8 @@ ASTCENC_SIMD_INLINE int popcount(uint64_t v)
 	#error "Include astcenc_vecmathlib.h, do not include directly"
 #endif
 
-#include <cstdio>
-#include <limits>
+// [sync-webgl-cpu-plugin] <cstdio> hoisted to global scope
+// [sync-webgl-cpu-plugin] <limits> hoisted to global scope
 
 // ============================================================================
 // vint4 operators and functions
@@ -3480,8 +3522,8 @@ ASTCENC_SIMD_INLINE void print(vmask4 a)
 	#error "Include astcenc_vecmathlib.h, do not include directly"
 #endif
 
-#include <cstdio>
-#include <cstring>
+// [sync-webgl-cpu-plugin] <cstdio> hoisted to global scope
+// [sync-webgl-cpu-plugin] <cstring> hoisted to global scope
 
 // ============================================================================
 // vfloat4 data type
@@ -4825,8 +4867,8 @@ ASTCENC_SIMD_INLINE int popcount(uint64_t v)
 	#error "Include astcenc_vecmathlib.h, do not include directly"
 #endif
 
-#include <cstdio>
-#include <limits>
+// [sync-webgl-cpu-plugin] <cstdio> hoisted to global scope
+// [sync-webgl-cpu-plugin] <limits> hoisted to global scope
 
 // ============================================================================
 // vint4 operators and functions
@@ -5273,8 +5315,8 @@ ASTCENC_SIMD_INLINE void print(vmask4 a)
 	#error "Include astcenc_vecmathlib.h, do not include directly"
 #endif
 
-#include <cstdio>
-#include <limits>
+// [sync-webgl-cpu-plugin] <cstdio> hoisted to global scope
+// [sync-webgl-cpu-plugin] <limits> hoisted to global scope
 
 // ============================================================================
 // vint4 operators and functions
@@ -5723,8 +5765,8 @@ ASTCENC_SIMD_INLINE void print(vmask4 a)
 	#error "Include astcenc_vecmathlib.h, do not include directly"
 #endif
 
-#include <cstdio>
-#include <limits>
+// [sync-webgl-cpu-plugin] <cstdio> hoisted to global scope
+// [sync-webgl-cpu-plugin] <limits> hoisted to global scope
 
 // ============================================================================
 // vint4 operators and functions
@@ -6175,10 +6217,10 @@ ASTCENC_SIMD_INLINE void print(vmask4 a)
 	#error "Include astcenc_vecmathlib.h, do not include directly"
 #endif
 
-#include <algorithm>
-#include <cstdio>
-#include <cstring>
-#include <cfenv>
+// [sync-webgl-cpu-plugin] <algorithm> hoisted to global scope
+// [sync-webgl-cpu-plugin] <cstdio> hoisted to global scope
+// [sync-webgl-cpu-plugin] <cstring> hoisted to global scope
+// [sync-webgl-cpu-plugin] <cfenv> hoisted to global scope
 
 // ============================================================================
 // vfloat4 data type
@@ -7396,8 +7438,8 @@ ASTCENC_SIMD_INLINE void store_lanes_masked(uint8_t* base, vint4 data, vmask4 ma
 	#error "Include astcenc_vecmathlib.h, do not include directly"
 #endif
 
-#include <cstdio>
-#include <limits>
+// [sync-webgl-cpu-plugin] <cstdio> hoisted to global scope
+// [sync-webgl-cpu-plugin] <limits> hoisted to global scope
 
 // ============================================================================
 // vint4 operators and functions
@@ -7868,10 +7910,10 @@ ASTCENC_SIMD_INLINE void print(vmask4 a)
 	#error "Include astcenc_vecmathlib.h, do not include directly"
 #endif
 
-#include <algorithm>
-#include <cstdio>
-#include <cstring>
-#include <cfenv>
+// [sync-webgl-cpu-plugin] <algorithm> hoisted to global scope
+// [sync-webgl-cpu-plugin] <cstdio> hoisted to global scope
+// [sync-webgl-cpu-plugin] <cstring> hoisted to global scope
+// [sync-webgl-cpu-plugin] <cfenv> hoisted to global scope
 
 // ============================================================================
 // vfloat4 data type
@@ -9089,8 +9131,8 @@ ASTCENC_SIMD_INLINE void store_lanes_masked(uint8_t* base, vint4 data, vmask4 ma
 	#error "Include astcenc_vecmathlib.h, do not include directly"
 #endif
 
-#include <cstdio>
-#include <limits>
+// [sync-webgl-cpu-plugin] <cstdio> hoisted to global scope
+// [sync-webgl-cpu-plugin] <limits> hoisted to global scope
 
 // ============================================================================
 // vint4 operators and functions
@@ -9962,15 +10004,15 @@ struct processed_line4
 #ifndef ASTCENC_INTERNAL_INCLUDED
 #define ASTCENC_INTERNAL_INCLUDED
 
-#include <algorithm>
-#include <cstddef>
-#include <cstdint>
+// [sync-webgl-cpu-plugin] <algorithm> hoisted to global scope
+// [sync-webgl-cpu-plugin] <cstddef> hoisted to global scope
+// [sync-webgl-cpu-plugin] <cstdint> hoisted to global scope
 #if defined(ASTCENC_DIAGNOSTICS)
-	#include <cstdio>
+// [sync-webgl-cpu-plugin] <cstdio> hoisted to global scope
 #endif
-#include <cstdlib>
-#include <limits>
-#include <type_traits>
+// [sync-webgl-cpu-plugin] <cstdlib> hoisted to global scope
+// [sync-webgl-cpu-plugin] <limits> hoisted to global scope
+// [sync-webgl-cpu-plugin] <type_traits> hoisted to global scope
 
 // [sync-webgl-cpu-plugin] "astcenc.h" already inlined above
 // [sync-webgl-cpu-plugin] "astcenc_mathlib.h" already inlined above
@@ -12436,10 +12478,10 @@ void trace_add_data(const char* key, size_t value);
 #ifndef ASTCENC_INTERNAL_ENTRY_INCLUDED
 #define ASTCENC_INTERNAL_ENTRY_INCLUDED
 
-#include <atomic>
-#include <condition_variable>
-#include <functional>
-#include <mutex>
+// [sync-webgl-cpu-plugin] <atomic> hoisted to global scope
+// [sync-webgl-cpu-plugin] <condition_variable> hoisted to global scope
+// [sync-webgl-cpu-plugin] <functional> hoisted to global scope
+// [sync-webgl-cpu-plugin] <mutex> hoisted to global scope
 
 // [sync-webgl-cpu-plugin] "astcenc_internal.h" already inlined above
 
@@ -12784,7 +12826,7 @@ struct astcenc_context
 
 // [sync-webgl-cpu-plugin] "astcenc_internal.h" inlined above
 
-#include <cassert>
+// [sync-webgl-cpu-plugin] <cassert> hoisted to global scope
 
 /**
  * @brief Compute the average RGB color of each partition.
@@ -14975,8 +15017,8 @@ void init_block_size_descriptor(
  * without needing additional storage.
  */
 
-#include <stdio.h>
-#include <assert.h>
+// [sync-webgl-cpu-plugin] <stdio.h> hoisted to global scope
+// [sync-webgl-cpu-plugin] <assert.h> hoisted to global scope
 
 // [sync-webgl-cpu-plugin] "astcenc_internal.h" inlined above
 
@@ -17110,7 +17152,7 @@ uint8_t pack_color_endpoints(
 // under the License.
 // ----------------------------------------------------------------------------
 
-#include <utility>
+// [sync-webgl-cpu-plugin] <utility> hoisted to global scope
 
 /**
  * @brief Functions for color unquantization.
@@ -18148,7 +18190,7 @@ void unpack_color_endpoints(
 // [sync-webgl-cpu-plugin] "astcenc_internal.h" inlined above
 // [sync-webgl-cpu-plugin] "astcenc_diagnostic_trace.h" inlined above
 
-#include <cassert>
+// [sync-webgl-cpu-plugin] <cassert> hoisted to global scope
 
 /**
  * @brief Merge two planes of endpoints into a single vector.
@@ -19619,7 +19661,7 @@ END_OF_TESTS:
 
 // [sync-webgl-cpu-plugin] "astcenc_internal.h" inlined above
 
-#include <cassert>
+// [sync-webgl-cpu-plugin] <cassert> hoisted to global scope
 
 /**
  * @brief Generate a prefix-sum array using the Brent-Kung algorithm.
@@ -20179,8 +20221,8 @@ size_t init_compute_averages(
 
 // [sync-webgl-cpu-plugin] "astcenc_internal.h" inlined above
 
-#include <stdio.h>
-#include <assert.h>
+// [sync-webgl-cpu-plugin] <stdio.h> hoisted to global scope
+// [sync-webgl-cpu-plugin] <assert.h> hoisted to global scope
 
 /**
  * @brief Compute the integer linear interpolation of two color endpoints.
@@ -20805,11 +20847,11 @@ float compute_symbolic_block_difference_1plane_1partition(
 
 #if defined(ASTCENC_DIAGNOSTICS)
 
-#include <cassert>
-#include <cstdarg>
-#include <cstdio>
-#include <cmath>
-#include <limits>
+// [sync-webgl-cpu-plugin] <cassert> hoisted to global scope
+// [sync-webgl-cpu-plugin] <cstdarg> hoisted to global scope
+// [sync-webgl-cpu-plugin] <cstdio> hoisted to global scope
+// [sync-webgl-cpu-plugin] <cmath> hoisted to global scope
+// [sync-webgl-cpu-plugin] <limits> hoisted to global scope
 #include <string>
 
 // [sync-webgl-cpu-plugin] "astcenc_diagnostic_trace.h" inlined above
@@ -21063,9 +21105,9 @@ void trace_add_data(
  * @brief Functions for the library entrypoint.
  */
 
-#include <array>
-#include <cstring>
-#include <new>
+// [sync-webgl-cpu-plugin] <array> hoisted to global scope
+// [sync-webgl-cpu-plugin] <cstring> hoisted to global scope
+// [sync-webgl-cpu-plugin] <new> hoisted to global scope
 
 // [sync-webgl-cpu-plugin] "astcenc.h" inlined above
 // [sync-webgl-cpu-plugin] "astcenc_diagnostic_trace.h" inlined above
@@ -22661,7 +22703,7 @@ const char* astcenc_get_error_string(
  * lines for endpoint selection.
  */
 
-#include <limits>
+// [sync-webgl-cpu-plugin] <limits> hoisted to global scope
 // [sync-webgl-cpu-plugin] "astcenc_internal.h" inlined above
 
 /**
@@ -23423,7 +23465,7 @@ unsigned int find_best_partition_candidates(
  * @brief Functions for computing color endpoints and texel weights.
  */
 
-#include <cassert>
+// [sync-webgl-cpu-plugin] <cassert> hoisted to global scope
 
 // [sync-webgl-cpu-plugin] "astcenc_internal.h" inlined above
 // [sync-webgl-cpu-plugin] "astcenc_vecmathlib.h" inlined above
@@ -25079,8 +25121,8 @@ void recompute_ideal_colors_2planes(
  * @brief Functions for creating in-memory ASTC image structures.
  */
 
-#include <cassert>
-#include <cstring>
+// [sync-webgl-cpu-plugin] <cassert> hoisted to global scope
+// [sync-webgl-cpu-plugin] <cstring> hoisted to global scope
 
 // [sync-webgl-cpu-plugin] "astcenc_internal.h" inlined above
 
@@ -25662,7 +25704,7 @@ void store_image_block(
 
 // [sync-webgl-cpu-plugin] "astcenc_internal.h" inlined above
 
-#include <array>
+// [sync-webgl-cpu-plugin] <array> hoisted to global scope
 
 /** @brief Unpacked quint triplets <low,middle,high> for each packed value */
 // TODO: Bitpack these into a uint16_t?
@@ -28617,7 +28659,7 @@ bool is_legal_3d_block_size(
 // [sync-webgl-cpu-plugin] "astcenc_internal.h" inlined above
 // [sync-webgl-cpu-plugin] "astcenc_vecmathlib.h" inlined above
 
-#include <assert.h>
+// [sync-webgl-cpu-plugin] <assert.h> hoisted to global scope
 
 /**
  * @brief Compute the errors of the endpoint line options for one partition.
@@ -30869,7 +30911,7 @@ const int8_t quant_mode_table[10][128] {
 
 // [sync-webgl-cpu-plugin] "astcenc_internal.h" inlined above
 
-#include <cassert>
+// [sync-webgl-cpu-plugin] <cassert> hoisted to global scope
 
 /**
  * @brief Reverse bits in a byte.
@@ -31452,10 +31494,10 @@ void physical_to_symbolic(
 // [sync-webgl-cpu-plugin] "astcenc_internal.h" inlined above
 // [sync-webgl-cpu-plugin] "astcenc_vecmathlib.h" inlined above
 
-#include <stdio.h>
-#include <cassert>
-#include <cstring>
-#include <cfloat>
+// [sync-webgl-cpu-plugin] <stdio.h> hoisted to global scope
+// [sync-webgl-cpu-plugin] <cassert> hoisted to global scope
+// [sync-webgl-cpu-plugin] <cstring> hoisted to global scope
+// [sync-webgl-cpu-plugin] <cfloat> hoisted to global scope
 
 static constexpr unsigned int ANGULAR_STEPS { 32 };
 
@@ -32068,6 +32110,8 @@ const quant_and_transfer_table quant_and_xfer_tables[12] {
     #undef _
 #endif
 // END SOURCE: astcenc_weight_quant_xfer_tables.cpp
+
+} // namespace aperture_astcenc_webgl
 
 // Diagnostic helper queryable by WebAssembly test harnesses to verify active compile-time ISA path
 // (returns 41 when compiled with -msimd128 -> SSE4.1-on-Wasm-SIMD128, or 0 for 4-wide scalar fallback).

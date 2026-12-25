@@ -798,6 +798,11 @@ namespace Aperture.Astcenc.Runtime
                 return CompressCubemapSoftwareFallback(source, options, targetAstcFmt);
             }
 
+            if (options.Backend == EncodeBackend.Cpu || (options.Backend == EncodeBackend.Auto && !IsSyncGpuSupported))
+            {
+                return CompressCubemapCpu(source, options);
+            }
+
             if (UseWebGLGpu)
             {
                 return AstcWebGLGpuBackend.CompressCubemap(source, options);
@@ -808,7 +813,7 @@ namespace Aperture.Astcenc.Runtime
 
         /// <summary>
         /// Asynchronously compresses all 6 faces (and optional mipmaps) into a new ASTC Cubemap.
-        /// Supports WebGL 2.0, Unity 6 WebGPU, and <see cref="AstcCompressOptions.FallbackToSoftwareDecompress"/>.
+        /// Supports WebGL 2.0, Unity 6 WebGPU, CPU fallback, and <see cref="AstcCompressOptions.FallbackToSoftwareDecompress"/>.
         /// </summary>
         public static async Task<Cubemap> CompressCubemapAsync(this Cubemap source, AstcCompressOptions options, CancellationToken cancellationToken = default)
         {
@@ -822,6 +827,11 @@ namespace Aperture.Astcenc.Runtime
             if (options.FallbackToSoftwareDecompress && TryResolveFallbackTargetFormat(source.graphicsFormat, options, out GraphicsFormat targetAstcFmt) && !CanCreateAstcTexture(targetAstcFmt))
             {
                 return await CompressCubemapSoftwareFallbackAsync(source, options, targetAstcFmt, cancellationToken);
+            }
+
+            if (options.Backend == EncodeBackend.Cpu || (options.Backend == EncodeBackend.Auto && !IsGpuSupported))
+            {
+                return await CompressCubemapCpuAsync(source, options, cancellationToken);
             }
 
             if (UseWebGLGpu)
@@ -859,6 +869,11 @@ namespace Aperture.Astcenc.Runtime
                 return CompressTexture2DArraySoftwareFallback(source, options, targetAstcFmt);
             }
 
+            if (options.Backend == EncodeBackend.Cpu || (options.Backend == EncodeBackend.Auto && !IsSyncGpuSupported))
+            {
+                return CompressTexture2DArrayCpu(source, options);
+            }
+
             if (UseWebGLGpu)
             {
                 return AstcWebGLGpuBackend.CompressTexture2DArray(source, options);
@@ -869,7 +884,7 @@ namespace Aperture.Astcenc.Runtime
 
         /// <summary>
         /// Asynchronously compresses all slices (and optional mipmaps) into a new ASTC Texture2DArray.
-        /// Supports WebGL 2.0, Unity 6 WebGPU, and <see cref="AstcCompressOptions.FallbackToSoftwareDecompress"/>.
+        /// Supports WebGL 2.0, Unity 6 WebGPU, CPU fallback, and <see cref="AstcCompressOptions.FallbackToSoftwareDecompress"/>.
         /// </summary>
         public static async Task<Texture2DArray> CompressTexture2DArrayAsync(this Texture2DArray source, AstcCompressOptions options, CancellationToken cancellationToken = default)
         {
@@ -883,6 +898,11 @@ namespace Aperture.Astcenc.Runtime
             if (options.FallbackToSoftwareDecompress && TryResolveFallbackTargetFormat(source.graphicsFormat, options, out GraphicsFormat targetAstcFmt) && !CanCreateAstcTexture(targetAstcFmt))
             {
                 return await CompressTexture2DArraySoftwareFallbackAsync(source, options, targetAstcFmt, cancellationToken);
+            }
+
+            if (options.Backend == EncodeBackend.Cpu || (options.Backend == EncodeBackend.Auto && !IsGpuSupported))
+            {
+                return await CompressTexture2DArrayCpuAsync(source, options, cancellationToken);
             }
 
             if (UseWebGLGpu)
@@ -1411,7 +1431,7 @@ namespace Aperture.Astcenc.Runtime
             return AstcStripConfig.ValidateEncodingArgsWithLog(options.BlockSize, options.Quality, isHdr);
         }
 
-        private static Texture ExtractSliceForFallback(Texture source, int slice, int srcMipCount, out bool ownsTexture)
+        private static Texture ExtractSliceForFallback(Texture source, int slice, int srcMipCount, out bool ownsTexture, bool generateCpuMipmaps = false)
         {
             ownsTexture = false;
             int width = source.width;
@@ -1420,28 +1440,34 @@ namespace Aperture.Astcenc.Runtime
 
             if (source is Cubemap cube && cube.isReadable)
             {
-                TextureCreationFlags flags = srcMipCount > 1 ? TextureCreationFlags.MipChain : TextureCreationFlags.None;
-                var tex = new Texture2D(width, height, srcFmt, srcMipCount, flags);
+                bool genMips = generateCpuMipmaps && srcMipCount <= 1;
+                TextureCreationFlags flags = (srcMipCount > 1 || genMips) ? TextureCreationFlags.MipChain : TextureCreationFlags.None;
+                var tex = genMips
+                    ? new Texture2D(width, height, srcFmt, flags)
+                    : new Texture2D(width, height, srcFmt, srcMipCount, flags);
                 for (int m = 0; m < srcMipCount; m++)
                 {
                     var mipData = cube.GetPixelData<byte>(m, (CubemapFace)slice);
                     tex.SetPixelData(mipData, m);
                 }
-                tex.Apply(false, false);
+                tex.Apply(genMips, false);
                 ownsTexture = true;
                 return tex;
             }
 
             if (source is Texture2DArray arr && arr.isReadable)
             {
-                TextureCreationFlags flags = srcMipCount > 1 ? TextureCreationFlags.MipChain : TextureCreationFlags.None;
-                var tex = new Texture2D(width, height, srcFmt, srcMipCount, flags);
+                bool genMips = generateCpuMipmaps && srcMipCount <= 1;
+                TextureCreationFlags flags = (srcMipCount > 1 || genMips) ? TextureCreationFlags.MipChain : TextureCreationFlags.None;
+                var tex = genMips
+                    ? new Texture2D(width, height, srcFmt, flags)
+                    : new Texture2D(width, height, srcFmt, srcMipCount, flags);
                 for (int m = 0; m < srcMipCount; m++)
                 {
                     var mipData = arr.GetPixelData<byte>(m, slice);
                     tex.SetPixelData(mipData, m);
                 }
-                tex.Apply(false, false);
+                tex.Apply(genMips, false);
                 ownsTexture = true;
                 return tex;
             }
@@ -1558,6 +1584,336 @@ namespace Aperture.Astcenc.Runtime
                 }
             }
             return true;
+        }
+
+        private static Cubemap CompressCubemapCpu(Cubemap source, AstcCompressOptions options)
+        {
+            if (!TryResolveFallbackTargetFormat(source.graphicsFormat, options, out GraphicsFormat targetAstcFmt))
+                return null;
+
+            if (!AstcCpuBackend.IsSupported)
+            {
+                Debug.LogError("CPU ASTC Cubemap compression requires native/WASM astc-encoder support.");
+                return null;
+            }
+
+            if (!source.isReadable)
+            {
+                Debug.LogError("CPU ASTC Cubemap compression requires a readable Cubemap (isReadable == true).");
+                return null;
+            }
+
+            if (!CanCreateAstcTexture(targetAstcFmt))
+            {
+                Debug.LogError($"ASTC Cubemap format '{targetAstcFmt}' is not supported on this device. Enable FallbackToSoftwareDecompress to software-decode.");
+                return null;
+            }
+
+            int width = source.width;
+            int srcMipCount = options.IncludeMipmaps ? Math.Max(1, source.mipmapCount) : 1;
+            bool genCpuMips = options.GenerateMipmaps && source.mipmapCount <= 1;
+            int outMipCount = genCpuMips ? AstcGpuBackend.CalculateFullMipCount(width, width) : srcMipCount;
+
+            AstcCompressOptions cpuOpts = options;
+            cpuOpts.Backend = EncodeBackend.Cpu;
+            cpuOpts.IncludeMipmaps = outMipCount > 1;
+            cpuOpts.GenerateMipmaps = false;
+
+            TextureCreationFlags flags = outMipCount > 1 ? TextureCreationFlags.MipChain : TextureCreationFlags.None;
+            var dst = new Cubemap(width, targetAstcFmt, flags, outMipCount);
+            try
+            {
+                dst.name = source.name;
+                for (int face = 0; face < 6; face++)
+                {
+                    Texture sliceTex = ExtractSliceForFallback(source, face, srcMipCount, out bool ownsTex, genCpuMips);
+                    if (sliceTex == null)
+                    {
+                        UnityEngine.Object.DestroyImmediate(dst);
+                        return null;
+                    }
+
+                    try
+                    {
+                        using AstcRaw raw = sliceTex.CompressTexture(cpuOpts);
+                        if (raw == null)
+                        {
+                            UnityEngine.Object.DestroyImmediate(dst);
+                            return null;
+                        }
+                        int capturedFace = face;
+                        AstcGpuBackend.UploadSliceMipsFromRaw(raw, width, width, outMipCount, sliceCount: 1, options.BlockSize,
+                            (view, _, mip) => dst.SetPixelData(view, mip, (CubemapFace)capturedFace));
+                    }
+                    finally
+                    {
+                        if (ownsTex && sliceTex != null)
+                        {
+                            if (sliceTex is RenderTexture rt) rt.Release();
+                            UnityEngine.Object.DestroyImmediate(sliceTex);
+                        }
+                    }
+                }
+
+                dst.Apply(false, options.MakeNoLongerReadable);
+                return dst;
+            }
+            catch
+            {
+                UnityEngine.Object.DestroyImmediate(dst);
+                throw;
+            }
+        }
+
+        private static async Task<Cubemap> CompressCubemapCpuAsync(
+            Cubemap source,
+            AstcCompressOptions options,
+            CancellationToken cancellationToken)
+        {
+            if (!TryResolveFallbackTargetFormat(source.graphicsFormat, options, out GraphicsFormat targetAstcFmt))
+                return null;
+
+            if (!AstcCpuBackend.IsSupported)
+            {
+                Debug.LogError("CPU ASTC Cubemap compression requires native/WASM astc-encoder support.");
+                return null;
+            }
+
+            if (!source.isReadable)
+            {
+                Debug.LogError("CPU ASTC Cubemap compression requires a readable Cubemap (isReadable == true).");
+                return null;
+            }
+
+            if (!CanCreateAstcTexture(targetAstcFmt))
+            {
+                Debug.LogError($"ASTC Cubemap format '{targetAstcFmt}' is not supported on this device. Enable FallbackToSoftwareDecompress to software-decode.");
+                return null;
+            }
+
+            int width = source.width;
+            string texName = source.name;
+            int srcMipCount = options.IncludeMipmaps ? Math.Max(1, source.mipmapCount) : 1;
+            bool genCpuMips = options.GenerateMipmaps && source.mipmapCount <= 1;
+            int outMipCount = genCpuMips ? AstcGpuBackend.CalculateFullMipCount(width, width) : srcMipCount;
+
+            AstcCompressOptions cpuOpts = options;
+            cpuOpts.Backend = EncodeBackend.Cpu;
+            cpuOpts.IncludeMipmaps = outMipCount > 1;
+            cpuOpts.GenerateMipmaps = false;
+
+            TextureCreationFlags flags = outMipCount > 1 ? TextureCreationFlags.MipChain : TextureCreationFlags.None;
+            var dst = new Cubemap(width, targetAstcFmt, flags, outMipCount);
+            try
+            {
+                dst.name = texName;
+                for (int face = 0; face < 6; face++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    Texture sliceTex = ExtractSliceForFallback(source, face, srcMipCount, out bool ownsTex, genCpuMips);
+                    if (sliceTex == null)
+                    {
+                        UnityEngine.Object.DestroyImmediate(dst);
+                        return null;
+                    }
+
+                    try
+                    {
+                        using AstcRaw raw = await sliceTex.CompressTextureAsync(cpuOpts, cancellationToken);
+                        if (raw == null)
+                        {
+                            UnityEngine.Object.DestroyImmediate(dst);
+                            return null;
+                        }
+                        int capturedFace = face;
+                        AstcGpuBackend.UploadSliceMipsFromRaw(raw, width, width, outMipCount, sliceCount: 1, options.BlockSize,
+                            (view, _, mip) => dst.SetPixelData(view, mip, (CubemapFace)capturedFace));
+                    }
+                    finally
+                    {
+                        if (ownsTex && sliceTex != null)
+                        {
+                            if (sliceTex is RenderTexture rt) rt.Release();
+                            UnityEngine.Object.DestroyImmediate(sliceTex);
+                        }
+                    }
+                }
+
+                dst.Apply(false, options.MakeNoLongerReadable);
+                return dst;
+            }
+            catch
+            {
+                UnityEngine.Object.DestroyImmediate(dst);
+                throw;
+            }
+        }
+
+        private static Texture2DArray CompressTexture2DArrayCpu(Texture2DArray source, AstcCompressOptions options)
+        {
+            if (!TryResolveFallbackTargetFormat(source.graphicsFormat, options, out GraphicsFormat targetAstcFmt))
+                return null;
+
+            if (!AstcCpuBackend.IsSupported)
+            {
+                Debug.LogError("CPU ASTC Texture2DArray compression requires native/WASM astc-encoder support.");
+                return null;
+            }
+
+            if (!source.isReadable)
+            {
+                Debug.LogError("CPU ASTC Texture2DArray compression requires a readable Texture2DArray (isReadable == true).");
+                return null;
+            }
+
+            if (!CanCreateAstcTexture(targetAstcFmt))
+            {
+                Debug.LogError($"ASTC Texture2DArray format '{targetAstcFmt}' is not supported on this device. Enable FallbackToSoftwareDecompress to software-decode.");
+                return null;
+            }
+
+            int width = source.width;
+            int height = source.height;
+            int depth = source.depth;
+            int srcMipCount = options.IncludeMipmaps ? Math.Max(1, source.mipmapCount) : 1;
+            bool genCpuMips = options.GenerateMipmaps && source.mipmapCount <= 1;
+            int outMipCount = genCpuMips ? AstcGpuBackend.CalculateFullMipCount(width, height) : srcMipCount;
+
+            AstcCompressOptions cpuOpts = options;
+            cpuOpts.Backend = EncodeBackend.Cpu;
+            cpuOpts.IncludeMipmaps = outMipCount > 1;
+            cpuOpts.GenerateMipmaps = false;
+
+            TextureCreationFlags flags = outMipCount > 1 ? TextureCreationFlags.MipChain : TextureCreationFlags.None;
+            var dst = new Texture2DArray(width, height, depth, targetAstcFmt, flags, outMipCount);
+            try
+            {
+                dst.name = source.name;
+                for (int slice = 0; slice < depth; slice++)
+                {
+                    Texture sliceTex = ExtractSliceForFallback(source, slice, srcMipCount, out bool ownsTex, genCpuMips);
+                    if (sliceTex == null)
+                    {
+                        UnityEngine.Object.DestroyImmediate(dst);
+                        return null;
+                    }
+
+                    try
+                    {
+                        using AstcRaw raw = sliceTex.CompressTexture(cpuOpts);
+                        if (raw == null)
+                        {
+                            UnityEngine.Object.DestroyImmediate(dst);
+                            return null;
+                        }
+                        int capturedSlice = slice;
+                        AstcGpuBackend.UploadSliceMipsFromRaw(raw, width, height, outMipCount, sliceCount: 1, options.BlockSize,
+                            (view, _, mip) => dst.SetPixelData(view, mip, capturedSlice));
+                    }
+                    finally
+                    {
+                        if (ownsTex && sliceTex != null)
+                        {
+                            if (sliceTex is RenderTexture rt) rt.Release();
+                            UnityEngine.Object.DestroyImmediate(sliceTex);
+                        }
+                    }
+                }
+
+                dst.Apply(false, options.MakeNoLongerReadable);
+                return dst;
+            }
+            catch
+            {
+                UnityEngine.Object.DestroyImmediate(dst);
+                throw;
+            }
+        }
+
+        private static async Task<Texture2DArray> CompressTexture2DArrayCpuAsync(
+            Texture2DArray source,
+            AstcCompressOptions options,
+            CancellationToken cancellationToken)
+        {
+            if (!TryResolveFallbackTargetFormat(source.graphicsFormat, options, out GraphicsFormat targetAstcFmt))
+                return null;
+
+            if (!AstcCpuBackend.IsSupported)
+            {
+                Debug.LogError("CPU ASTC Texture2DArray compression requires native/WASM astc-encoder support.");
+                return null;
+            }
+
+            if (!source.isReadable)
+            {
+                Debug.LogError("CPU ASTC Texture2DArray compression requires a readable Texture2DArray (isReadable == true).");
+                return null;
+            }
+
+            if (!CanCreateAstcTexture(targetAstcFmt))
+            {
+                Debug.LogError($"ASTC Texture2DArray format '{targetAstcFmt}' is not supported on this device. Enable FallbackToSoftwareDecompress to software-decode.");
+                return null;
+            }
+
+            int width = source.width;
+            int height = source.height;
+            int depth = source.depth;
+            string texName = source.name;
+            int srcMipCount = options.IncludeMipmaps ? Math.Max(1, source.mipmapCount) : 1;
+            bool genCpuMips = options.GenerateMipmaps && source.mipmapCount <= 1;
+            int outMipCount = genCpuMips ? AstcGpuBackend.CalculateFullMipCount(width, height) : srcMipCount;
+
+            AstcCompressOptions cpuOpts = options;
+            cpuOpts.Backend = EncodeBackend.Cpu;
+            cpuOpts.IncludeMipmaps = outMipCount > 1;
+            cpuOpts.GenerateMipmaps = false;
+
+            TextureCreationFlags flags = outMipCount > 1 ? TextureCreationFlags.MipChain : TextureCreationFlags.None;
+            var dst = new Texture2DArray(width, height, depth, targetAstcFmt, flags, outMipCount);
+            try
+            {
+                dst.name = texName;
+                for (int slice = 0; slice < depth; slice++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    Texture sliceTex = ExtractSliceForFallback(source, slice, srcMipCount, out bool ownsTex, genCpuMips);
+                    if (sliceTex == null)
+                    {
+                        UnityEngine.Object.DestroyImmediate(dst);
+                        return null;
+                    }
+
+                    try
+                    {
+                        using AstcRaw raw = await sliceTex.CompressTextureAsync(cpuOpts, cancellationToken);
+                        if (raw == null)
+                        {
+                            UnityEngine.Object.DestroyImmediate(dst);
+                            return null;
+                        }
+                        int capturedSlice = slice;
+                        AstcGpuBackend.UploadSliceMipsFromRaw(raw, width, height, outMipCount, sliceCount: 1, options.BlockSize,
+                            (view, _, mip) => dst.SetPixelData(view, mip, capturedSlice));
+                    }
+                    finally
+                    {
+                        if (ownsTex && sliceTex != null)
+                        {
+                            if (sliceTex is RenderTexture rt) rt.Release();
+                            UnityEngine.Object.DestroyImmediate(sliceTex);
+                        }
+                    }
+                }
+
+                dst.Apply(false, options.MakeNoLongerReadable);
+                return dst;
+            }
+            catch
+            {
+                UnityEngine.Object.DestroyImmediate(dst);
+                throw;
+            }
         }
 
         private static Cubemap CompressCubemapSoftwareFallback(Cubemap source, AstcCompressOptions options, GraphicsFormat targetAstcFmt)

@@ -2443,7 +2443,7 @@ namespace Aperture.Astcenc.Runtime
             }
         }
 
-        private static unsafe void UploadSliceMipsFromRaw(
+        internal static unsafe void UploadSliceMipsFromRaw(
             AstcRaw raw,
             int width,
             int height,
