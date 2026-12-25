@@ -91,10 +91,9 @@ Located under `Assets/ASTC Encoder/Runtime/Cpu/`, `Runtime/NativeAPI/`, and `Plu
 
 ## Automated Builds, Verification & Releases (GitHub Actions)
 
-The repository includes five CI workflows under `.github/workflows/`:
+The repository includes four CI workflows under `.github/workflows/`:
 
 1. **`verify-shaders-and-code.yml`**: Validates HLSL/Compute preprocessing across all variants, checks WebGL 2.0 `#version 300 es` transpilation freshness (`generate-webgl2-shaders.py --check`) and `glslangValidator` compilation, verifies WGSL `.compute` compatibility rules for Unity 6 WebGPU, checks `Plugins/WebGL/` C++ source sync (`sync-webgl-cpu-plugin.py --check`), and verifies Unity `.meta` completeness, GUID uniqueness, and WebGL `PluginImporter` platform flags.
 2. **`build-native-plugins.yml`**: Builds all native `astc-encoder` binaries from `ThirdParty/astc-encoder` (Windows x64 AVX2 + SSE4.1, macOS Universal, iOS ARM64 + `astcenc.xcframework`, Android `arm64-v8a` / `armeabi-v7a`, Linux x64 SSE4.1) and runs an Emscripten (`emsdk`) + Node.js WebAssembly **SIMD128 & Scalar** round-trip compression/decompression PSNR verification job.
 3. **`unity-multiplatform-e2e.yml`**: Runs Unity EditMode tests (`Aperture.Astcenc.Tests`) and builds/executes end-to-end smoke tests (`AstcE2ESmokeRunner.cs`) across Linux x64, Windows x64, macOS Universal, Android ARM64, iOS ARM64, and WebGL 2.0 (via Playwright headless Chromium in `.github/scripts/run-web-e2e.mjs`).
-4. **`performance-benchmarks.yml`**: Runs cross-platform native CPU SIMD benchmarks and Unity Standalone Player GPU/CPU benchmarks, optionally syncing results into `README.md`, `README_CN.md`, `docs/Benchmarks.md`, and `docs/benchmarks/baseline.json`.
-5. **`release-package.yml`**: Packages UPM tarballs (`com.aperture.astcenc-<version>.tgz`) and Assets `.zip` archives with SHA-256 checksums on `develop` → `master` merges.
+4. **`release-package.yml`**: Packages UPM tarballs (`com.aperture.astcenc-<version>.tgz`) and Assets `.zip` archives with SHA-256 checksums on `develop` → `master` merges.
