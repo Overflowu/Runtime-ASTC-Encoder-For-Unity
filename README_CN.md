@@ -17,7 +17,7 @@
 ## 为什么选择 Runtime ASTC Encoder？
 
 - **运行时显存直降 75%–97%**：在端侧将下载的 UGC 图片、程序化贴图、捏脸头像或 `RenderTexture` 截图实时压为 ASTC（`4x4`–`12x12`），告别未压缩 RGBA32 显存膨胀。
-- **全块尺寸 GPU 零回读管线（含 Android Vulkan & GLES3）**：支持非可读 `Texture2D` 与 `RenderTexture`，覆盖**全部 6 种块尺寸（`4x4`–`12x12`）**直接通过 `CommandBuffer.CopyTexture` 交付至硬件 ASTC 纹理；包括非整除分辨率（如 `5x5`/`6x6` 编码 `1024×1024`）及 Android Vulkan / OpenGLES3 完整 11 级 Mip 链（GLES3 采用纯 GPU 两步 `glCopyImageSubData` ASTC Scratch 拷贝，彻底消除 PBO 停顿与 CPU 回读）。
+- **全块尺寸 GPU 零回读管线（含 Android & OpenHarmony Vulkan & GLES3）**：支持非可读 `Texture2D` 与 `RenderTexture`，覆盖**全部 6 种块尺寸（`4x4`–`12x12`）**直接通过 `CommandBuffer.CopyTexture` 交付至硬件 ASTC 纹理；包括非整除分辨率（如 `5x5`/`6x6` 编码 `1024×1024`）及 Android / OpenHarmony Vulkan 与 OpenGLES3 完整 11 级 Mip 链（GLES3 采用纯 GPU 两步 `glCopyImageSubData` ASTC Scratch 拷贝，彻底消除 PBO 停顿与 CPU 回读）。
 - **双后端统一切换（`Auto` / `Gpu` / `Cpu`）**：默认 `EncodeBackend.Auto`，设备支持时优先走 GPU，不支持时无缝回退至带上下文池化的原生 CPU 编码器。
 - **开箱即用的生产配套**：内置帧预算优先级调度队列（`AstcCompressionQueue`）与流式分块编码（`GpuStripHeight`）、CPU/GPU 统一 Shader 与特性裁剪（`ASTC_STRIP_*`）、标准 KTX v1 容器与原子磁盘缓存（`AstcKtxContainer` / `AstcDiskCache`）、零分配原始像素直压（`CompressRawPixelsInto`）以及 Editor 质检窗口。
 
@@ -31,7 +31,7 @@
 | **输入要求** | 任意 2D `Texture2D`（无需 `isReadable`）或非 MSAA `RenderTexture` | 可读 `Texture2D`（`isReadable == true`）或原始 `NativeArray<byte>` / `byte[]` |
 | **块尺寸与格式** | 全部 6 种（`4x4`–`12x12`），LDR / sRGB / Normal（`GGGR`）/ HDR（`CEM 7/11/14/15`）；全部 6 种正方形块（`4x4`、`5x5`、`6x6`、`8x8`、`10x10`、`12x12`，LDR & HDR）均配备专用微核管线与融合 Mip Atlas | 全部 6 种（`4x4`–`12x12`），24 种 `GraphicsFormat`（8/16-bit LDR、16/32-bit HDR、法线） |
 | **画质档位** | 实时 `Fast` → `Medium`（Dual-Plane + 端点重拟合）→ `Thorough`（2-Partition）；0 非法块、严格档位单调、Vulkan/GLES3 跨 API 一致 | 完整 ARM `astc-encoder v5.7.1` 档位（`Fastest` ~ `Exhaustive`） |
-| **CPU 回读与并发** | `CopyTexture` + Android GLES3 纯 GPU ASTC Scratch **全程零回读**（仅在显式请求字节数据时走非阻塞 `AsyncGPUReadback`） | 后台线程池 / Unity Job System，静态接口自动池化复用 `AstcContext` |
+| **CPU 回读与并发** | `CopyTexture` + Android/OpenHarmony GLES3 纯 GPU ASTC Scratch **全程零回读**（仅在显式请求字节数据时走非阻塞 `AsyncGPUReadback`） | 后台线程池 / Unity Job System，静态接口自动池化复用 `AstcContext` |
 | **GPU 依赖** | Compute Shader + `R32G32B32A32_UInt` UAV | 无（凡提供原生库的平台均可运行） |
 
 ---
@@ -113,7 +113,7 @@ using UnityEngine.Rendering;
 
 public Texture2D CompressRenderTextureWithMips(RenderTexture rt)
 {
-    // 单条 CommandBuffer 内完成 GPU Mipmap 生成 + 全级 ASTC 编码（含 Android Vulkan / GLES3 完整 Mip 链，全程零 CPU 回读）
+    // 单条 CommandBuffer 内完成 GPU Mipmap 生成 + 全级 ASTC 编码（含 Android & OpenHarmony Vulkan / GLES3 完整 Mip 链，全程零 CPU 回读）
     var options = AstcCompressOptions.Default;
     options.BlockSize = BlockSize.ASTC_6x6;
     options.Quality = CompressQuality.Fast;
@@ -138,7 +138,7 @@ public void UpdateAtlasTile(CommandBuffer cmd, Texture tileSrc, Texture2D astcAt
 | :--- | :--- | :--- | :--- |
 | **iOS**（12.0+） | ARM64 NEON 静态库（`__Internal`） | Metal | 已内置 `Plugins/iOS/libastcenc-neon-static.a`；CI 同步产出真机+模拟器 `astcenc.xcframework` |
 | **Android**（API 21+） | `arm64-v8a`（NEON）与 `armeabi-v7a`（NONE） | Vulkan / GLES 3.1+ | `c++_static`、16 KB 页对齐、运行时自动 32/64 位分派；`4x4`–`12x12` 全块尺寸 GPU 零回读直拷（含 GLES3 纯 GPU ASTC Scratch 边缘/尾级传输） |
-| **OpenHarmony / 鸿蒙 NEXT**（API 12+，团结引擎 1.x） | `arm64-v8a`（NEON）与 `x86_64`（SSE4.1） | Vulkan / GLES 3.2 | musl libc 独立交叉编译（`ohos.toolchain.cmake`、`c++_static`、16 KB 页对齐），按 `ProcessArchitecture` 自动分派 `Arm64`/`X64`；完整支持 Vulkan/GLES3 GPU 零回读直拷、GLES3 纯 GPU Mip Tail 与硬件时间戳插件；由 GitHub Actions（`build-native-plugins.yml`）或 `Native/OpenHarmony/Build-OpenHarmonyPlugins.ps1` 构建；商用真机安装需通过 DevEco Studio 自动签名或命令行传入自定义证书 |
+| **OpenHarmony / 鸿蒙 NEXT**（API 12+，团结引擎 1.x） | `arm64-v8a`（NEON）与 `x86_64`（SSE4.1） | Vulkan / GLES 3.2 | 已内置预编译 musl `.so`（`Plugins/OpenHarmony/{arm64-v8a,x86_64}/`，`c++_static`、16 KB 页对齐，按 `ProcessArchitecture` 自动分派）；完整支持 Vulkan/GLES3 GPU 零回读直拷、GLES3 纯 GPU Mip Tail（`libastc-gles-mip-tail.so`）、硬件时间戳（`libastc-gpu-timestamp.so`）及自动 Maleoon Vulkan SPIR-V 兼容钩子（`AstcOpenHarmonyShaderCompat`）；已在**华为 Mate X5（麒麟 9000S / Maleoon 910，HarmonyOS 6.1）**真机实测通过；商用真机安装需通过 DevEco Studio 自动签名或命令行传入自定义证书 |
 | **macOS**（11.0+） | Universal（`arm64` NEON + `x86_64` SSE4.1 + `x86_64h` AVX2） | Metal | Editor & Standalone |
 | **Windows x64** | **AVX2** + **SSE4.1**（运行时自动分派） | D3D11 / D3D12 | 双 DLL 已内置于 `Plugins/x64/`，静态 `/MT` 运行时 |
 | **Linux x64** | SSE4.1（CI 产物 / 本地构建脚本） | Vulkan / OpenGL | 由 GitHub Actions 或 `.github/scripts/build-linux-astcenc.sh` 构建 |
@@ -205,6 +205,31 @@ public void UpdateAtlasTile(CommandBuffer cmd, Texture tileSrc, Texture2D astcAt
 - **GLES3 纯 GPU Mip 尾级传输（`5×5`–`12×12`）**：通过两步 `glCopyImageSubData` ASTC Scratch 直拷，非整除分辨率全 11 级 Mip 边缘与尾级传输耗时仅 **`0.08–0.20 ms`**（较传统 PBO 上传 `2.24–2.62 ms` 提速 **13–28×**）。
 
 > `5×5`–`12×12` 耗时为语料各图 `P50` GPU 时间戳的均值；`4×4` 展示全语料 `P50` 最小–最大区间。`5×5` 与 `6×6` LDR PSNR 均值按 16 张有限值图像统计（另有 2 张 UI 图像实现无损 `∞ dB` 重建）。
+
+### 鸿蒙真机实测（OpenHarmony — 华为 Mate X5 / 麒麟 9000S / Maleoon 910）
+
+以下数据在 **华为 Mate X5（`ALT-AL10`，麒麟 9000S 12 核 ARM64 NEON / Maleoon 910 GPU，HarmonyOS 6.1 / OpenHarmony API 24）** 上使用 **团结引擎 1.6.3（`2022.3.61t4`，Release IL2CPP `arm64-v8a`，提交 `2bada2e`）** 直接实测，涵盖硬件 Vulkan GPU 时间戳（`libastc-gpu-timestamp.so`，`public-direct-encode-and-texture-copy`，预热后 21 轮采样）与完整 80 项 Standalone 基准套件（**Vulkan 1.1** 与 **OpenGLES3**）：
+
+- **亚毫秒至 3.6 ms 硬件 GPU 时间戳（`1024×1024`，零回读）**：HDR `Fast` 在 `4×4`/`6×6`/`8×8`/`12×12` 下仅需 **`0.49–1.49 ms`**（`704–2,126 MP/s`），较同机麒麟 9000S 4 线程 CPU NEON（`astcenc -medium`）加速 **514×–577×**，且 mPSNR **反超 ARM `-medium` `+0.44～+1.48 dB`**；`6×6` LDR `Fast` 覆盖全部 6 类场景均值 **`2.52 ms`**（`416 MP/s`，区间 `1.56–3.61 ms`），全量 **0 非法块**、**0 非有限 HDR 值**且 **`MaxArmByteDifference = 0`**。
+- **自动 Maleoon 910 Vulkan SPIR-V 兼容（`AstcOpenHarmonyShaderCompat`）**：在 OpenHarmony Vulkan 构建期自动移除 `#pragma use_dxc` 着色器对 `SPV_GOOGLE_user_type` 扩展的依赖并在构建后还原，完整激活全部 51 个专用 Compute Shader（**0 条 `SPV01` 报错 / 0 次 GPU 重置**），将 `4×4`/`6×6` HDR 编码提速 **2.3×–15.0×**（`6×6` HDR mPSNR 同步提升 `+4.6–10.2 dB`）。
+- **双 API 80/80 基准与 78/78 严格 Mip 校验全通（Vulkan & OpenGLES3）**：Vulkan 与 OpenGLES3（`libastc-gles-mip-tail.so`）均 100% 通过 `4×4`–`12×12` 共 78 个硬件采样 Mip 校验（`maxDiff ≤ 1`）；`1024×1024` 端到端 GPU 编码（含回读）相对麒麟 9000S CPU NEON 实现 **94×–231×**（`Fast`）与 **44×–169×**（`Medium`）加速，零回读 `CompressToTexture` 主线程提交仅需 **`0.30–0.83 ms`**（Mip 0）/ **`0.56–0.92 ms`**（全 11 级 Mip 链，`0 KB` GC 分配）。
+
+#### Maleoon 910 Vulkan 硬件 GPU 时间戳实测（`1024×1024`，`libastc-gpu-timestamp.so`）
+
+| 块尺寸 | 代表性语料 | 格式 | `Fast` P50 (ms) | `Fast` 吞吐 | `Medium` P50 (ms) | `Thorough` P50 (ms) | 实测画质（`Fast` / `Med` / `Tho`） | 相对麒麟 CPU `-medium` (4T) 加速 |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | :--- | ---: |
+| **ASTC 4×4** | `hdr-lightmap` | `RGBA16F` | **1.49** | `704 MP/s` | 9.95 | 39.19 | `68.58` / `69.00` / `69.21 dB` mPSNR | **514×**（CPU `766 ms`） |
+| **ASTC 6×6** | `hdr-lightmap` | `RGBA16F` | **1.14** | **`923 MP/s`** | 6.73 | 19.76 | `67.30` / `68.60` / `69.04 dB` mPSNR | **577×**（CPU `656 ms`） |
+| **ASTC 6×6** | `gradient-sky` | `RGBA8 sRGB` | **1.56** | `670 MP/s` | 4.23 | 4.46 | `60.74` / `60.42` / `60.42 dB` PSNR | **471×**（CPU `736 ms`） |
+| **ASTC 6×6** | `orm-plates` | `RGBA8 UNorm` | **2.28** | `460 MP/s` | 6.50 | 8.10 | `50.60` / `51.45` / `52.92 dB` PSNR | **350×**（CPU `798 ms`） |
+| **ASTC 6×6** | `ui-icons` | `RGBA8 sRGB` | **2.47** | `425 MP/s` | 3.35 | 4.59 | 无损 **`∞ dB`**（`SSIM 1.0000`） | **60×**（CPU `147 ms`） |
+| **ASTC 6×6** | `normal-organic` | `RGBA8 UNorm` | **2.73** | `384 MP/s` | 7.36 | 8.15 | `0.46°` / `0.44°` / `0.42°` 法线 | **631×**（CPU `1,723 ms`） |
+| **ASTC 8×8** | `hdr-lightmap` | `RGBA16F` | **0.72** | **`1,455 MP/s`** | 4.48 | 18.29 | `65.42` / `67.44` / `67.96 dB` mPSNR | — |
+| **ASTC 8×8** | `normal-organic` | `RGBA8 UNorm` | **4.78** | `220 MP/s` | 13.62 | 16.70 | `1.38°` / `1.04°` / `0.99°` 法线 | — |
+| **ASTC 12×12** | `hdr-lightmap` | `RGBA16F` | **0.49** | **`2,126 MP/s`** | 3.39 | 27.01 | `64.47` / `65.72` / `66.23 dB` mPSNR | — |
+| **ASTC 12×12** | `normal-organic` | `RGBA8 UNorm` | **5.63** | `186 MP/s` | 12.16 | 15.24 | `1.60°` / `1.48°` / `1.41°` 法线 | — |
+
+> 完整华为 Mate X5 实测矩阵（含 `6×6` 全 6 类 LDR 场景、Maleoon 910 Vulkan `SPV_GOOGLE_user_type` 修复前后对比、`1024×1024` 与 `512×512` Vulkan / OpenGLES3 / CPU NEON 全量对比、零回读提交耗时、Normal / sRGB / HDR16F、CPU 软解与 KTX 磁盘缓存）请见 [docs/Benchmarks.md](docs/Benchmarks.md#2-real-device-openharmony-benchmarks-huawei-mate-x5--kirin-9000s--maleoon-910)。
 
 ### CI 自动化基准测试（macOS Metal 与跨平台 CPU）
 

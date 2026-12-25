@@ -216,7 +216,7 @@ def build_readme_block(
     return "\n".join(lines)
 
 
-def build_full_docs_markdown(
+def build_ci_docs_block(
     unity_report: Optional[Dict[str, Any]],
     native_reports: List[Dict[str, Any]],
     baseline: Optional[Dict[str, Any]],
@@ -234,8 +234,6 @@ def build_full_docs_markdown(
     short_sha = commit_sha[:7] if commit_sha else "local"
 
     lines = [
-        "# Runtime ASTC Encoder — Performance Benchmarks & Regression Baseline",
-        "",
         f"- **Updated**: `{date_str}` | **Commit**: `{short_sha}`" + (f" | [GitHub Actions Run]({run_url})" if run_url else ""),
         "- **Baseline Comparison**: Deltas (`Δ vs Baseline`) compare each benchmark's median latency against the previous saved snapshot in `docs/benchmarks/baseline.json` (`🚀` ≥ 5% faster, `⚠️` ≥ 15% slower).",
         "",
@@ -243,7 +241,7 @@ def build_full_docs_markdown(
 
     if unity_report:
         lines.extend([
-            "## 1. Unity Standalone Player (Real Hardware GPU + CPU)",
+            "### Unity Standalone Player (Real Hardware GPU + CPU)",
             "",
             f"- **GPU**: `{unity_report.get('GpuModel')}` (`{unity_report.get('GraphicsDeviceType')}`)",
             f"- **CPU**: `{unity_report.get('CpuModel')}` ({unity_report.get('CpuCores')} cores)",
@@ -268,7 +266,7 @@ def build_full_docs_markdown(
 
     if native_reports:
         lines.extend([
-            "## 2. Cross-Platform Native CPU (`astc-encoder v5.7.1`)",
+            "### Cross-Platform Native CPU (`astc-encoder v5.7.1`)",
             "",
             "| Platform / CPU | Benchmark | ISA | Threads | Min (ms) | Median (ms) | P95 (ms) | MP/s | Δ vs Baseline |",
             "| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
@@ -286,7 +284,27 @@ def build_full_docs_markdown(
                 )
         lines.append("")
 
-    return "\n".join(lines)
+    return "\n".join(lines).rstrip("\n")
+
+
+def build_full_docs_markdown(
+    unity_report: Optional[Dict[str, Any]],
+    native_reports: List[Dict[str, Any]],
+    baseline: Optional[Dict[str, Any]],
+    commit_sha: str,
+    run_url: str,
+) -> str:
+    ci_block = build_ci_docs_block(unity_report, native_reports, baseline, commit_sha, run_url)
+    return "\n".join([
+        "# Runtime ASTC Encoder — Performance Benchmarks & Regression Baseline",
+        "",
+        "## Automated CI Benchmarks & Regression Baseline",
+        "",
+        MARKER_START,
+        ci_block,
+        MARKER_END,
+        "",
+    ])
 
 
 def replace_marker_block(file_path: str, new_content: str) -> bool:
@@ -331,13 +349,17 @@ def main():
     if not unity_report and not native_reports:
         raise SystemExit("No benchmark reports provided.")
 
+    ci_docs_block = build_ci_docs_block(unity_report, native_reports, baseline, args.commit, args.run_url)
     full_md = build_full_docs_markdown(unity_report, native_reports, baseline, args.commit, args.run_url)
     docs_dir = os.path.dirname(os.path.abspath(args.docs_out))
     if docs_dir:
         os.makedirs(docs_dir, exist_ok=True)
-    with open(args.docs_out, "w", encoding="utf-8") as f:
-        f.write(full_md)
-    print(f"[update-benchmark-docs] Wrote {args.docs_out}")
+    if os.path.exists(args.docs_out) and replace_marker_block(args.docs_out, ci_docs_block):
+        print(f"[update-benchmark-docs] Updated marker block in {args.docs_out}")
+    else:
+        with open(args.docs_out, "w", encoding="utf-8") as f:
+            f.write(full_md)
+        print(f"[update-benchmark-docs] Wrote {args.docs_out}")
 
     en_block = build_readme_block("en", unity_report, native_reports, args.commit, args.run_url)
     cn_block = build_readme_block("cn", unity_report, native_reports, args.commit, args.run_url)

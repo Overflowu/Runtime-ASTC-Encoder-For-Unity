@@ -17,7 +17,7 @@ A production-ready **runtime ASTC texture compression package** for Unity (`com.
 ## Why Runtime ASTC Encoder?
 
 - **Cut Runtime VRAM by 75–97%**: Compress downloaded UGC, procedural textures, avatars, or `RenderTexture` captures directly into ASTC (`4x4`–`12x12`) on device instead of keeping uncompressed RGBA32 in memory.
-- **Zero-Readback GPU Pipeline (incl. Android Vulkan & GLES3)**: Encode `Texture2D` (including non-readable) and `RenderTexture` directly into hardware ASTC textures via `CommandBuffer.CopyTexture` with zero CPU readback across **all 6 block sizes (`4x4`–`12x12`)**—including non-block-aligned resolutions (e.g., `1024×1024` for `5x5`/`6x6`) and full 11-level mipmap chains on Android Vulkan and OpenGLES3 (pure-GPU two-step `glCopyImageSubData` ASTC scratch transfer).
+- **Zero-Readback GPU Pipeline (incl. Android & OpenHarmony Vulkan & GLES3)**: Encode `Texture2D` (including non-readable) and `RenderTexture` directly into hardware ASTC textures via `CommandBuffer.CopyTexture` with zero CPU readback across **all 6 block sizes (`4x4`–`12x12`)**—including non-block-aligned resolutions (e.g., `1024×1024` for `5x5`/`6x6`) and full 11-level mipmap chains on Android & OpenHarmony Vulkan and OpenGLES3 (pure-GPU two-step `glCopyImageSubData` ASTC scratch transfer).
 - **Unified Dual-Backend (`Auto` / `Gpu` / `Cpu`)**: Defaults to `EncodeBackend.Auto`, preferring GPU when supported and falling back seamlessly to pooled native `astc-encoder` on CPU.
 - **Built for Production**: Includes a frame-budgeted priority scheduler (`AstcCompressionQueue`) with tiled strip streaming (`GpuStripHeight`), unified CPU/GPU shader & feature stripping (`ASTC_STRIP_*`), standard KTX v1 container & atomic disk cache (`AstcKtxContainer` / `AstcDiskCache`), zero-allocation raw buffer encoding (`CompressRawPixelsInto`), and an Editor Quality Inspector.
 
@@ -31,7 +31,7 @@ A production-ready **runtime ASTC texture compression package** for Unity (`com.
 | **Input Requirements** | Any 2D `Texture2D` (no `isReadable` needed) or non-MSAA `RenderTexture` | Readable `Texture2D` (`isReadable == true`) or raw `NativeArray<byte>` / `byte[]` |
 | **Block Sizes & Formats** | All 6 (`4x4`–`12x12`), LDR / sRGB / Normal (`GGGR`) / HDR (`CEM 7/11/14/15`); dedicated micro-kernel pipelines + fused mip atlases across all 6 square blocks (`4x4`, `5x5`, `6x6`, `8x8`, `10x10`, `12x12`, LDR & HDR) | All 6 (`4x4`–`12x12`), 24 `GraphicsFormat`s (8/16-bit LDR, 16/32-bit HDR, Normal) |
 | **Quality Range** | Real-time `Fast` → `Medium` (Dual-Plane + refit) → `Thorough` (2-Partition); 0 illegal blocks, strict tier monotonicity, Vulkan/GLES3 parity | Full ARM `astc-encoder v5.7.1` range (`Fastest` ~ `Exhaustive`) |
-| **CPU Readback** | **Zero readback** via `CopyTexture` & pure-GPU Android GLES3 ASTC scratch copy (non-blocking `AsyncGPUReadback` only when raw bytes are requested) | Runs on worker threads / Unity Job System with pooled `AstcContext` |
+| **CPU Readback** | **Zero readback** via `CopyTexture` & pure-GPU Android/OpenHarmony GLES3 ASTC scratch copy (non-blocking `AsyncGPUReadback` only when raw bytes are requested) | Runs on worker threads / Unity Job System with pooled `AstcContext` |
 | **GPU Requirement** | Compute Shaders + `R32G32B32A32_UInt` UAV | None (works everywhere native binaries are present) |
 
 ---
@@ -114,7 +114,7 @@ using UnityEngine.Rendering;
 public Texture2D CompressRenderTextureWithMips(RenderTexture rt)
 {
     // Generates and encodes the full mipmap chain in a single CommandBuffer
-    // with zero CPU readback (including Android Vulkan & OpenGLES3).
+    // with zero CPU readback (including Android & OpenHarmony Vulkan & OpenGLES3).
     var options = AstcCompressOptions.Default;
     options.BlockSize = BlockSize.ASTC_6x6;
     options.Quality = CompressQuality.Fast;
@@ -139,7 +139,7 @@ public void UpdateAtlasTile(CommandBuffer cmd, Texture tileSrc, Texture2D astcAt
 | :--- | :--- | :--- | :--- |
 | **iOS** (12.0+) | ARM64 NEON static (`__Internal`) | Metal | `Plugins/iOS/libastcenc-neon-static.a` prebuilt; CI also builds Device+Simulator `astcenc.xcframework` |
 | **Android** (API 21+) | `arm64-v8a` (NEON) & `armeabi-v7a` (NONE) | Vulkan / GLES 3.1+ | `c++_static`, 16 KB page aligned, auto 32/64-bit dispatch; zero-readback GPU direct copy across `4x4`–`12x12` (incl. GLES3 pure-GPU ASTC scratch for unaligned edges & mip tails) |
-| **OpenHarmony / HarmonyOS NEXT** (API 12+, Tuanjie 1.x) | `arm64-v8a` (NEON) & `x86_64` (SSE4.1) | Vulkan / GLES 3.2 | musl libc (`ohos.toolchain.cmake`, `c++_static`, 16 KB page aligned), `ProcessArchitecture` dispatch (`Arm64`/`X64`), zero-readback GPU direct copy + pure-GPU GLES3 mip-tail & GPU timestamp helpers; built via GitHub Actions (`build-native-plugins.yml`) or `Native/OpenHarmony/Build-OpenHarmonyPlugins.ps1`; commercial devices require UDID debug/release signing via DevEco Studio or custom keystore args |
+| **OpenHarmony / HarmonyOS NEXT** (API 12+, Tuanjie 1.x) | `arm64-v8a` (NEON) & `x86_64` (SSE4.1) | Vulkan / GLES 3.2 | Prebuilt musl `.so` binaries in `Plugins/OpenHarmony/{arm64-v8a,x86_64}/` (`c++_static`, 16 KB aligned, `ProcessArchitecture` dispatch); zero-readback GPU direct copy, pure-GPU GLES3 mip-tail (`libastc-gles-mip-tail.so`), GPU timestamps (`libastc-gpu-timestamp.so`), and automatic `AstcOpenHarmonyShaderCompat` Maleoon Vulkan SPIR-V build hook; verified on **HUAWEI Mate X5 (Kirin 9000S / Maleoon 910, HarmonyOS 6.1)**; commercial devices require UDID signing via DevEco Studio or custom keystore args |
 | **macOS** (11.0+) | Universal (`arm64` NEON + `x86_64` SSE4.1 + `x86_64h` AVX2) | Metal | Editor & Standalone |
 | **Windows x64** | **AVX2** + **SSE4.1** (runtime auto-dispatch) | D3D11 / D3D12 | Both DLLs prebuilt in `Plugins/x64/`, static `/MT` |
 | **Linux x64** | SSE4.1 (CI artifact / local build script) | Vulkan / OpenGL | Built by GitHub Actions or `.github/scripts/build-linux-astcenc.sh` |
@@ -206,6 +206,31 @@ Measured directly on **Xiaomi 14 (Snapdragon 8 Gen 3 / Adreno 750, Android 15)**
 - **Pure-GPU GLES3 Mip-Tail Transfer (`5×5`–`12×12`)**: Non-block-aligned 11-mip edge and tail delivery completes in **`0.08–0.20 ms`** via two-step `glCopyImageSubData` ASTC scratch copy (down from `2.24–2.62 ms` with PBO upload, **13–28× faster**).
 
 > `5×5`–`12×12` latencies report the corpus mean of per-asset `P50` GPU timestamps; `4×4` reports the full-corpus min–max `P50` range. `5×5` and `6×6` LDR PSNR means are computed over the 16 finite-PSNR assets (2 UI assets achieve lossless `∞ dB` reconstruction).
+
+### Real-Device OpenHarmony Benchmarks (HUAWEI Mate X5 — Kirin 9000S / Maleoon 910)
+
+Measured directly on **HUAWEI Mate X5 (`ALT-AL10`, Kirin 9000S 12-core ARM64 NEON / Maleoon 910 GPU, HarmonyOS 6.1 / OpenHarmony API 24)** using **Tuanjie 1.6.3 (`2022.3.61t4`, Release IL2CPP `arm64-v8a`, commit `2bada2e`)**, combining hardware Vulkan GPU Timestamps (`libastc-gpu-timestamp.so`, `public-direct-encode-and-texture-copy`, 21 measured runs after warmup) and the full 80-case Standalone Player suite across **Vulkan 1.1** and **OpenGLES3**:
+
+- **Sub-Millisecond to 3.6 ms Hardware GPU Timestamps (`1024×1024`, Zero Readback)**: HDR `Fast` runs in **`0.49–1.49 ms`** (`704–2,126 MP/s`) across `4×4`/`6×6`/`8×8`/`12×12` — **514×–577× faster** than on-device Kirin 9000S 4-thread CPU NEON (`astcenc -medium`), with **`+0.44 to +1.48 dB` higher mPSNR than ARM `-medium`**; `6×6` LDR `Fast` averages **`2.52 ms`** (`416 MP/s`, range `1.56–3.61 ms`) across all 6 LDR categories with **0 illegal blocks**, **0 non-finite HDR values**, and **`MaxArmByteDifference = 0`**.
+- **Automatic Maleoon 910 Vulkan SPIR-V Compatibility (`AstcOpenHarmonyShaderCompat`)**: Strips unsupported `SPV_GOOGLE_user_type` extensions from `#pragma use_dxc` shaders during OpenHarmony Vulkan builds (and restores sources automatically), activating all 51 specialized compute shaders with **0 `SPV01` rejections / 0 GPU resets** and delivering **2.3×–15.0× HDR speedups** (`+4.6–10.2 dB` on `6×6` HDR) over legacy fallback.
+- **80/80 Benchmarks & 78/78 Strict Mip Checks Passed (Vulkan & OpenGLES3)**: Both Vulkan and OpenGLES3 (`libastc-gles-mip-tail.so`) pass all 78 hardware-sampled mip validations (`maxDiff ≤ 1`) across `4×4`–`12×12`. End-to-end `1024×1024` GPU encoding with readback achieves **94×–231×** (`Fast`) and **44×–169×** (`Medium`) speedup vs. Kirin 9000S CPU NEON; zero-readback `CompressToTexture` main-thread submission takes **`0.30–0.83 ms`** (Mip 0) / **`0.56–0.92 ms`** (full 11-mip chain) with **`0 KB` GC alloc**.
+
+#### Maleoon 910 Vulkan Hardware GPU Timestamps (`1024×1024`, `libastc-gpu-timestamp.so`)
+
+| Block Size | Representative Asset | Format | `Fast` P50 (ms) | `Fast` Throughput | `Medium` P50 (ms) | `Thorough` P50 (ms) | Measured Quality (`Fast` / `Med` / `Tho`) | Speedup vs. Kirin CPU `-medium` (4T) |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | :--- | ---: |
+| **ASTC 4×4** | `hdr-lightmap` | `RGBA16F` | **1.49** | `704 MP/s` | 9.95 | 39.19 | `68.58` / `69.00` / `69.21 dB` mPSNR | **514×** (`766 ms` CPU) |
+| **ASTC 6×6** | `hdr-lightmap` | `RGBA16F` | **1.14** | **`923 MP/s`** | 6.73 | 19.76 | `67.30` / `68.60` / `69.04 dB` mPSNR | **577×** (`656 ms` CPU) |
+| **ASTC 6×6** | `gradient-sky` | `RGBA8 sRGB` | **1.56** | `670 MP/s` | 4.23 | 4.46 | `60.74` / `60.42` / `60.42 dB` PSNR | **471×** (`736 ms` CPU) |
+| **ASTC 6×6** | `orm-plates` | `RGBA8 UNorm` | **2.28** | `460 MP/s` | 6.50 | 8.10 | `50.60` / `51.45` / `52.92 dB` PSNR | **350×** (`798 ms` CPU) |
+| **ASTC 6×6** | `ui-icons` | `RGBA8 sRGB` | **2.47** | `425 MP/s` | 3.35 | 4.59 | Lossless **`∞ dB`** (`SSIM 1.0000`) | **60×** (`147 ms` CPU) |
+| **ASTC 6×6** | `normal-organic` | `RGBA8 UNorm` | **2.73** | `384 MP/s` | 7.36 | 8.15 | `0.46°` / `0.44°` / `0.42°` Normal | **631×** (`1,723 ms` CPU) |
+| **ASTC 8×8** | `hdr-lightmap` | `RGBA16F` | **0.72** | **`1,455 MP/s`** | 4.48 | 18.29 | `65.42` / `67.44` / `67.96 dB` mPSNR | — |
+| **ASTC 8×8** | `normal-organic` | `RGBA8 UNorm` | **4.78** | `220 MP/s` | 13.62 | 16.70 | `1.38°` / `1.04°` / `0.99°` Normal | — |
+| **ASTC 12×12** | `hdr-lightmap` | `RGBA16F` | **0.49** | **`2,126 MP/s`** | 3.39 | 27.01 | `64.47` / `65.72` / `66.23 dB` mPSNR | — |
+| **ASTC 12×12** | `normal-organic` | `RGBA8 UNorm` | **5.63** | `186 MP/s` | 12.16 | 15.24 | `1.60°` / `1.48°` / `1.41°` Normal | — |
+
+> See [docs/Benchmarks.md](docs/Benchmarks.md#2-real-device-openharmony-benchmarks-huawei-mate-x5--kirin-9000s--maleoon-910) for the full Mate X5 matrix (all 6 `6×6` LDR categories, Maleoon 910 Vulkan before/after `SPV_GOOGLE_user_type` fix speedups, `1024×1024` & `512×512` Vulkan / OpenGLES3 / CPU NEON comparison, zero-readback submission, Normal/sRGB/HDR16F, CPU decompress, and KTX disk cache).
 
 ### Automated CI Benchmarks (macOS Metal & Cross-Platform CPU)
 
