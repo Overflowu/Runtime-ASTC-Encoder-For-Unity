@@ -281,7 +281,12 @@ namespace Aperture.Astcenc.Runtime
                         TextureCreationFlags flags = TextureCreationFlags.None;
 #endif
                         if (mipCount > 1)
+                        {
                             flags |= TextureCreationFlags.MipChain;
+#if UNITY_2022_2_OR_NEWER
+                            flags |= TextureCreationFlags.IgnoreMipmapLimit;
+#endif
+                        }
 
                         var dst = new Texture2D(nextGpu.Source.width, nextGpu.Source.height, astcFormat, mipCount, flags);
                         AstcGpuBackend.HdrArguments arguments = null;

@@ -157,8 +157,9 @@ namespace Aperture.Astcenc.Runtime
                 return false;
             if (!EnsureEightLdrLoaded(qualityTier, mode, isSRGB))
                 return false;
+            bool needsQueues = (qualityTier != 0u) || (mode != k_ModeLdrNormal);
             int totalBlocks = blockCountX * blockCountY;
-            if (!EnsureEightLdrQueues(totalBlocks))
+            if (needsQueues && (!SystemInfo.supportsIndirectArgumentsBuffer || !EnsureEightLdrQueues(totalBlocks)))
                 return false;
 
             int gx = (blockCountX + 7) >> 3;
@@ -425,6 +426,37 @@ namespace Aperture.Astcenc.Runtime
             cmd.SetComputeTextureParam(s_Ldr8MediumShader, medKernel, s_PropSixLdrMetaTex, metaId);
             cmd.SetComputeBufferParam(s_Ldr8MediumShader, medKernel, s_PropSixQueueRead, s_EightLdrQueueA);
             cmd.DispatchCompute(s_Ldr8MediumShader, medKernel, s_EightLdrQueueA, 0u);
+        }
+
+        private static bool TryDispatchEightLdr(
+            Texture source,
+            int sourceMip,
+            RenderTexture destBlocks,
+            int width,
+            int height,
+            int columns,
+            int rows,
+            BlockSize blockSize,
+            uint qualityTier,
+            uint mode,
+            bool isSRGB,
+            bool useAlphaWeight)
+        {
+            if (blockSize != AstcEnumValues.Block8x8 || mode > k_ModeLdrNormal || width <= 0 || height <= 0)
+                return false;
+            if (!IsLoadStoreSupported(GraphicsFormat.R32_UInt) || !IsLoadStoreSupported(GraphicsFormat.R32G32B32A32_UInt))
+                return false;
+            bool needsQueues = (qualityTier != 0u) || (mode != k_ModeLdrNormal);
+            if (needsQueues && (!SystemInfo.supportsIndirectArgumentsBuffer || !EnsureEightLdrQueues(columns * rows)))
+                return false;
+            if (!EnsureEightLdrLoaded(qualityTier, mode, isSRGB))
+                return false;
+
+            using var cmd = new CommandBuffer { name = "ASTC 8x8 LDR" };
+            TryRecordEightLdr(cmd, source, sourceMip, destBlocks, width, height, columns, rows,
+                blockSize, qualityTier, mode, isSRGB, useAlphaWeight);
+            Graphics.ExecuteCommandBuffer(cmd);
+            return true;
         }
 
         private static void ReleaseEightLdr()

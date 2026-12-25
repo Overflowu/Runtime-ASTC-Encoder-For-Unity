@@ -4,6 +4,13 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 PLUGINS_DIR="${REPO_ROOT}/Assets/ASTC Encoder/Plugins"
+REQUIRE_OPENHARMONY=false
+
+for arg in "$@"; do
+  case "${arg}" in
+    --require-openharmony) REQUIRE_OPENHARMONY=true ;;
+  esac
+done
 
 REQUIRED_SYMBOLS=(
   "astcenc_config_init"
@@ -14,6 +21,27 @@ REQUIRED_SYMBOLS=(
   "astcenc_decompress_image"
   "astcenc_decompress_reset"
   "astcenc_context_free"
+)
+
+GLES_MIP_TAIL_SYMBOLS=(
+  "UnityPluginLoad"
+  "UnityPluginUnload"
+  "AstcGlesMipTailCallbacks"
+  "AstcGlesMipTailCreateGeneral"
+  "AstcGlesMipTailStatus"
+  "AstcGlesMipTailSubmissionStatus"
+  "AstcGlesMipTailRelease"
+  "AstcGlesFenceCallbacks"
+  "AstcGlesFenceCreate"
+  "AstcGlesFenceStatus"
+  "AstcGlesFenceRelease"
+)
+
+GPU_TIMESTAMP_SYMBOLS=(
+  "UnityPluginLoad"
+  "UnityPluginUnload"
+  "AstcGpuTimestampGetCallback"
+  "AstcGpuTimestampRead"
 )
 
 check_not_lfs_pointer() {
@@ -28,16 +56,49 @@ check_not_lfs_pointer() {
   fi
 }
 
-check_elf_symbols() {
+check_elf_symbol_list() {
   local path="$1"
+  shift
   local exports
   exports="$(nm -D --defined-only "${path}")"
-  for sym in "${REQUIRED_SYMBOLS[@]}"; do
+  for sym in "$@"; do
     if ! grep -q " T ${sym}$" <<< "${exports}"; then
       echo "ERROR: Missing exported symbol '${sym}' in ${path}" >&2
       exit 1
     fi
   done
+}
+
+check_elf_symbols() {
+  check_elf_symbol_list "$1" "${REQUIRED_SYMBOLS[@]}"
+}
+
+check_ohos_dynamic_deps() {
+  local path="$1"
+  if command -v readelf >/dev/null 2>&1; then
+    local dyn
+    dyn="$(readelf -d "${path}")"
+    if grep -qE 'NEEDED.*\[(liblog\.so|libandroid\.so|libc\+\+_shared\.so)\]' <<< "${dyn}"; then
+      echo "ERROR: Unexpected Android Bionic or shared-STL dependency in OpenHarmony library ${path}" >&2
+      echo "${dyn}" >&2
+      exit 1
+    fi
+  fi
+}
+
+check_ohos_so() {
+  local path="$1"
+  local arch_regex="$2"
+  local kind="$3"
+  check_not_lfs_pointer "${path}"
+  file "${path}"
+  file "${path}" | grep -q "${arch_regex}"
+  check_ohos_dynamic_deps "${path}"
+  case "${kind}" in
+    cpu) check_elf_symbols "${path}" ;;
+    miptail) check_elf_symbol_list "${path}" "${GLES_MIP_TAIL_SYMBOLS[@]}" ;;
+    timestamp) check_elf_symbol_list "${path}" "${GPU_TIMESTAMP_SYMBOLS[@]}" ;;
+  esac
 }
 
 check_binary_contains_symbols() {
@@ -84,6 +145,40 @@ if [[ -f "${PLUGINS_DIR}/Linux/x86_64/libastcenc-sse4.1-shared.so" ]]; then
   LINUX_SO="${PLUGINS_DIR}/Linux/x86_64/libastcenc-sse4.1-shared.so"
   file "${LINUX_SO}" | grep -q "ELF 64-bit.*x86-64"
   check_elf_symbols "${LINUX_SO}"
+fi
+
+OHOS_DIR="${PLUGINS_DIR}/OpenHarmony"
+if [[ "${REQUIRE_OPENHARMONY}" == "true" || -d "${OHOS_DIR}" ]]; then
+  echo "[verify-native-plugins] Checking OpenHarmony native plugins..."
+  OHOS_ARM64_CPU="${OHOS_DIR}/arm64-v8a/libastcenc-neon-shared.so"
+  OHOS_ARM64_TAIL="${OHOS_DIR}/arm64-v8a/libastc-gles-mip-tail.so"
+  OHOS_ARM64_TS="${OHOS_DIR}/arm64-v8a/libastc-gpu-timestamp.so"
+  OHOS_X64_CPU="${OHOS_DIR}/x86_64/libastcenc-sse4.1-shared.so"
+  OHOS_X64_TAIL="${OHOS_DIR}/x86_64/libastc-gles-mip-tail.so"
+  OHOS_X64_TS="${OHOS_DIR}/x86_64/libastc-gpu-timestamp.so"
+  OHOS_ARMV7_CPU="${OHOS_DIR}/armeabi-v7a/libastcenc-none-shared.so"
+
+  if [[ "${REQUIRE_OPENHARMONY}" == "true" || -f "${OHOS_ARM64_CPU}" ]]; then
+    check_ohos_so "${OHOS_ARM64_CPU}" "ELF 64-bit.*ARM aarch64" "cpu"
+  fi
+  if [[ "${REQUIRE_OPENHARMONY}" == "true" || -f "${OHOS_ARM64_TAIL}" ]]; then
+    check_ohos_so "${OHOS_ARM64_TAIL}" "ELF 64-bit.*ARM aarch64" "miptail"
+  fi
+  if [[ "${REQUIRE_OPENHARMONY}" == "true" || -f "${OHOS_ARM64_TS}" ]]; then
+    check_ohos_so "${OHOS_ARM64_TS}" "ELF 64-bit.*ARM aarch64" "timestamp"
+  fi
+  if [[ "${REQUIRE_OPENHARMONY}" == "true" || -f "${OHOS_X64_CPU}" ]]; then
+    check_ohos_so "${OHOS_X64_CPU}" "ELF 64-bit.*x86-64" "cpu"
+  fi
+  if [[ "${REQUIRE_OPENHARMONY}" == "true" || -f "${OHOS_X64_TAIL}" ]]; then
+    check_ohos_so "${OHOS_X64_TAIL}" "ELF 64-bit.*x86-64" "miptail"
+  fi
+  if [[ "${REQUIRE_OPENHARMONY}" == "true" || -f "${OHOS_X64_TS}" ]]; then
+    check_ohos_so "${OHOS_X64_TS}" "ELF 64-bit.*x86-64" "timestamp"
+  fi
+  if [[ -f "${OHOS_ARMV7_CPU}" ]]; then
+    check_ohos_so "${OHOS_ARMV7_CPU}" "ELF 32-bit.*ARM" "cpu"
+  fi
 fi
 
 echo "[verify-native-plugins] All native plugin binaries and required P/Invoke symbols verified."

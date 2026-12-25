@@ -1,4 +1,4 @@
-#if UNITY_ANDROID && !UNITY_EDITOR && ASTC_GPU_ACCEPTANCE
+#if (UNITY_ANDROID || UNITY_OPENHARMONY) && !UNITY_EDITOR && ASTC_GPU_ACCEPTANCE
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;

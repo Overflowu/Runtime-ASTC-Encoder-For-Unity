@@ -29,3 +29,46 @@
 ## 二、触发方式
 
 - **手动触发（默认）**：为节省 CI 额度，本流水线不再随 `push` / `pull_request` 自动触发。开发完成需要验证时，在 GitHub 仓库 **Actions → Unity Multi-Platform Build & E2E Tests → Run workflow** 中选择目标分支手动触发，可自定义 `unity_version`（默认 `2022.3.61f1`）和 `run_android_emulator`。
+
+---
+
+## 三、OpenHarmony / HarmonyOS NEXT 原生插件构建与 `hdc` 真机/模拟器验收
+
+OpenHarmony（基于 musl libc）要求独立交叉编译原生 `.so`，并需使用**团结引擎（Tuanjie 1.x，推荐 OpenHarmony API 12+）**构建 `.hap` 或导出 DevEco 工程：
+
+1. **云端或本地交叉编译原生库（`arm64-v8a` + `x86_64`）**：
+   - **GitHub Actions（免华为账号登录）**：手动运行 **Actions → Build Native ASTC Encoder Plugins**（勾选 `commit_binaries: true` 可自动回写 `Assets/ASTC Encoder/Plugins/OpenHarmony/` 及确定性 `.meta` 文件）。
+   - **Windows 本地**：
+     ```powershell
+     .\Native\OpenHarmony\Build-OpenHarmonyPlugins.ps1 `
+       -OhosSdkNative "<OHOS_SDK>\native" `
+       -UnityPluginHeaders "<TuanjieEditor>\Data\PluginAPI"
+     ```
+   - **Linux / macOS 本地**：
+     ```bash
+     ./.github/scripts/build-openharmony-plugins.sh \
+       --sdk-native "$OHOS_SDK_NATIVE" \
+       --unity-headers "$UNITY_PLUGIN_HEADERS"
+     ```
+
+2. **使用团结引擎构建 `.hap` 或导出 DevEco 工程**：
+   - **直接出包（模拟器 / 开源开发板，或通过环境变量传入真机签名）**：
+     ```powershell
+     Tuanjie.exe -batchmode -nographics -quit -projectPath . `
+       -buildTarget OpenHarmony -ohosArch arm64 -enableE2ESmoke `
+       -executeMethod Aperture.Astcenc.Editor.CIBuildScript.Build `
+       -customBuildPath build/OpenHarmony/ASTCEncoder.hap
+     ```
+   - **导出 DevEco 工程（推荐用于商用未 root 鸿蒙 NEXT 真机自动签名）**：附加 `-exportProject -customBuildPath build/OpenHarmonyProject`，用 DevEco Studio 打开后配置自动签名安装。
+   - 命令行真机签名也支持传入 `-ohosKeystoreName` / `-ohosKeystorePass` / `-ohosKeyaliasName` / `-ohosKeyaliasPass` / `-ohosProfile` / `-ohosCertificate`（或对应 `OHOS_KEYSTORE_PATH` 等环境变量）。
+
+3. **通过 `hdc` 执行 E2E 冒烟与 21 资产标准验收**：
+   - **E2E 冒烟 / 独立基准**：
+     ```powershell
+     .\.github\scripts\run-openharmony-e2e.ps1 -Hap build\OpenHarmony\ASTCEncoder.hap -BundleName com.DefaultCompany.ASTCEncoder
+     ```
+   - **21 资产质量与性能验收（无需 root，基于 `hdc rport` 回环 HTTP 传输）**：
+     ```powershell
+     .\.github\scripts\build-openharmony-acceptance.ps1 -Editor "<Tuanjie.exe>" -SparkCheckout "<SparkRepo>" -Stage "<StageDir>" -BenchmarkBlock 6x6
+     .\.github\scripts\run-openharmony-standard.ps1 -Block 6x6 -Api vulkan,gles -Hap "<StageDir>\Evidence\astc-acceptance.hap" -Output "<OutDir>" -IncludeMips
+     ```

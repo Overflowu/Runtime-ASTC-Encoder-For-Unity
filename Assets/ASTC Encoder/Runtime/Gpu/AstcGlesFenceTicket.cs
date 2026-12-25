@@ -25,7 +25,7 @@ namespace Aperture.Astcenc.Runtime
 
         internal static AstcGlesFenceTicket TryCreate()
         {
-            if (s_PluginUnavailable || Application.platform != RuntimePlatform.Android || IntPtr.Size != 8 ||
+            if (s_PluginUnavailable || !AstcPlatform.IsMobileVulkanOrGlesPlatform || IntPtr.Size != 8 ||
                 SystemInfo.graphicsDeviceType != GraphicsDeviceType.OpenGLES3)
                 return null;
 

@@ -27,7 +27,7 @@ namespace Aperture.Astcenc.Runtime
 
         private static bool CanUseHdrThoroughFixedTrials(GraphicsFormat format, int width, int height, int sourceMip)
         {
-            return Application.platform == RuntimePlatform.Android &&
+            return AstcPlatform.IsMobileVulkanOrGlesPlatform &&
                 SystemInfo.graphicsDeviceType == GraphicsDeviceType.OpenGLES3 &&
                 format == GraphicsFormat.R16G16B16A16_SFloat && sourceMip == 0 &&
                 width == height && width >= 64 && width <= 1024 && Mathf.IsPowerOfTwo(width);
@@ -47,7 +47,7 @@ namespace Aperture.Astcenc.Runtime
         private static bool CanUseHdrFourFast(BlockSize blockSize, uint mode)
         {
             if (blockSize != AstcEnumValues.Block4x4 || (mode != k_ModeHdrRgb && mode != k_ModeHdrRgba) ||
-                Application.platform != RuntimePlatform.Android || SystemInfo.graphicsDeviceType != GraphicsDeviceType.OpenGLES3)
+                !AstcPlatform.IsMobileVulkanOrGlesPlatform || SystemInfo.graphicsDeviceType != GraphicsDeviceType.OpenGLES3)
                 return false;
 
             if (!s_HdrFourFastLoadAttempted)
@@ -64,7 +64,7 @@ namespace Aperture.Astcenc.Runtime
         private static bool CanUseHdrFourTiers(BlockSize blockSize, uint qualityTier, uint mode)
         {
             if (blockSize != AstcEnumValues.Block4x4 || qualityTier == 0u ||
-                (mode != k_ModeHdrRgb && mode != k_ModeHdrRgba) || Application.platform != RuntimePlatform.Android)
+                (mode != k_ModeHdrRgb && mode != k_ModeHdrRgba) || !AstcPlatform.IsMobileVulkanOrGlesPlatform)
                 return false;
             var api = SystemInfo.graphicsDeviceType;
             if (api != GraphicsDeviceType.Vulkan && api != GraphicsDeviceType.OpenGLES3)

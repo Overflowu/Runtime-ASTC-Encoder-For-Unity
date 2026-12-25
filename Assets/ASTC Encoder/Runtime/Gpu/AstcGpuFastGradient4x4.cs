@@ -40,7 +40,7 @@ namespace Aperture.Astcenc.Runtime
             int width, int height, int sourceMip, uint mode)
         {
             var api = SystemInfo.graphicsDeviceType;
-            if (Application.platform != RuntimePlatform.Android ||
+            if (!AstcPlatform.IsMobileVulkanOrGlesPlatform ||
                 (api != GraphicsDeviceType.Vulkan && api != GraphicsDeviceType.OpenGLES3) ||
                 shader == null || shader != s_SpecializedFourShaders[0] || mode != k_ModeLdrRgba ||
                 format != GraphicsFormat.R8G8B8A8_SRGB || sourceMip != 0 ||

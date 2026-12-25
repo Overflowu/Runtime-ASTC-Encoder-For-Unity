@@ -1,4 +1,4 @@
-#if UNITY_ANDROID && !UNITY_EDITOR && ASTC_GPU_ACCEPTANCE
+#if (UNITY_ANDROID || UNITY_OPENHARMONY) && !UNITY_EDITOR && ASTC_GPU_ACCEPTANCE
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -38,7 +38,7 @@ internal static partial class AstcAcceptancePlayer
     }
 
     private static async Task MeasureTiledStreaming(Config config, Row row, Texture2D source, AstcCompressOptions options,
-        string output, AndroidJavaObject power)
+        string output, AcceptanceThermalMonitor power)
     {
         const int jobLimit = 12;
         int stripHeight = config.TiledStreamingStripHeight;
@@ -54,7 +54,7 @@ internal static partial class AstcAcceptancePlayer
 
         int tileCount = source.height / stripHeight;
         result.StripsPerJob = tileCount;
-        result.ThermalStart = result.ThermalMax = power.Call<int>("getCurrentThermalStatus");
+        result.ThermalStart = result.ThermalMax = power.GetCurrentThermalStatus();
         var coverage = new int[tileCount];
         int expectedBytes = (source.width / 4) * (source.height / 4) * 16;
         using var queue = new AstcCompressionQueue { GpuStripHeight = stripHeight };
@@ -160,7 +160,7 @@ internal static partial class AstcAcceptancePlayer
 
         void CheckThermal()
         {
-            result.ThermalMax = Math.Max(result.ThermalMax, power.Call<int>("getCurrentThermalStatus"));
+            result.ThermalMax = Math.Max(result.ThermalMax, power.GetCurrentThermalStatus());
             if (result.ThermalMax >= ModerateThermalStatus)
                 throw new InvalidOperationException($"Tiled streaming reached thermal status {result.ThermalMax}.");
         }

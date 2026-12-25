@@ -262,6 +262,35 @@ namespace Aperture.Astcenc.Runtime
             return true;
         }
 
+        private static bool TryDispatchEightHdr(
+            Texture source,
+            int sourceMip,
+            RenderTexture destBlocks,
+            int width,
+            int height,
+            int columns,
+            int rows,
+            BlockSize blockSize,
+            uint qualityTier,
+            uint mode,
+            bool useAlphaWeight)
+        {
+            if (blockSize != AstcEnumValues.Block8x8 || (mode != k_ModeHdrRgb && mode != k_ModeHdrRgba) || width <= 0 || height <= 0)
+                return false;
+            if (!IsLoadStoreSupported(GraphicsFormat.R32_UInt) || !IsLoadStoreSupported(GraphicsFormat.R32G32B32A32_UInt))
+                return false;
+            if (!SystemInfo.supportsIndirectArgumentsBuffer || !EnsureEightHdrQueues(columns * rows))
+                return false;
+            if (!EnsureEightHdrLoaded(qualityTier, mode))
+                return false;
+
+            using var cmd = new CommandBuffer { name = "ASTC 8x8 HDR" };
+            TryRecordEightHdr(cmd, source, sourceMip, destBlocks, width, height, columns, rows,
+                blockSize, qualityTier, mode, useAlphaWeight);
+            Graphics.ExecuteCommandBuffer(cmd);
+            return true;
+        }
+
         private static void ReleaseEightHdr()
         {
             s_Hdr8FastOnlyShader = null;

@@ -139,6 +139,7 @@ public void UpdateAtlasTile(CommandBuffer cmd, Texture tileSrc, Texture2D astcAt
 | :--- | :--- | :--- | :--- |
 | **iOS** (12.0+) | ARM64 NEON static (`__Internal`) | Metal | `Plugins/iOS/libastcenc-neon-static.a` prebuilt; CI also builds Device+Simulator `astcenc.xcframework` |
 | **Android** (API 21+) | `arm64-v8a` (NEON) & `armeabi-v7a` (NONE) | Vulkan / GLES 3.1+ | `c++_static`, 16 KB page aligned, auto 32/64-bit dispatch; zero-readback GPU direct copy across `4x4`–`12x12` (incl. GLES3 pure-GPU ASTC scratch for unaligned edges & mip tails) |
+| **OpenHarmony / HarmonyOS NEXT** (API 12+, Tuanjie 1.x) | `arm64-v8a` (NEON) & `x86_64` (SSE4.1) | Vulkan / GLES 3.2 | musl libc (`ohos.toolchain.cmake`, `c++_static`, 16 KB page aligned), `ProcessArchitecture` dispatch (`Arm64`/`X64`), zero-readback GPU direct copy + pure-GPU GLES3 mip-tail & GPU timestamp helpers; built via GitHub Actions (`build-native-plugins.yml`) or `Native/OpenHarmony/Build-OpenHarmonyPlugins.ps1`; commercial devices require UDID debug/release signing via DevEco Studio or custom keystore args |
 | **macOS** (11.0+) | Universal (`arm64` NEON + `x86_64` SSE4.1 + `x86_64h` AVX2) | Metal | Editor & Standalone |
 | **Windows x64** | **AVX2** + **SSE4.1** (runtime auto-dispatch) | D3D11 / D3D12 | Both DLLs prebuilt in `Plugins/x64/`, static `/MT` |
 | **Linux x64** | SSE4.1 (CI artifact / local build script) | Vulkan / OpenGL | Built by GitHub Actions or `.github/scripts/build-linux-astcenc.sh` |
@@ -246,7 +247,8 @@ Measured directly on **Xiaomi 14 (Snapdragon 8 Gen 3 / Adreno 750, Android 15)**
 - **[GPU Quality & Performance Standard](docs/benchmarks/ASTC_GPU_Quality_Performance_Standard.md)** — Acceptance standard, 21-asset corpus definition, and GPU timestamp measurement protocol.
 - **[GPU Compression Optimization Summary (CN)](docs/GPU-Compressed-Texture-Optimization-CN.md)** — Stage-by-stage real-device optimization techniques and Xiaomi 14 (Vulkan & GLES3) verification results across all 6 square ASTC block sizes (`4×4`–`12×12`).
 - **[Optimization Retrospective (CN)](docs/Runtime-ASTC-Optimization-Retrospective-CN.md)** — Engineering deep dive into GPU ASTC compression, mobile register/occupancy tuning, and measurement methodology.
-- **[Multi-Platform CI & E2E Guide](docs/CI_E2E_GUIDE.md)** — Setup and execution guide for GameCI EditMode tests and 5-platform end-to-end builds.
+- **[Multi-Platform CI & E2E Guide](docs/CI_E2E_GUIDE.md)** — Setup and execution guide for GameCI EditMode tests, 5-platform end-to-end builds, and OpenHarmony (`hdc`) E2E/acceptance runs.
+- **[OpenHarmony Platform Support Plan (CN)](docs/OpenHarmony-Support-Plan-CN.md)** — Technical architecture, musl NDK cross-compilation, dual-engine macro isolation, and Kirin Maleoon GPU verification plan.
 - **[Changelog](Assets/ASTC%20Encoder/CHANGELOG.md)** — Version release history for `com.aperture.astcenc`.
 
 ---

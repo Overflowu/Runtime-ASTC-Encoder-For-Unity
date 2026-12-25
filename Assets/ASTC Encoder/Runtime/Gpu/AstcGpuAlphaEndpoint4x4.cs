@@ -17,7 +17,7 @@ namespace Aperture.Astcenc.Runtime
         {
             if (block != AstcEnumValues.Block4x4 || tier != 2u || mode != k_ModeLdrRgba ||
                 type != TextureType.Default || alphaWeight || width < 4 || height < 4 ||
-                format != GraphicsFormat.R8G8B8A8_SRGB || Application.platform != RuntimePlatform.Android)
+                format != GraphicsFormat.R8G8B8A8_SRGB || !AstcPlatform.IsMobileVulkanOrGlesPlatform)
                 return false;
 
             var api = SystemInfo.graphicsDeviceType;

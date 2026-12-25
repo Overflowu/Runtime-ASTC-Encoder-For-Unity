@@ -36,7 +36,7 @@ namespace Aperture.Astcenc.Runtime
 
         internal static bool RequiresHdrMediumStrips(Texture source, AstcCompressOptions options, int stripHeight) =>
             stripHeight == k_HdrMediumStripHeight && source.width == 1024 && source.height == 1024 &&
-            Application.platform == RuntimePlatform.Android &&
+            AstcPlatform.IsMobileVulkanOrGlesPlatform &&
             (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Vulkan ||
              SystemInfo.graphicsDeviceType == GraphicsDeviceType.OpenGLES3) &&
             source.graphicsFormat == GraphicsFormat.R16G16B16A16_SFloat &&

@@ -38,7 +38,8 @@ Located under `Assets/ASTC Encoder/Runtime/Gpu/` and `Runtime/Resources/`:
   - Isotropic and anisotropic weight grids (`6x4`/`4x6`/`8x4`/`4x8`), dynamic-CCS Dual-Plane for both RGB (ORM/MRAO) and RGBA, post-quantization ideal endpoint refit, dedicated `CEM 4` + tangent-space angular-error Dual-Plane for Normal maps, and HDR `CEM 11/14/15` high-precision delta modes.
 - **Zero-Readback Mipmap + CopyTexture Pipeline (`AstcGpuMipGenerator.compute` / `AstcGpuBackend.cs`)**:
   - Generates the full mipmap chain (handling odd-NPOT edge texels and tangent-space normal renormalization) and encodes every mip into ASTC inside a single `CommandBuffer`.
-  - Uses `CommandBuffer.CopyTexture` on block coordinates (`ceil(mipW / bx) × ceil(mipH / by)`) when eligible. Android rejects a rounded copy extent larger than the logical mip, so 2D output with any non-aligned mip uses the GPU readback and upload path.
+  - Uses `CommandBuffer.CopyTexture` on block coordinates (`ceil(mipW / bx) × ceil(mipH / by)`) when eligible. On mobile Vulkan/GLES3 platforms (Android and OpenHarmony, unified via `AstcPlatform.IsMobileVulkanOrGlesPlatform`), Vulkan whole-subresource copies handle non-block-aligned mips directly, while OpenGLES3 uses the native pure-GPU two-step `glCopyImageSubData` ASTC scratch helper (`libastc-gles-mip-tail.so`).
+  - Device-specific FP16 rounding specializations locked to Xiaomi 14 (`Adreno 750` driver fingerprint) remain restricted to Android so OpenHarmony GPUs (such as Kirin Maleoon) execute the portable verified compute paths.
   - When CPU access is requested (`CompressTextureAsync` / `EncodeToASTCAsync` / `EncodeToKTXAsync`), uses LOH-free `AsyncGPUReadback`.
 
 ---
@@ -50,6 +51,7 @@ Located under `Assets/ASTC Encoder/Runtime/Cpu/` and `Runtime/NativeAPI/`:
 - **Runtime ISA Dispatch (`astcenc_api.cs`)**:
   - **Windows x64**: Probes AVX2 via `IsProcessorFeaturePresent(40)` at startup and binds `astcenc-avx2-shared.dll`, falling back seamlessly to `astcenc-sse4.1-shared.dll`.
   - **Android**: Dispatches `libastcenc-neon-shared.so` (`arm64-v8a`) vs `libastcenc-none-shared.so` (`armeabi-v7a`) based on `IntPtr.Size == 8`.
+  - **OpenHarmony / HarmonyOS NEXT**: Built against musl libc (`ohos.toolchain.cmake`, `OHOS_STL=c++_static`, 16 KB page aligned) and dispatched via `RuntimeInformation.ProcessArchitecture` (`Architecture.Arm64` → `libastcenc-neon-shared.so`, `Architecture.X64` → `libastcenc-sse4.1-shared.so`, fallback → `libastcenc-none-shared.so`). All Tuanjie-specific OpenHarmony symbols are guarded behind `UNITY_OPENHARMONY || TUANJIE_1_0_OR_NEWER` so international Unity compiles cleanly.
   - **macOS**: Universal dylib (`x86_64` SSE4.1 + `x86_64h` AVX2 + `arm64` NEON).
   - **iOS**: Static NEON library (`__Internal`).
 - **Context Pooling & `parentContext` Sharing (`AstcContextPool.cs` / `AstcContext.cs`)**:
@@ -68,7 +70,7 @@ Located under `Assets/ASTC Encoder/Runtime/Cpu/` and `Runtime/NativeAPI/`:
 The repository includes five CI workflows under `.github/workflows/`:
 
 1. **`verify-shaders-and-code.yml`**: Manually dispatched (`workflow_dispatch`) workflow that validates HLSL/Compute shader syntax across all block sizes and verifies Unity `.meta` file completeness and GUID uniqueness.
-2. **`build-native-plugins.yml`**: Builds all native `astc-encoder` binaries from `ThirdParty/astc-encoder` (Windows x64 AVX2 + SSE4.1, macOS Universal, iOS ARM64 + `astcenc.xcframework`, Android `arm64-v8a` / `armeabi-v7a` with symbol stripping and 16 KB page alignment, Linux x64 SSE4.1) and verifies exported symbols. Automatically runs on non-`master` pushes touching the submodule or workflow file, and can be manually dispatched (`commit_binaries: true` commits updated binaries and Linux `.meta` files via Git LFS).
+2. **`build-native-plugins.yml`**: Builds all native `astc-encoder` binaries from `ThirdParty/astc-encoder` (Windows x64 AVX2 + SSE4.1, macOS Universal, iOS ARM64 + `astcenc.xcframework`, Android `arm64-v8a` / `armeabi-v7a`, OpenHarmony `arm64-v8a` / `x86_64` via `openharmony-rs/setup-ohos-sdk` including `libastc-gles-mip-tail.so` and `libastc-gpu-timestamp.so`, and Linux x64 SSE4.1) with symbol stripping, 16 KB page alignment, musl/Bionic dependency checks, and exported symbol verification. Automatically runs on non-`master` pushes touching the submodule, `Native/**`, or workflow files, and can be manually dispatched (`commit_binaries: true` commits updated binaries and Linux/OpenHarmony `.meta` files via Git LFS).
    - When upgrading `ThirdParty/astc-encoder`, verify struct layouts and signatures in `Runtime/NativeAPI/` against `ThirdParty/astc-encoder/Source/astcenc.h`.
 3. **`unity-multiplatform-e2e.yml`**: Manually dispatched (`workflow_dispatch`) workflow that runs Unity EditMode tests (`Aperture.Astcenc.Tests`) and builds/executes end-to-end smoke tests across Linux x64, Windows x64, macOS Universal, Android ARM64 (emulator), and iOS ARM64 (Xcode build & link) on demand.
 4. **`performance-benchmarks.yml`**: Manually dispatched (`workflow_dispatch`) workflow that runs cross-platform native CPU SIMD benchmarks and Unity Standalone Player GPU/CPU benchmarks, optionally syncing results into `README.md`, `README_CN.md`, `docs/Benchmarks.md`, and `docs/benchmarks/baseline.json`.

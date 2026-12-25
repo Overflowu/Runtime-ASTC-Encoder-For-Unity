@@ -30,7 +30,7 @@ namespace Aperture.Astcenc.Runtime
             uint mode, bool alphaWeight, int mipCount, AstcGlesMipTailTransfer tail)
         {
             var api = SystemInfo.graphicsDeviceType;
-            if (Application.platform != RuntimePlatform.Android ||
+            if (!AstcPlatform.IsMobileVulkanOrGlesPlatform ||
                 (api != GraphicsDeviceType.Vulkan && api != GraphicsDeviceType.OpenGLES3) ||
                 source is not Texture2D || source.width != 1024 || source.height != 1024 || mipCount != 11 ||
                 source.graphicsFormat != GraphicsFormat.R16G16B16A16_SFloat ||

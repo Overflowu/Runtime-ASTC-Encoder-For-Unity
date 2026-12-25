@@ -1,4 +1,4 @@
-#if UNITY_ANDROID && !UNITY_EDITOR && ASTC_GPU_ACCEPTANCE
+#if (UNITY_ANDROID || UNITY_OPENHARMONY) && !UNITY_EDITOR && ASTC_GPU_ACCEPTANCE
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -23,7 +23,8 @@ internal static partial class AstcAcceptancePlayer
             format => GraphicsFormatUtility.GetBlockWidth(format) == config.BlockWidth);
         string api = SystemInfo.graphicsDeviceType.ToString();
         if (config.Size != 1024 || blockIndex < 0 || config.BlockHeight != config.BlockWidth ||
-            config.ExpectedApi != api || !SystemInfo.supportsAsyncGPUReadback)
+            (!string.IsNullOrEmpty(config.ExpectedApi) && config.ExpectedApi != api) ||
+            (api != "Vulkan" && api != "OpenGLES3") || !SystemInfo.supportsAsyncGPUReadback)
             throw new InvalidDataException("Invalid standard benchmark size, block, API or readback support.");
 
         if ((config.TiledStreamingStripHeight != 0 &&
@@ -81,9 +82,7 @@ internal static partial class AstcAcceptancePlayer
         RenderTexture sparkScratch = null;
         using var cmd = new CommandBuffer { name = "ASTC standard acceptance" };
         using var capture = new ComputeBuffer(columns * columns, 16);
-        using var player = new AndroidJavaClass("com.unity3d.player.UnityPlayer");
-        using var activity = player.GetStatic<AndroidJavaObject>("currentActivity");
-        using var power = activity.Call<AndroidJavaObject>("getSystemService", "power");
+        using var power = new AcceptanceThermalMonitor();
         var sync = RenderTexture.GetTemporary(4, 4, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear);
         int engineErrors = 0;
         Application.logMessageReceivedThreaded += CountEngineError;
@@ -111,7 +110,7 @@ internal static partial class AstcAcceptancePlayer
                 var row = NewRow($"{block}-{tier}", tier, source.graphicsFormat);
                 bool usedOwnedLdr = false;
                 report.Cases.Add(row);
-                row.ThermalStart = power.Call<int>("getCurrentThermalStatus");
+                row.ThermalStart = power.GetCurrentThermalStatus();
                 row.ThermalMax = row.ThermalStart;
                 if (row.ThermalStart >= ModerateThermalStatus)
                     throw new InvalidOperationException($"Invalid starting thermal status ({row.ThermalStart}).");
@@ -122,7 +121,7 @@ internal static partial class AstcAcceptancePlayer
                     bool sampleUsedOwnedLdr = false;
                     bool valid = (!sparkAvailable || Measure(tier, true, out sparkMs, out _))
                         && Measure(tier, false, out gpuMs, out sampleUsedOwnedLdr);
-                    row.ThermalMax = Math.Max(row.ThermalMax, power.Call<int>("getCurrentThermalStatus"));
+                    row.ThermalMax = Math.Max(row.ThermalMax, power.GetCurrentThermalStatus());
                     if (row.ThermalMax >= ModerateThermalStatus)
                         throw new InvalidOperationException($"Thermal status reached {row.ThermalMax}.");
                     if (!valid)
@@ -458,7 +457,7 @@ internal static partial class AstcAcceptancePlayer
                 do
                     await Task.Yield();
                 while (previousFrame == Time.frameCount);
-                if (power.Call<int>("getCurrentThermalStatus") >= ModerateThermalStatus)
+                if (power.GetCurrentThermalStatus() >= ModerateThermalStatus)
                 {
                     row.StreamingFailure = "Thermal status reached the invalid range during streaming.";
                     return;

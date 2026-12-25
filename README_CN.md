@@ -138,6 +138,7 @@ public void UpdateAtlasTile(CommandBuffer cmd, Texture tileSrc, Texture2D astcAt
 | :--- | :--- | :--- | :--- |
 | **iOS**（12.0+） | ARM64 NEON 静态库（`__Internal`） | Metal | 已内置 `Plugins/iOS/libastcenc-neon-static.a`；CI 同步产出真机+模拟器 `astcenc.xcframework` |
 | **Android**（API 21+） | `arm64-v8a`（NEON）与 `armeabi-v7a`（NONE） | Vulkan / GLES 3.1+ | `c++_static`、16 KB 页对齐、运行时自动 32/64 位分派；`4x4`–`12x12` 全块尺寸 GPU 零回读直拷（含 GLES3 纯 GPU ASTC Scratch 边缘/尾级传输） |
+| **OpenHarmony / 鸿蒙 NEXT**（API 12+，团结引擎 1.x） | `arm64-v8a`（NEON）与 `x86_64`（SSE4.1） | Vulkan / GLES 3.2 | musl libc 独立交叉编译（`ohos.toolchain.cmake`、`c++_static`、16 KB 页对齐），按 `ProcessArchitecture` 自动分派 `Arm64`/`X64`；完整支持 Vulkan/GLES3 GPU 零回读直拷、GLES3 纯 GPU Mip Tail 与硬件时间戳插件；由 GitHub Actions（`build-native-plugins.yml`）或 `Native/OpenHarmony/Build-OpenHarmonyPlugins.ps1` 构建；商用真机安装需通过 DevEco Studio 自动签名或命令行传入自定义证书 |
 | **macOS**（11.0+） | Universal（`arm64` NEON + `x86_64` SSE4.1 + `x86_64h` AVX2） | Metal | Editor & Standalone |
 | **Windows x64** | **AVX2** + **SSE4.1**（运行时自动分派） | D3D11 / D3D12 | 双 DLL 已内置于 `Plugins/x64/`，静态 `/MT` 运行时 |
 | **Linux x64** | SSE4.1（CI 产物 / 本地构建脚本） | Vulkan / OpenGL | 由 GitHub Actions 或 `.github/scripts/build-linux-astcenc.sh` 构建 |
@@ -245,7 +246,8 @@ public void UpdateAtlasTile(CommandBuffer cmd, Texture tileSrc, Texture2D astcAt
 - **[GPU 质量与性能验收标准（docs/benchmarks/ASTC_GPU_Quality_Performance_Standard.md）](docs/benchmarks/ASTC_GPU_Quality_Performance_Standard.md)** — 21 张标准测试语料定义、质量与性能指标及 GPU 时间戳测量规程。
 - **[GPU 压缩贴图优化实践总结（docs/GPU-Compressed-Texture-Optimization-CN.md）](docs/GPU-Compressed-Texture-Optimization-CN.md)** — 全 6 种正方形块（`4×4`–`12×12`）分阶段优化手段与小米 14（Vulkan / OpenGLES3）真机验收实测汇总。
 - **[优化工程复盘（docs/Runtime-ASTC-Optimization-Retrospective-CN.md）](docs/Runtime-ASTC-Optimization-Retrospective-CN.md)** — 移动 GPU ASTC 编码器优化方法、寄存器/占用率调优与真机测量实践。
-- **[多平台 CI 与端到端测试指南（docs/CI_E2E_GUIDE.md）](docs/CI_E2E_GUIDE.md)** — GameCI EditMode 单元测试与 5 平台端到端构建配置说明。
+- **[多平台 CI 与端到端测试指南（docs/CI_E2E_GUIDE.md）](docs/CI_E2E_GUIDE.md)** — GameCI EditMode 单元测试、5 平台端到端构建及 OpenHarmony（`hdc`）自动化验收指南。
+- **[OpenHarmony 平台支持技术方案（docs/OpenHarmony-Support-Plan-CN.md）](docs/OpenHarmony-Support-Plan-CN.md)** — 鸿蒙 NEXT musl 工具链交叉编译、双引擎预编译宏隔离与麒麟 Maleoon GPU 验证规划。
 - **[更新日志（CHANGELOG.md）](Assets/ASTC%20Encoder/CHANGELOG.md)** — `com.aperture.astcenc` 版本变更记录。
 
 ---

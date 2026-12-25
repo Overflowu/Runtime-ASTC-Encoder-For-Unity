@@ -320,6 +320,284 @@ public static class astcenc_api
         else
             astcenc_context_free_none(context);
     }
+#elif UNITY_OPENHARMONY && !UNITY_EDITOR
+    internal const bool IsNativeLibraryAvailable = true;
+    private const string NeonLibraryName = "libastcenc-neon-shared";
+    private const string Sse41LibraryName = "libastcenc-sse4.1-shared";
+    private const string NoneLibraryName = "libastcenc-none-shared";
+
+    private static readonly Architecture s_ProcessArchitecture = RuntimeInformation.ProcessArchitecture;
+
+    [DllImport(NeonLibraryName, EntryPoint = "astcenc_config_init", CallingConvention = CallingConvention.Cdecl)]
+    private static extern astcenc_error astcenc_config_init_neon(
+        astcenc_profile profile,
+        uint block_x,
+        uint block_y,
+        uint block_z,
+        float quality,
+        uint flags,
+        ref astcenc_config config);
+
+    [DllImport(Sse41LibraryName, EntryPoint = "astcenc_config_init", CallingConvention = CallingConvention.Cdecl)]
+    private static extern astcenc_error astcenc_config_init_sse41(
+        astcenc_profile profile,
+        uint block_x,
+        uint block_y,
+        uint block_z,
+        float quality,
+        uint flags,
+        ref astcenc_config config);
+
+    [DllImport(NoneLibraryName, EntryPoint = "astcenc_config_init", CallingConvention = CallingConvention.Cdecl)]
+    private static extern astcenc_error astcenc_config_init_none(
+        astcenc_profile profile,
+        uint block_x,
+        uint block_y,
+        uint block_z,
+        float quality,
+        uint flags,
+        ref astcenc_config config);
+
+    [DllImport(NeonLibraryName, EntryPoint = "astcenc_context_alloc", CallingConvention = CallingConvention.Cdecl)]
+    private static extern astcenc_error astcenc_context_alloc_neon(
+        ref astcenc_config config,
+        uint thread_count,
+        ref IntPtr context,
+        IntPtr parent_context);
+
+    [DllImport(NeonLibraryName, EntryPoint = "astcenc_context_alloc", CallingConvention = CallingConvention.Cdecl)]
+    private static extern astcenc_error astcenc_context_alloc_parent_neon(
+        IntPtr config,
+        uint thread_count,
+        ref IntPtr context,
+        IntPtr parent_context);
+
+    [DllImport(Sse41LibraryName, EntryPoint = "astcenc_context_alloc", CallingConvention = CallingConvention.Cdecl)]
+    private static extern astcenc_error astcenc_context_alloc_sse41(
+        ref astcenc_config config,
+        uint thread_count,
+        ref IntPtr context,
+        IntPtr parent_context);
+
+    [DllImport(Sse41LibraryName, EntryPoint = "astcenc_context_alloc", CallingConvention = CallingConvention.Cdecl)]
+    private static extern astcenc_error astcenc_context_alloc_parent_sse41(
+        IntPtr config,
+        uint thread_count,
+        ref IntPtr context,
+        IntPtr parent_context);
+
+    [DllImport(NoneLibraryName, EntryPoint = "astcenc_context_alloc", CallingConvention = CallingConvention.Cdecl)]
+    private static extern astcenc_error astcenc_context_alloc_none(
+        ref astcenc_config config,
+        uint thread_count,
+        ref IntPtr context,
+        IntPtr parent_context);
+
+    [DllImport(NoneLibraryName, EntryPoint = "astcenc_context_alloc", CallingConvention = CallingConvention.Cdecl)]
+    private static extern astcenc_error astcenc_context_alloc_parent_none(
+        IntPtr config,
+        uint thread_count,
+        ref IntPtr context,
+        IntPtr parent_context);
+
+    [DllImport(NeonLibraryName, EntryPoint = "astcenc_compress_image", CallingConvention = CallingConvention.Cdecl)]
+    private static extern astcenc_error astcenc_compress_image_neon(
+        IntPtr context,
+        ref astcenc_image image,
+        ref astcenc_swizzle swizzle,
+        IntPtr data_out,
+        UIntPtr data_len,
+        uint thread_index);
+
+    [DllImport(Sse41LibraryName, EntryPoint = "astcenc_compress_image", CallingConvention = CallingConvention.Cdecl)]
+    private static extern astcenc_error astcenc_compress_image_sse41(
+        IntPtr context,
+        ref astcenc_image image,
+        ref astcenc_swizzle swizzle,
+        IntPtr data_out,
+        UIntPtr data_len,
+        uint thread_index);
+
+    [DllImport(NoneLibraryName, EntryPoint = "astcenc_compress_image", CallingConvention = CallingConvention.Cdecl)]
+    private static extern astcenc_error astcenc_compress_image_none(
+        IntPtr context,
+        ref astcenc_image image,
+        ref astcenc_swizzle swizzle,
+        IntPtr data_out,
+        UIntPtr data_len,
+        uint thread_index);
+
+    [DllImport(NeonLibraryName, EntryPoint = "astcenc_compress_reset", CallingConvention = CallingConvention.Cdecl)]
+    private static extern astcenc_error astcenc_compress_reset_neon(IntPtr context);
+
+    [DllImport(Sse41LibraryName, EntryPoint = "astcenc_compress_reset", CallingConvention = CallingConvention.Cdecl)]
+    private static extern astcenc_error astcenc_compress_reset_sse41(IntPtr context);
+
+    [DllImport(NoneLibraryName, EntryPoint = "astcenc_compress_reset", CallingConvention = CallingConvention.Cdecl)]
+    private static extern astcenc_error astcenc_compress_reset_none(IntPtr context);
+
+    [DllImport(NeonLibraryName, EntryPoint = "astcenc_compress_cancel", CallingConvention = CallingConvention.Cdecl)]
+    private static extern astcenc_error astcenc_compress_cancel_neon(IntPtr context);
+
+    [DllImport(Sse41LibraryName, EntryPoint = "astcenc_compress_cancel", CallingConvention = CallingConvention.Cdecl)]
+    private static extern astcenc_error astcenc_compress_cancel_sse41(IntPtr context);
+
+    [DllImport(NoneLibraryName, EntryPoint = "astcenc_compress_cancel", CallingConvention = CallingConvention.Cdecl)]
+    private static extern astcenc_error astcenc_compress_cancel_none(IntPtr context);
+
+    [DllImport(NeonLibraryName, EntryPoint = "astcenc_decompress_image", CallingConvention = CallingConvention.Cdecl)]
+    private static extern astcenc_error astcenc_decompress_image_neon(
+        IntPtr context,
+        IntPtr data,
+        UIntPtr data_len,
+        ref astcenc_image image_out,
+        ref astcenc_swizzle swizzle,
+        uint thread_index);
+
+    [DllImport(Sse41LibraryName, EntryPoint = "astcenc_decompress_image", CallingConvention = CallingConvention.Cdecl)]
+    private static extern astcenc_error astcenc_decompress_image_sse41(
+        IntPtr context,
+        IntPtr data,
+        UIntPtr data_len,
+        ref astcenc_image image_out,
+        ref astcenc_swizzle swizzle,
+        uint thread_index);
+
+    [DllImport(NoneLibraryName, EntryPoint = "astcenc_decompress_image", CallingConvention = CallingConvention.Cdecl)]
+    private static extern astcenc_error astcenc_decompress_image_none(
+        IntPtr context,
+        IntPtr data,
+        UIntPtr data_len,
+        ref astcenc_image image_out,
+        ref astcenc_swizzle swizzle,
+        uint thread_index);
+
+    [DllImport(NeonLibraryName, EntryPoint = "astcenc_decompress_reset", CallingConvention = CallingConvention.Cdecl)]
+    private static extern astcenc_error astcenc_decompress_reset_neon(IntPtr context);
+
+    [DllImport(Sse41LibraryName, EntryPoint = "astcenc_decompress_reset", CallingConvention = CallingConvention.Cdecl)]
+    private static extern astcenc_error astcenc_decompress_reset_sse41(IntPtr context);
+
+    [DllImport(NoneLibraryName, EntryPoint = "astcenc_decompress_reset", CallingConvention = CallingConvention.Cdecl)]
+    private static extern astcenc_error astcenc_decompress_reset_none(IntPtr context);
+
+    [DllImport(NeonLibraryName, EntryPoint = "astcenc_context_free", CallingConvention = CallingConvention.Cdecl)]
+    private static extern void astcenc_context_free_neon(IntPtr context);
+
+    [DllImport(Sse41LibraryName, EntryPoint = "astcenc_context_free", CallingConvention = CallingConvention.Cdecl)]
+    private static extern void astcenc_context_free_sse41(IntPtr context);
+
+    [DllImport(NoneLibraryName, EntryPoint = "astcenc_context_free", CallingConvention = CallingConvention.Cdecl)]
+    private static extern void astcenc_context_free_none(IntPtr context);
+
+    public static astcenc_error astcenc_config_init(
+        astcenc_profile profile,
+        uint block_x,
+        uint block_y,
+        uint block_z,
+        float quality,
+        uint flags,
+        ref astcenc_config config)
+    {
+        if (s_ProcessArchitecture == Architecture.Arm64)
+            return astcenc_config_init_neon(profile, block_x, block_y, block_z, quality, flags, ref config);
+        if (s_ProcessArchitecture == Architecture.X64)
+            return astcenc_config_init_sse41(profile, block_x, block_y, block_z, quality, flags, ref config);
+        return astcenc_config_init_none(profile, block_x, block_y, block_z, quality, flags, ref config);
+    }
+
+    public static astcenc_error astcenc_context_alloc(
+        ref astcenc_config config,
+        uint thread_count,
+        ref IntPtr context,
+        IntPtr parent_context)
+    {
+        if (s_ProcessArchitecture == Architecture.Arm64)
+            return astcenc_context_alloc_neon(ref config, thread_count, ref context, parent_context);
+        if (s_ProcessArchitecture == Architecture.X64)
+            return astcenc_context_alloc_sse41(ref config, thread_count, ref context, parent_context);
+        return astcenc_context_alloc_none(ref config, thread_count, ref context, parent_context);
+    }
+
+    public static astcenc_error astcenc_context_alloc(
+        IntPtr config,
+        uint thread_count,
+        ref IntPtr context,
+        IntPtr parent_context)
+    {
+        if (s_ProcessArchitecture == Architecture.Arm64)
+            return astcenc_context_alloc_parent_neon(config, thread_count, ref context, parent_context);
+        if (s_ProcessArchitecture == Architecture.X64)
+            return astcenc_context_alloc_parent_sse41(config, thread_count, ref context, parent_context);
+        return astcenc_context_alloc_parent_none(config, thread_count, ref context, parent_context);
+    }
+
+    public static astcenc_error astcenc_compress_image(
+        IntPtr context,
+        ref astcenc_image image,
+        ref astcenc_swizzle swizzle,
+        IntPtr data_out,
+        UIntPtr data_len,
+        uint thread_index)
+    {
+        if (s_ProcessArchitecture == Architecture.Arm64)
+            return astcenc_compress_image_neon(context, ref image, ref swizzle, data_out, data_len, thread_index);
+        if (s_ProcessArchitecture == Architecture.X64)
+            return astcenc_compress_image_sse41(context, ref image, ref swizzle, data_out, data_len, thread_index);
+        return astcenc_compress_image_none(context, ref image, ref swizzle, data_out, data_len, thread_index);
+    }
+
+    public static astcenc_error astcenc_compress_reset(IntPtr context)
+    {
+        if (s_ProcessArchitecture == Architecture.Arm64)
+            return astcenc_compress_reset_neon(context);
+        if (s_ProcessArchitecture == Architecture.X64)
+            return astcenc_compress_reset_sse41(context);
+        return astcenc_compress_reset_none(context);
+    }
+
+    public static astcenc_error astcenc_compress_cancel(IntPtr context)
+    {
+        if (s_ProcessArchitecture == Architecture.Arm64)
+            return astcenc_compress_cancel_neon(context);
+        if (s_ProcessArchitecture == Architecture.X64)
+            return astcenc_compress_cancel_sse41(context);
+        return astcenc_compress_cancel_none(context);
+    }
+
+    public static astcenc_error astcenc_decompress_image(
+        IntPtr context,
+        IntPtr data,
+        UIntPtr data_len,
+        ref astcenc_image image_out,
+        ref astcenc_swizzle swizzle,
+        uint thread_index)
+    {
+        if (s_ProcessArchitecture == Architecture.Arm64)
+            return astcenc_decompress_image_neon(context, data, data_len, ref image_out, ref swizzle, thread_index);
+        if (s_ProcessArchitecture == Architecture.X64)
+            return astcenc_decompress_image_sse41(context, data, data_len, ref image_out, ref swizzle, thread_index);
+        return astcenc_decompress_image_none(context, data, data_len, ref image_out, ref swizzle, thread_index);
+    }
+
+    public static astcenc_error astcenc_decompress_reset(IntPtr context)
+    {
+        if (s_ProcessArchitecture == Architecture.Arm64)
+            return astcenc_decompress_reset_neon(context);
+        if (s_ProcessArchitecture == Architecture.X64)
+            return astcenc_decompress_reset_sse41(context);
+        return astcenc_decompress_reset_none(context);
+    }
+
+    public static void astcenc_context_free(IntPtr context)
+    {
+        if (s_ProcessArchitecture == Architecture.Arm64)
+            astcenc_context_free_neon(context);
+        else if (s_ProcessArchitecture == Architecture.X64)
+            astcenc_context_free_sse41(context);
+        else
+            astcenc_context_free_none(context);
+    }
 #elif UNITY_EDITOR_WIN || (!UNITY_EDITOR && UNITY_STANDALONE_WIN)
     internal const bool IsNativeLibraryAvailable = true;
     private const string Avx2LibraryName = "astcenc-avx2-shared.dll";

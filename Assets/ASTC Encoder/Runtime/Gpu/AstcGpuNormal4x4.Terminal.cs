@@ -20,7 +20,7 @@ namespace Aperture.Astcenc.Runtime
             int width = source.width;
             // Later normal mips use the generic filter. Each of these four reductions needs an even input.
             if (tail == null || terminalStart < 3 || type != TextureType.Normal || block != AstcEnumValues.Block4x4 ||
-                tier != 0u || Application.platform != RuntimePlatform.Android ||
+                tier != 0u || !AstcPlatform.IsMobileVulkanOrGlesPlatform ||
                 SystemInfo.graphicsDeviceType != GraphicsDeviceType.OpenGLES3 ||
                 source.graphicsFormat != GraphicsFormat.R8G8B8A8_UNorm || width != source.height ||
                 (width & (width - 1)) != 0 || (width >> (terminalStart - 1)) != 16 ||

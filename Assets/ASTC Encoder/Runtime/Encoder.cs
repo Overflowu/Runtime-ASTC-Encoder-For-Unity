@@ -550,7 +550,7 @@ namespace Aperture.Astcenc.Runtime
         /// Row 0 is encoded at texel y = 0 without vertical flipping, matching Unity Texture2D and CopyTexture layout.
         /// If <paramref name="source"/> is a RenderTexture written by a custom compute shader using top-down y,
         /// flip it prior to encoding.
-        /// On Android the rounded ASTC region must fit inside the logical destination mip dimensions.
+        /// On Android and OpenHarmony, the rounded ASTC region must fit inside the logical destination mip dimensions.
         /// </remarks>
         public static void Encode(
             CommandBuffer cmd,

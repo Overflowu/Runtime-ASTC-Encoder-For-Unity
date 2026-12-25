@@ -17,7 +17,7 @@ public class Sample : MonoBehaviour
 
     void Start()
     {
-#if UNITY_ANDROID && ASTC_GPU_ACCEPTANCE
+#if (UNITY_ANDROID || UNITY_OPENHARMONY) && ASTC_GPU_ACCEPTANCE
         // The acceptance harness owns all compression submitted in this player.
         return;
 #else
