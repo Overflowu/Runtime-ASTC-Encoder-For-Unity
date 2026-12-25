@@ -36,6 +36,8 @@ namespace Aperture.Astcenc.Runtime
 
         private static bool EnsureEightLdrQueues(int blocks)
         {
+            if (!IsVulkanOrGles3Device)
+                return false;
             if (blocks <= s_EightLdrQueueCap && s_EightLdrQueueA != null && s_EightLdrQueueB != null && s_EightLdrQueueC != null && s_EightLdrQueueD != null)
                 return true;
             s_EightLdrQueueA?.Dispose();
@@ -71,6 +73,8 @@ namespace Aperture.Astcenc.Runtime
 
         private static bool EnsureEightLdrLoaded(uint qualityTier, uint mode, bool isSRGB)
         {
+            if (!IsVulkanOrGles3Device)
+                return false;
             if (!s_Ldr8LoadAttempted)
             {
                 s_Ldr8LoadAttempted = true;

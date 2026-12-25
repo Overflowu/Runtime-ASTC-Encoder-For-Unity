@@ -395,6 +395,303 @@ namespace Aperture.Astcenc.Runtime
             }
         }
 
+        private static unsafe void CompressCompactSingleMipTyped<T>(
+            AstcContext context,
+            astcenc_swizzle swizzle,
+            IntPtr snapshotBuffer,
+            long elementsRead,
+            int mipW,
+            int mipH,
+            int bitness,
+            bool direct4Channel,
+            IntPtr outputDest,
+            int outputLength,
+            CancellationToken cancellationToken) where T : unmanaged, IRawData
+        {
+            T* mipPtr = (T*)snapshotBuffer + elementsRead;
+            astcenc_image image = new astcenc_image();
+            try
+            {
+                if (direct4Channel)
+                {
+                    image.LoadFromDirectPtr(mipPtr, mipW, mipH, bitness);
+                }
+                else
+                {
+                    image.LoadFromPtr(mipPtr, mipW, mipH, bitness);
+                }
+
+                astcenc_error status = context.CompressSingleImage(ref image, ref swizzle, outputDest, outputLength, cancellationToken);
+                if (status != astcenc_error.ASTCENC_SUCCESS)
+                {
+                    throw new Exception(status.ToString());
+                }
+            }
+            finally
+            {
+                image.Release(ownsSliceMemory: !direct4Channel);
+            }
+        }
+
+        private static bool DispatchCompactSingleMip(
+            AstcContext context,
+            astcenc_swizzle swizzle,
+            GraphicsFormat format,
+            IntPtr snapshotBuffer,
+            long elementsRead,
+            int mipW,
+            int mipH,
+            IntPtr outputDest,
+            int outputLength,
+            CancellationToken cancellationToken)
+        {
+            switch (format)
+            {
+                case GraphicsFormat.R8_UNorm:
+                case GraphicsFormat.R8_SRGB:
+                    CompressCompactSingleMipTyped<R8>(context, swizzle, snapshotBuffer, elementsRead, mipW, mipH, 8, false, outputDest, outputLength, cancellationToken);
+                    return true;
+                case GraphicsFormat.R8G8_UNorm:
+                case GraphicsFormat.R8G8_SRGB:
+                    CompressCompactSingleMipTyped<RG8>(context, swizzle, snapshotBuffer, elementsRead, mipW, mipH, 8, false, outputDest, outputLength, cancellationToken);
+                    return true;
+                case GraphicsFormat.R8G8B8_UNorm:
+                case GraphicsFormat.R8G8B8_SRGB:
+                case GraphicsFormat.B8G8R8_UNorm:
+                case GraphicsFormat.B8G8R8_SRGB:
+                    CompressCompactSingleMipTyped<RGB8>(context, swizzle, snapshotBuffer, elementsRead, mipW, mipH, 8, false, outputDest, outputLength, cancellationToken);
+                    return true;
+                case GraphicsFormat.R8G8B8A8_UNorm:
+                case GraphicsFormat.R8G8B8A8_SRGB:
+                case GraphicsFormat.B8G8R8A8_UNorm:
+                case GraphicsFormat.B8G8R8A8_SRGB:
+                    CompressCompactSingleMipTyped<RGBA8>(context, swizzle, snapshotBuffer, elementsRead, mipW, mipH, 8, true, outputDest, outputLength, cancellationToken);
+                    return true;
+                case GraphicsFormat.R16_UNorm:
+                    CompressCompactSingleMipTyped<R16>(context, swizzle, snapshotBuffer, elementsRead, mipW, mipH, 32, false, outputDest, outputLength, cancellationToken);
+                    return true;
+                case GraphicsFormat.R16G16_UNorm:
+                    CompressCompactSingleMipTyped<RG16>(context, swizzle, snapshotBuffer, elementsRead, mipW, mipH, 32, false, outputDest, outputLength, cancellationToken);
+                    return true;
+                case GraphicsFormat.R16G16B16_UNorm:
+                    CompressCompactSingleMipTyped<RGB16>(context, swizzle, snapshotBuffer, elementsRead, mipW, mipH, 32, false, outputDest, outputLength, cancellationToken);
+                    return true;
+                case GraphicsFormat.R16G16B16A16_UNorm:
+                    CompressCompactSingleMipTyped<RGBA16>(context, swizzle, snapshotBuffer, elementsRead, mipW, mipH, 32, false, outputDest, outputLength, cancellationToken);
+                    return true;
+                case GraphicsFormat.R16_SFloat:
+                    CompressCompactSingleMipTyped<R16F>(context, swizzle, snapshotBuffer, elementsRead, mipW, mipH, 16, false, outputDest, outputLength, cancellationToken);
+                    return true;
+                case GraphicsFormat.R16G16B16_SFloat:
+                    CompressCompactSingleMipTyped<RGB16F>(context, swizzle, snapshotBuffer, elementsRead, mipW, mipH, 16, false, outputDest, outputLength, cancellationToken);
+                    return true;
+                case GraphicsFormat.R16G16_SFloat:
+                    CompressCompactSingleMipTyped<RG16F>(context, swizzle, snapshotBuffer, elementsRead, mipW, mipH, 16, false, outputDest, outputLength, cancellationToken);
+                    return true;
+                case GraphicsFormat.R16G16B16A16_SFloat:
+                    CompressCompactSingleMipTyped<RGBA16F>(context, swizzle, snapshotBuffer, elementsRead, mipW, mipH, 16, true, outputDest, outputLength, cancellationToken);
+                    return true;
+                case GraphicsFormat.R32_SFloat:
+                    CompressCompactSingleMipTyped<R32F>(context, swizzle, snapshotBuffer, elementsRead, mipW, mipH, 32, false, outputDest, outputLength, cancellationToken);
+                    return true;
+                case GraphicsFormat.R32G32_SFloat:
+                    CompressCompactSingleMipTyped<RG32F>(context, swizzle, snapshotBuffer, elementsRead, mipW, mipH, 32, false, outputDest, outputLength, cancellationToken);
+                    return true;
+                case GraphicsFormat.R32G32B32_SFloat:
+                    CompressCompactSingleMipTyped<RGB32F>(context, swizzle, snapshotBuffer, elementsRead, mipW, mipH, 32, false, outputDest, outputLength, cancellationToken);
+                    return true;
+                case GraphicsFormat.R32G32B32A32_SFloat:
+                    CompressCompactSingleMipTyped<RGBA32F>(context, swizzle, snapshotBuffer, elementsRead, mipW, mipH, 32, true, outputDest, outputLength, cancellationToken);
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+#if UNITY_WEBGL && !UNITY_EDITOR
+        private static async Task<AstcRaw> CompressCompactSnapshotWithContextWebGLAsync(
+            AstcContext context,
+            astcenc_swizzle swizzle,
+            CompactTextureSnapshot snapshot,
+            CancellationToken cancellationToken)
+        {
+            using (snapshot)
+            {
+                await Task.Yield();
+                cancellationToken.ThrowIfCancellationRequested();
+                context.ThrowIfDisposed();
+
+                uint blockX = context.BlockX;
+                uint blockY = context.BlockY;
+                int width = snapshot.Width;
+                int height = snapshot.Height;
+                int mipCount = snapshot.MipCount;
+
+                int total = 0;
+                for (int i = 0; i < mipCount; i++)
+                {
+                    int mipW = Math.Max(1, width >> i);
+                    int mipH = Math.Max(1, height >> i);
+                    total += CalculateMipByteLength(mipW, mipH, blockX, blockY);
+                }
+
+                IntPtr output = Marshal.AllocHGlobal(total);
+                long elementsRead = 0;
+                int bytesWritten = 0;
+
+                try
+                {
+                    for (int i = 0; i < mipCount; i++)
+                    {
+                        if (i > 0)
+                        {
+                            await Task.Yield();
+                        }
+
+                        cancellationToken.ThrowIfCancellationRequested();
+                        context.ThrowIfDisposed();
+
+                        int mipW = Math.Max(1, width >> i);
+                        int mipH = Math.Max(1, height >> i);
+                        int length = CalculateMipByteLength(mipW, mipH, blockX, blockY);
+
+                        if (!DispatchCompactSingleMip(
+                            context,
+                            swizzle,
+                            snapshot.Format,
+                            snapshot.Buffer,
+                            elementsRead,
+                            mipW,
+                            mipH,
+                            output + bytesWritten,
+                            length,
+                            cancellationToken))
+                        {
+                            Marshal.FreeHGlobal(output);
+                            return null;
+                        }
+
+                        elementsRead += (long)mipW * mipH;
+                        bytesWritten += length;
+                    }
+
+                    return new AstcRaw(output, total);
+                }
+                catch (OperationCanceledException)
+                {
+                    Marshal.FreeHGlobal(output);
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    Debug.LogError("ASTC WebGL async compress failed: " + ex.Message);
+                    Marshal.FreeHGlobal(output);
+                    return null;
+                }
+            }
+        }
+
+        private static async Task<AstcRaw> CompressCompactSnapshotPooledWebGLAsync(
+            CompactTextureSnapshot snapshot,
+            TextureType textureType,
+            BlockSize blockSize,
+            CompressQuality quality,
+            bool useAlphaWeight,
+            bool usePerceptual,
+            uint alphaScaleRadius,
+            astcenc_swizzle swizzle,
+            CancellationToken cancellationToken)
+        {
+            using (snapshot)
+            {
+                await Task.Yield();
+                cancellationToken.ThrowIfCancellationRequested();
+
+                using AstcContextPool.CompressorLease lease = AstcContextPool.RentCompressor(
+                    snapshot.Format,
+                    textureType,
+                    blockSize,
+                    quality,
+                    threadCount: 1,
+                    useAlphaWeight: useAlphaWeight,
+                    usePerceptual: usePerceptual,
+                    alphaScaleRadius: alphaScaleRadius,
+                    useUnityJobSystem: false);
+                if (lease.Context == null)
+                {
+                    return null;
+                }
+
+                uint blockX = lease.Context.BlockX;
+                uint blockY = lease.Context.BlockY;
+                int width = snapshot.Width;
+                int height = snapshot.Height;
+                int mipCount = snapshot.MipCount;
+
+                int total = 0;
+                for (int i = 0; i < mipCount; i++)
+                {
+                    int mipW = Math.Max(1, width >> i);
+                    int mipH = Math.Max(1, height >> i);
+                    total += CalculateMipByteLength(mipW, mipH, blockX, blockY);
+                }
+
+                IntPtr output = Marshal.AllocHGlobal(total);
+                long elementsRead = 0;
+                int bytesWritten = 0;
+
+                try
+                {
+                    for (int i = 0; i < mipCount; i++)
+                    {
+                        if (i > 0)
+                        {
+                            await Task.Yield();
+                        }
+
+                        cancellationToken.ThrowIfCancellationRequested();
+
+                        int mipW = Math.Max(1, width >> i);
+                        int mipH = Math.Max(1, height >> i);
+                        int length = CalculateMipByteLength(mipW, mipH, blockX, blockY);
+
+                        if (!DispatchCompactSingleMip(
+                            lease.Context,
+                            swizzle,
+                            snapshot.Format,
+                            snapshot.Buffer,
+                            elementsRead,
+                            mipW,
+                            mipH,
+                            output + bytesWritten,
+                            length,
+                            cancellationToken))
+                        {
+                            Marshal.FreeHGlobal(output);
+                            return null;
+                        }
+
+                        elementsRead += (long)mipW * mipH;
+                        bytesWritten += length;
+                    }
+
+                    return new AstcRaw(output, total);
+                }
+                catch (OperationCanceledException)
+                {
+                    Marshal.FreeHGlobal(output);
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    Debug.LogError("ASTC WebGL async compress failed: " + ex.Message);
+                    Marshal.FreeHGlobal(output);
+                    return null;
+                }
+            }
+        }
+#endif
+
         private static unsafe AstcRaw CompressCompactTyped<T>(
             AstcContext context,
             astcenc_swizzle swizzle,
@@ -723,6 +1020,9 @@ namespace Aperture.Astcenc.Runtime
                 return Task.FromResult<AstcRaw>(null);
             }
 
+#if UNITY_WEBGL && !UNITY_EDITOR
+            return CompressCompactSnapshotWithContextWebGLAsync(context, swizzle, snapshot, cancellationToken);
+#else
             return Task.Run(() =>
             {
                 using (snapshot)
@@ -731,6 +1031,7 @@ namespace Aperture.Astcenc.Runtime
                     return CompressCompactSnapshot(context, swizzle, snapshot, cancellationToken);
                 }
             });
+#endif
         }
 
         internal static AstcRaw CompressTextureSync(
@@ -830,6 +1131,18 @@ namespace Aperture.Astcenc.Runtime
                 return Task.FromResult<AstcRaw>(null);
             }
 
+#if UNITY_WEBGL && !UNITY_EDITOR
+            return CompressCompactSnapshotPooledWebGLAsync(
+                snapshot,
+                textureType,
+                blockSize,
+                quality,
+                useAlphaWeight,
+                usePerceptual,
+                alphaScaleRadius,
+                swizzle,
+                cancellationToken);
+#else
             return Task.Run(() =>
             {
                 using (snapshot)
@@ -852,6 +1165,7 @@ namespace Aperture.Astcenc.Runtime
                     return CompressCompactSnapshot(lease.Context, swizzle, snapshot, cancellationToken);
                 }
             });
+#endif
         }
 
         internal static Texture2D CompressToTexture(
@@ -1225,6 +1539,512 @@ namespace Aperture.Astcenc.Runtime
             }
         }
 
+        internal static GraphicsFormat GetDecompressedGraphicsFormat(bool srgb, bool isHdr)
+        {
+            return isHdr
+                ? GraphicsFormat.R16G16B16A16_SFloat
+                : (srgb ? GraphicsFormat.R8G8B8A8_SRGB : GraphicsFormat.R8G8B8A8_UNorm);
+        }
+
+        internal static int CalculateMipByteCount(int mipWidth, int mipHeight, BlockSize blockSize)
+        {
+            if (mipWidth <= 0 || mipHeight <= 0 || !Encoder.GetBlockSize(blockSize, out uint bx, out uint by, out _))
+                return 0;
+
+            return CalculateMipByteLength(mipWidth, mipHeight, bx, by);
+        }
+
+        /// <summary>
+        /// Software-decompresses a single 2D ASTC slice/mip/cubemap-face into tightly packed RGBA8 (!isHdr) or RGBA16F (isHdr) bytes.
+        /// Suitable for Texture2D mip slices, Cubemap.SetPixelData, and Texture2DArray.SetPixelData on platforms without hardware ASTC.
+        /// </summary>
+        internal static byte[] DecompressSliceToBytes(
+            IntPtr compressedData,
+            int byteOffset,
+            int availableBytes,
+            int width,
+            int height,
+            BlockSize blockSize,
+            bool srgb,
+            bool isHdr,
+            int threadCount = 1)
+        {
+            if (compressedData == IntPtr.Zero || byteOffset < 0 || availableBytes <= byteOffset)
+            {
+                Debug.LogError("Invalid ASTC slice buffer or offset for software decompression.");
+                return null;
+            }
+
+            return DecompressToBytes(
+                compressedData + byteOffset,
+                availableBytes - byteOffset,
+                width,
+                height,
+                blockSize,
+                srgb,
+                isHdr,
+                outputBitness: isHdr ? 16 : 8,
+                threadCount: threadCount);
+        }
+
+        /// <summary>
+        /// Software-decompresses a single 2D ASTC slice/mip/cubemap-face from an <see cref="AstcRaw"/> buffer at <paramref name="byteOffset"/>
+        /// into tightly packed RGBA8 (!isHdr) or RGBA16F (isHdr) bytes.
+        /// </summary>
+        internal static byte[] DecompressSliceToBytes(
+            AstcRaw raw,
+            int byteOffset,
+            int width,
+            int height,
+            BlockSize blockSize,
+            bool srgb,
+            bool isHdr,
+            int threadCount = 1)
+        {
+            if (raw == null)
+            {
+                Debug.LogError("AstcRaw is null.");
+                return null;
+            }
+            raw.ThrowIfDisposed();
+
+            return DecompressSliceToBytes(raw.Data, byteOffset, raw.Length, width, height, blockSize, srgb, isHdr, threadCount);
+        }
+
+        /// <summary>
+        /// Software-decompresses a single 2D ASTC slice/mip/cubemap-face from a managed byte array at <paramref name="byteOffset"/>
+        /// into tightly packed RGBA8 (!isHdr) or RGBA16F (isHdr) bytes.
+        /// </summary>
+        internal static unsafe byte[] DecompressSliceToBytes(
+            byte[] compressedBytes,
+            int byteOffset,
+            int width,
+            int height,
+            BlockSize blockSize,
+            bool srgb,
+            bool isHdr,
+            int threadCount = 1)
+        {
+            if (compressedBytes == null || byteOffset < 0 || byteOffset >= compressedBytes.Length)
+            {
+                Debug.LogError("Invalid compressed byte array or offset for software decompression.");
+                return null;
+            }
+
+            fixed (byte* ptr = &compressedBytes[byteOffset])
+            {
+                return DecompressToBytes(
+                    (IntPtr)ptr,
+                    compressedBytes.Length - byteOffset,
+                    width,
+                    height,
+                    blockSize,
+                    srgb,
+                    isHdr,
+                    outputBitness: isHdr ? 16 : 8,
+                    threadCount: threadCount);
+            }
+        }
+
+        /// <summary>
+        /// Software-decompresses a contiguous ASTC mipmap chain into a single contiguous RGBA8 (!isHdr) or RGBA16F (isHdr) byte array
+        /// matching Unity's <see cref="Texture2D.LoadRawTextureData(byte[])"/> multi-mip memory layout.
+        /// Pass <paramref name="mipCount"/> &lt;= 0 to automatically infer the mip count from <paramref name="compressedLength"/>.
+        /// </summary>
+        internal static byte[] DecompressRawToBytes(
+            IntPtr compressedData,
+            int compressedLength,
+            int width,
+            int height,
+            BlockSize blockSize,
+            bool srgb,
+            bool isHdr,
+            int mipCount = 0,
+            int threadCount = 1)
+        {
+            if (!IsSupported)
+            {
+                Debug.LogError("Native CPU ASTC library is not available on this platform.");
+                return null;
+            }
+
+            if (compressedData == IntPtr.Zero || compressedLength <= 0 || width <= 0 || height <= 0 || width > 16384 || height > 16384)
+            {
+                Debug.LogError("Invalid ASTC raw payload or dimensions for software decompression.");
+                return null;
+            }
+
+            if (!Encoder.GetBlockSize(blockSize, out uint bx, out uint by, out _))
+            {
+                Debug.LogError("Unsupported ASTC block size: " + blockSize);
+                return null;
+            }
+
+            int resolvedMips = mipCount > 0 ? mipCount : Math.Max(1, AstcKtxContainer.InferMipCount(compressedLength, width, height, blockSize));
+            int outputBitness = isHdr ? 16 : 8;
+            int bytesPerPixel = (outputBitness / 8) * 4;
+
+            long totalCompressedNeeded = 0;
+            long totalDecompressedBytes = 0;
+            for (int mip = 0; mip < resolvedMips; mip++)
+            {
+                int mipW = Math.Max(1, width >> mip);
+                int mipH = Math.Max(1, height >> mip);
+                totalCompressedNeeded += CalculateMipByteLength(mipW, mipH, bx, by);
+                totalDecompressedBytes += (long)mipW * mipH * bytesPerPixel;
+            }
+
+            if (totalCompressedNeeded <= 0 || compressedLength < totalCompressedNeeded || totalDecompressedBytes <= 0 || totalDecompressedBytes > int.MaxValue)
+            {
+                Debug.LogError($"Compressed ASTC payload ({compressedLength} bytes) is smaller than required ({totalCompressedNeeded} bytes) for {width}x{height} ({resolvedMips} mips, {blockSize}).");
+                return null;
+            }
+
+            using AstcContextPool.DecompressorLease lease = AstcContextPool.RentDecompressor(blockSize, srgb, isHdr, threadCount);
+            if (lease.Context == null)
+                return null;
+
+            astcenc_swizzle swizzle = new astcenc_swizzle
+            {
+                r = astcenc_swz.ASTCENC_SWZ_R,
+                g = astcenc_swz.ASTCENC_SWZ_G,
+                b = astcenc_swz.ASTCENC_SWZ_B,
+                a = astcenc_swz.ASTCENC_SWZ_A,
+            };
+
+            byte[] output = new byte[(int)totalDecompressedBytes];
+            int srcOffset = 0;
+            int dstOffset = 0;
+
+            for (int mip = 0; mip < resolvedMips; mip++)
+            {
+                int mipW = Math.Max(1, width >> mip);
+                int mipH = Math.Max(1, height >> mip);
+                int mipCompBytes = CalculateMipByteLength(mipW, mipH, bx, by);
+
+                astcenc_image imageOut = new astcenc_image();
+                try
+                {
+                    imageOut.AllocateOutput(mipW, mipH, outputBitness, out IntPtr slicePtr, out int mipDecBytes);
+                    astcenc_error status = lease.Context.DecompressSingleImage(compressedData + srcOffset, mipCompBytes, ref imageOut, ref swizzle);
+                    if (status != astcenc_error.ASTCENC_SUCCESS)
+                    {
+                        Debug.LogError($"ASTC software decompress failed at mip {mip}: {status}");
+                        return null;
+                    }
+
+                    Marshal.Copy(slicePtr, output, dstOffset, mipDecBytes);
+                    srcOffset += mipCompBytes;
+                    dstOffset += mipDecBytes;
+                }
+                finally
+                {
+                    imageOut.Release(ownsSliceMemory: true);
+                }
+            }
+
+            return output;
+        }
+
+        internal static byte[] DecompressRawToBytes(
+            AstcRaw raw,
+            int width,
+            int height,
+            BlockSize blockSize,
+            bool srgb,
+            bool isHdr,
+            int mipCount = 0,
+            int threadCount = 1)
+        {
+            if (raw == null)
+            {
+                Debug.LogError("AstcRaw is null.");
+                return null;
+            }
+            raw.ThrowIfDisposed();
+
+            return DecompressRawToBytes(raw.Data, raw.Length, width, height, blockSize, srgb, isHdr, mipCount, threadCount);
+        }
+
+        /// <summary>
+        /// Software-decompresses an <see cref="AstcRaw"/> buffer (single-mip or full mipmap chain) into a GPU-ready
+        /// uncompressed RGBA8 / sRGB / RGBA16F <see cref="Texture2D"/> for platforms without hardware ASTC sampling
+        /// (e.g. desktop WebGL2 / WebGPU browsers when FallbackToSoftwareDecompress is enabled).
+        /// </summary>
+        internal static Texture2D DecompressRawToTexture2D(
+            AstcRaw raw,
+            int width,
+            int height,
+            BlockSize blockSize,
+            bool srgb,
+            bool isHdr,
+            bool makeNoLongerReadable = true,
+            int mipCount = 0,
+            string textureName = null,
+            int threadCount = 1)
+        {
+            if (raw == null)
+            {
+                Debug.LogError("AstcRaw is null.");
+                return null;
+            }
+            raw.ThrowIfDisposed();
+
+            int resolvedMips = mipCount > 0 ? mipCount : Math.Max(1, AstcKtxContainer.InferMipCount(raw.Length, width, height, blockSize));
+            byte[] pixels = DecompressRawToBytes(raw.Data, raw.Length, width, height, blockSize, srgb, isHdr, resolvedMips, threadCount);
+            if (pixels == null)
+                return null;
+
+            GraphicsFormat dstFormat = GetDecompressedGraphicsFormat(srgb, isHdr);
+            TextureCreationFlags flags = resolvedMips > 1 ? TextureCreationFlags.MipChain : TextureCreationFlags.None;
+            var tex = new Texture2D(width, height, dstFormat, resolvedMips, flags);
+            try
+            {
+                if (!string.IsNullOrEmpty(textureName))
+                    tex.name = textureName;
+                tex.LoadRawTextureData(pixels);
+                tex.Apply(false, makeNoLongerReadable);
+                return tex;
+            }
+            catch
+            {
+                UnityEngine.Object.DestroyImmediate(tex);
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// Software-decompresses a managed ASTC payload (single-mip or full mipmap chain, e.g. decoded KTX v1 payload)
+        /// into an uncompressed RGBA8 / sRGB / RGBA16F <see cref="Texture2D"/>.
+        /// </summary>
+        internal static unsafe Texture2D DecompressRawToTexture2D(
+            byte[] compressedPayload,
+            int width,
+            int height,
+            BlockSize blockSize,
+            bool srgb,
+            bool isHdr,
+            bool makeNoLongerReadable = true,
+            int mipCount = 0,
+            string textureName = null,
+            int threadCount = 1)
+        {
+            if (compressedPayload == null || compressedPayload.Length == 0)
+            {
+                Debug.LogError("Compressed ASTC byte payload is null or empty.");
+                return null;
+            }
+
+            int resolvedMips = mipCount > 0 ? mipCount : Math.Max(1, AstcKtxContainer.InferMipCount(compressedPayload.Length, width, height, blockSize));
+            byte[] pixels;
+            fixed (byte* ptr = compressedPayload)
+            {
+                pixels = DecompressRawToBytes((IntPtr)ptr, compressedPayload.Length, width, height, blockSize, srgb, isHdr, resolvedMips, threadCount);
+            }
+            if (pixels == null)
+                return null;
+
+            GraphicsFormat dstFormat = GetDecompressedGraphicsFormat(srgb, isHdr);
+            TextureCreationFlags flags = resolvedMips > 1 ? TextureCreationFlags.MipChain : TextureCreationFlags.None;
+            var tex = new Texture2D(width, height, dstFormat, resolvedMips, flags);
+            try
+            {
+                if (!string.IsNullOrEmpty(textureName))
+                    tex.name = textureName;
+                tex.LoadRawTextureData(pixels);
+                tex.Apply(false, makeNoLongerReadable);
+                return tex;
+            }
+            catch
+            {
+                UnityEngine.Object.DestroyImmediate(tex);
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// Asynchronously software-decompresses an <see cref="AstcRaw"/> buffer (single-mip or full mipmap chain)
+        /// into an uncompressed RGBA8 / sRGB / RGBA16F <see cref="Texture2D"/>.
+        /// Yields between mip levels on single-threaded WebGL builds without using Task.Run.
+        /// </summary>
+        internal static async Task<Texture2D> DecompressRawToTexture2DAsync(
+            AstcRaw raw,
+            int width,
+            int height,
+            BlockSize blockSize,
+            bool srgb,
+            bool isHdr,
+            bool makeNoLongerReadable = true,
+            int mipCount = 0,
+            string textureName = null,
+            int threadCount = 1,
+            CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (raw == null)
+            {
+                Debug.LogError("AstcRaw is null.");
+                return null;
+            }
+            raw.ThrowIfDisposed();
+
+            if (!IsSupported)
+            {
+                Debug.LogError("Native CPU ASTC library is not available on this platform.");
+                return null;
+            }
+
+            if (width <= 0 || height <= 0 || width > 16384 || height > 16384 || !Encoder.GetBlockSize(blockSize, out uint bx, out uint by, out _))
+            {
+                Debug.LogError("Invalid ASTC dimensions or block size for async software decompression.");
+                return null;
+            }
+
+            int resolvedMips = mipCount > 0 ? mipCount : Math.Max(1, AstcKtxContainer.InferMipCount(raw.Length, width, height, blockSize));
+            int outputBitness = isHdr ? 16 : 8;
+            int bytesPerPixel = (outputBitness / 8) * 4;
+
+            long totalCompressedNeeded = 0;
+            long totalDecompressedBytes = 0;
+            for (int mip = 0; mip < resolvedMips; mip++)
+            {
+                int mipW = Math.Max(1, width >> mip);
+                int mipH = Math.Max(1, height >> mip);
+                totalCompressedNeeded += CalculateMipByteLength(mipW, mipH, bx, by);
+                totalDecompressedBytes += (long)mipW * mipH * bytesPerPixel;
+            }
+
+            if (totalCompressedNeeded <= 0 || raw.Length < totalCompressedNeeded || totalDecompressedBytes <= 0 || totalDecompressedBytes > int.MaxValue)
+            {
+                Debug.LogError($"Compressed ASTC payload ({raw.Length} bytes) is smaller than required ({totalCompressedNeeded} bytes) for {width}x{height} ({resolvedMips} mips, {blockSize}).");
+                return null;
+            }
+
+            byte[] pixels;
+#if UNITY_WEBGL && !UNITY_EDITOR
+            await Task.Yield();
+            cancellationToken.ThrowIfCancellationRequested();
+            raw.ThrowIfDisposed();
+
+            pixels = new byte[(int)totalDecompressedBytes];
+            using (AstcContextPool.DecompressorLease lease = AstcContextPool.RentDecompressor(blockSize, srgb, isHdr, 1))
+            {
+                if (lease.Context == null)
+                    return null;
+
+                astcenc_swizzle swizzle = new astcenc_swizzle
+                {
+                    r = astcenc_swz.ASTCENC_SWZ_R,
+                    g = astcenc_swz.ASTCENC_SWZ_G,
+                    b = astcenc_swz.ASTCENC_SWZ_B,
+                    a = astcenc_swz.ASTCENC_SWZ_A,
+                };
+
+                int srcOffset = 0;
+                int dstOffset = 0;
+                for (int mip = 0; mip < resolvedMips; mip++)
+                {
+                    if (mip > 0)
+                    {
+                        await Task.Yield();
+                    }
+                    cancellationToken.ThrowIfCancellationRequested();
+                    raw.ThrowIfDisposed();
+
+                    int mipW = Math.Max(1, width >> mip);
+                    int mipH = Math.Max(1, height >> mip);
+                    int mipCompBytes = CalculateMipByteLength(mipW, mipH, bx, by);
+
+                    astcenc_image imageOut = new astcenc_image();
+                    try
+                    {
+                        imageOut.AllocateOutput(mipW, mipH, outputBitness, out IntPtr slicePtr, out int mipDecBytes);
+                        astcenc_error status = lease.Context.DecompressSingleImage(raw.Data + srcOffset, mipCompBytes, ref imageOut, ref swizzle);
+                        if (status != astcenc_error.ASTCENC_SUCCESS)
+                        {
+                            Debug.LogError($"ASTC WebGL async software decompress failed at mip {mip}: {status}");
+                            return null;
+                        }
+
+                        Marshal.Copy(slicePtr, pixels, dstOffset, mipDecBytes);
+                        srcOffset += mipCompBytes;
+                        dstOffset += mipDecBytes;
+                    }
+                    finally
+                    {
+                        imageOut.Release(ownsSliceMemory: true);
+                    }
+                }
+            }
+#else
+            pixels = await Task.Run(() =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                raw.ThrowIfDisposed();
+                return DecompressRawToBytes(raw.Data, raw.Length, width, height, blockSize, srgb, isHdr, resolvedMips, threadCount);
+            }, cancellationToken);
+#endif
+
+            if (pixels == null)
+                return null;
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            GraphicsFormat dstFormat = GetDecompressedGraphicsFormat(srgb, isHdr);
+            TextureCreationFlags flags = resolvedMips > 1 ? TextureCreationFlags.MipChain : TextureCreationFlags.None;
+            var tex = new Texture2D(width, height, dstFormat, resolvedMips, flags);
+            try
+            {
+                if (!string.IsNullOrEmpty(textureName))
+                    tex.name = textureName;
+                tex.LoadRawTextureData(pixels);
+                tex.Apply(false, makeNoLongerReadable);
+                return tex;
+            }
+            catch
+            {
+                UnityEngine.Object.DestroyImmediate(tex);
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// Software-decompresses an <see cref="AstcRaw"/> mipmap chain in-place into an existing <see cref="Texture2D"/>
+        /// (reinitializing it to RGBA8 / sRGB / RGBA16F) when hardware ASTC formats are unavailable.
+        /// </summary>
+        internal static bool DecompressRawInPlace(
+            Texture2D targetTexture,
+            AstcRaw raw,
+            BlockSize blockSize,
+            bool srgb,
+            bool isHdr,
+            bool makeNoLongerReadable = true,
+            int threadCount = 1)
+        {
+            if (targetTexture == null || raw == null)
+                return false;
+
+            raw.ThrowIfDisposed();
+            int mipCount = Math.Max(1, targetTexture.mipmapCount);
+            if (!Encoder.IsFullMipChain(targetTexture.width, targetTexture.height, mipCount))
+            {
+                Debug.LogError($"In-place software decompress does not support partial mipmap chains (mipmapCount={mipCount} for {targetTexture.width}x{targetTexture.height}).");
+                return false;
+            }
+
+            byte[] pixels = DecompressRawToBytes(raw.Data, raw.Length, targetTexture.width, targetTexture.height, blockSize, srgb, isHdr, mipCount, threadCount);
+            if (pixels == null)
+                return false;
+
+            GraphicsFormat dstFormat = GetDecompressedGraphicsFormat(srgb, isHdr);
+            if (!targetTexture.Reinitialize(targetTexture.width, targetTexture.height, dstFormat, mipCount > 1))
+                return false;
+
+            targetTexture.LoadRawTextureData(pixels);
+            targetTexture.Apply(false, makeNoLongerReadable);
+            return true;
+        }
+
         internal static unsafe AstcRaw CompressRawPixels(
             IntPtr pixelPtr,
             int pixelByteLength,
@@ -1348,6 +2168,19 @@ namespace Aperture.Astcenc.Runtime
                 MipCount = 1,
             };
 
+#if UNITY_WEBGL && !UNITY_EDITOR
+            astcenc_swizzle webglSwizzle = GetSwizzle(sourceFormat, textureType);
+            return CompressCompactSnapshotPooledWebGLAsync(
+                snapshot,
+                textureType,
+                blockSize,
+                quality,
+                useAlphaWeight,
+                usePerceptual,
+                alphaScaleRadius,
+                webglSwizzle,
+                cancellationToken);
+#else
             return Task.Run(() =>
             {
                 using (snapshot)
@@ -1360,6 +2193,7 @@ namespace Aperture.Astcenc.Runtime
                     return CompressCompactSnapshot(lease.Context, swizzle, snapshot, cancellationToken);
                 }
             }, cancellationToken);
+#endif
         }
 
         internal static unsafe bool CompressRawPixelsInto(

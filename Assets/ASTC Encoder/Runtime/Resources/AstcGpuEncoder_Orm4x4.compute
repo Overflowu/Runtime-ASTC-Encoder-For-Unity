@@ -1,3 +1,4 @@
+#pragma only_renderers vulkan gles3
 #pragma kernel ClearWorkCounter
 #pragma kernel RouteMediumTexture ASTC_FIT_ORM_RANGE
 #pragma kernel RouteMediumTextureStrip ASTC_FIT_ORM_RANGE ASTC_FIT_STRIP ASTC_WEATHERED_STRIP_ENTRY

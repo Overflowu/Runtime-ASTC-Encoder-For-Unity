@@ -2,6 +2,8 @@ using System;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 
@@ -282,9 +284,14 @@ namespace Aperture.Astcenc.Runtime
 
         /// <summary>
         /// Decodes a KTX v1 byte array directly into a GPU-ready ASTC <see cref="Texture2D"/> (with full mipmaps).
-        /// On devices without hardware ASTC sampling, falls back to CPU software decompression of mip 0 when available.
+        /// On devices without hardware ASTC sampling, falls back to CPU/WASM software decompression of all mip levels
+        /// when <paramref name="fallbackToSoftwareDecompress"/> is true.
         /// </summary>
-        public static Texture2D LoadTexture(byte[] ktxBytes, bool makeNoLongerReadable = true, string textureName = null)
+        public static Texture2D LoadTexture(
+            byte[] ktxBytes,
+            bool makeNoLongerReadable = true,
+            string textureName = null,
+            bool fallbackToSoftwareDecompress = true)
         {
             if (!TryDecode(ktxBytes, out KtxAstcData data))
             {
@@ -294,46 +301,253 @@ namespace Aperture.Astcenc.Runtime
 
             if (Encoder.CanCreateAstcTexture(data.GraphicsFormat))
             {
-                TextureCreationFlags flags = data.MipCount > 1 ? TextureCreationFlags.MipChain : TextureCreationFlags.None;
-                var tex = new Texture2D(data.Width, data.Height, data.GraphicsFormat, data.MipCount, flags);
-                try
-                {
-                    if (!string.IsNullOrEmpty(textureName))
-                        tex.name = textureName;
-                    tex.LoadRawTextureData(data.RawAstcPayload);
-                    tex.Apply(false, makeNoLongerReadable);
-                    return tex;
-                }
-                catch
-                {
-                    UnityEngine.Object.DestroyImmediate(tex);
-                    throw;
-                }
+                return CreateHardwareAstcTexture(data, makeNoLongerReadable, textureName);
             }
 
-            // Fallback on non-ASTC platforms: software-decompress mip 0 via native CPU library.
-            if (!Encoder.GetBlockSize(data.BlockSize, out uint bx, out uint by, out _))
+            if (!fallbackToSoftwareDecompress)
+            {
+                Debug.LogError($"ASTC texture format '{data.GraphicsFormat}' is not supported on this device and software decompression fallback is disabled.");
                 return null;
+            }
 
-            int mip0Bytes = ((data.Width + (int)bx - 1) / (int)bx) * ((data.Height + (int)by - 1) / (int)by) * k_BytesPerBlock;
-            if (mip0Bytes > data.RawAstcPayload.Length)
+            return SoftwareDecompressToTexture(
+                data.RawAstcPayload,
+                data.Width,
+                data.Height,
+                data.MipCount,
+                data.BlockSize,
+                data.GraphicsFormat,
+                makeNoLongerReadable,
+                textureName);
+        }
+
+        /// <summary>
+        /// Asynchronously decodes a KTX v1 byte array into a GPU-ready ASTC <see cref="Texture2D"/> (with full mipmaps),
+        /// yielding between mip levels when software-decompressing on single-threaded WebGL/WebGPU platforms.
+        /// </summary>
+        public static async Task<Texture2D> LoadTextureAsync(
+            byte[] ktxBytes,
+            bool makeNoLongerReadable = true,
+            string textureName = null,
+            bool fallbackToSoftwareDecompress = true,
+            CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (!TryDecode(ktxBytes, out KtxAstcData data))
+            {
+                Debug.LogError("Failed to decode KTX v1 ASTC container.");
                 return null;
+            }
 
-            bool srgb = GraphicsFormatUtility.IsSRGBFormat(data.GraphicsFormat);
-            bool isHdr = AstcGpuBackend.IsFloatingPointFormat(data.GraphicsFormat);
-            byte[] rgba = AstcCpuBackend.DecompressToBytes(data.RawAstcPayload, 0, mip0Bytes, data.Width, data.Height, data.BlockSize, srgb, isHdr, isHdr ? 16 : 8);
-            if (rgba == null)
+            if (Encoder.CanCreateAstcTexture(data.GraphicsFormat))
+            {
+                return CreateHardwareAstcTexture(data, makeNoLongerReadable, textureName);
+            }
+
+            if (!fallbackToSoftwareDecompress)
+            {
+                Debug.LogError($"ASTC texture format '{data.GraphicsFormat}' is not supported on this device and software decompression fallback is disabled.");
                 return null;
+            }
 
-            GraphicsFormat dstFmt = isHdr
+            return await SoftwareDecompressToTextureAsync(
+                data.RawAstcPayload,
+                data.Width,
+                data.Height,
+                data.MipCount,
+                data.BlockSize,
+                data.GraphicsFormat,
+                makeNoLongerReadable,
+                textureName,
+                cancellationToken);
+        }
+
+        private static Texture2D CreateHardwareAstcTexture(in KtxAstcData data, bool makeNoLongerReadable, string textureName)
+        {
+            TextureCreationFlags flags = data.MipCount > 1 ? TextureCreationFlags.MipChain : TextureCreationFlags.None;
+            var tex = new Texture2D(data.Width, data.Height, data.GraphicsFormat, data.MipCount, flags);
+            try
+            {
+                if (!string.IsNullOrEmpty(textureName))
+                    tex.name = textureName;
+                tex.LoadRawTextureData(data.RawAstcPayload);
+                tex.Apply(false, makeNoLongerReadable);
+                return tex;
+            }
+            catch
+            {
+                UnityEngine.Object.DestroyImmediate(tex);
+                throw;
+            }
+        }
+
+        internal static GraphicsFormat GetSoftwareDecompressFormat(GraphicsFormat astcFormat, out bool srgb, out bool isHdr)
+        {
+            srgb = GraphicsFormatUtility.IsSRGBFormat(astcFormat);
+            isHdr = AstcGpuBackend.IsFloatingPointFormat(astcFormat);
+            return isHdr
                 ? GraphicsFormat.R16G16B16A16_SFloat
                 : (srgb ? GraphicsFormat.R8G8B8A8_SRGB : GraphicsFormat.R8G8B8A8_UNorm);
-            var fallback = new Texture2D(data.Width, data.Height, dstFmt, TextureCreationFlags.None);
+        }
+
+        internal static Texture2D SoftwareDecompressRawToTexture(
+            AstcRaw raw,
+            int width,
+            int height,
+            int mipCount,
+            BlockSize blockSize,
+            GraphicsFormat targetAstcFormat,
+            bool makeNoLongerReadable,
+            string textureName = null,
+            int threadCount = 1)
+        {
+            if (raw == null)
+                return null;
+            raw.ThrowIfDisposed();
+
+            GetSoftwareDecompressFormat(targetAstcFormat, out bool srgb, out bool isHdr);
+            return AstcCpuBackend.DecompressRawToTexture2D(
+                raw,
+                width,
+                height,
+                blockSize,
+                srgb,
+                isHdr,
+                makeNoLongerReadable,
+                mipCount,
+                textureName,
+                threadCount);
+        }
+
+        internal static Task<Texture2D> SoftwareDecompressRawToTextureAsync(
+            AstcRaw raw,
+            int width,
+            int height,
+            int mipCount,
+            BlockSize blockSize,
+            GraphicsFormat targetAstcFormat,
+            bool makeNoLongerReadable,
+            string textureName = null,
+            int threadCount = 1,
+            CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (raw == null)
+                return Task.FromResult<Texture2D>(null);
+            raw.ThrowIfDisposed();
+
+            GetSoftwareDecompressFormat(targetAstcFormat, out bool srgb, out bool isHdr);
+            return AstcCpuBackend.DecompressRawToTexture2DAsync(
+                raw,
+                width,
+                height,
+                blockSize,
+                srgb,
+                isHdr,
+                makeNoLongerReadable,
+                mipCount,
+                textureName,
+                threadCount,
+                cancellationToken);
+        }
+
+        internal static Texture2D SoftwareDecompressToTexture(
+            byte[] rawAstcPayload,
+            int width,
+            int height,
+            int mipCount,
+            BlockSize blockSize,
+            GraphicsFormat targetAstcFormat,
+            bool makeNoLongerReadable,
+            string textureName = null,
+            int threadCount = 1)
+        {
+            if (rawAstcPayload == null || rawAstcPayload.Length == 0)
+                return null;
+
+            GetSoftwareDecompressFormat(targetAstcFormat, out bool srgb, out bool isHdr);
+            return AstcCpuBackend.DecompressRawToTexture2D(
+                rawAstcPayload,
+                width,
+                height,
+                blockSize,
+                srgb,
+                isHdr,
+                makeNoLongerReadable,
+                mipCount,
+                textureName,
+                threadCount);
+        }
+
+        internal static async Task<Texture2D> SoftwareDecompressToTextureAsync(
+            byte[] rawAstcPayload,
+            int width,
+            int height,
+            int mipCount,
+            BlockSize blockSize,
+            GraphicsFormat targetAstcFormat,
+            bool makeNoLongerReadable,
+            string textureName = null,
+            CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (rawAstcPayload == null || rawAstcPayload.Length == 0)
+                return null;
+
+            if (!AstcCpuBackend.IsSupported)
+            {
+                Debug.LogError($"Hardware ASTC format '{targetAstcFormat}' is not supported on this device and CPU/WASM software decompression library is unavailable.");
+                return null;
+            }
+
+            if (!Encoder.GetBlockSize(blockSize, out uint bx, out uint by, out _))
+                return null;
+
+            int resolvedMips = mipCount > 0 ? mipCount : Math.Max(1, InferMipCount(rawAstcPayload.Length, width, height, blockSize));
+            GraphicsFormat dstFmt = GetSoftwareDecompressFormat(targetAstcFormat, out bool srgb, out bool isHdr);
+            int outputBitness = isHdr ? 16 : 8;
+
+            byte[][] decodedMips = new byte[resolvedMips][];
+            int srcOffset = 0;
+            for (int mip = 0; mip < resolvedMips; mip++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                int mipW = Math.Max(1, width >> mip);
+                int mipH = Math.Max(1, height >> mip);
+                int mipBytes = ((mipW + (int)bx - 1) / (int)bx) * ((mipH + (int)by - 1) / (int)by) * k_BytesPerBlock;
+                if (srcOffset + mipBytes > rawAstcPayload.Length)
+                    return null;
+
+                int capturedOffset = srcOffset;
+#if UNITY_WEBGL && !UNITY_EDITOR
+                if (mip > 0)
+                    await Task.Yield();
+                cancellationToken.ThrowIfCancellationRequested();
+                byte[] rgba = AstcCpuBackend.DecompressToBytes(rawAstcPayload, capturedOffset, mipBytes, mipW, mipH, blockSize, srgb, isHdr, outputBitness, 1);
+#else
+                byte[] rgba = await Task.Run(
+                    () => AstcCpuBackend.DecompressToBytes(rawAstcPayload, capturedOffset, mipBytes, mipW, mipH, blockSize, srgb, isHdr, outputBitness, 1),
+                    cancellationToken);
+#endif
+                if (rgba == null)
+                    return null;
+
+                decodedMips[mip] = rgba;
+                srcOffset += mipBytes;
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            TextureCreationFlags flags = resolvedMips > 1 ? TextureCreationFlags.MipChain : TextureCreationFlags.None;
+            var fallback = new Texture2D(width, height, dstFmt, resolvedMips, flags);
             try
             {
                 if (!string.IsNullOrEmpty(textureName))
                     fallback.name = textureName;
-                fallback.LoadRawTextureData(rgba);
+
+                for (int mip = 0; mip < resolvedMips; mip++)
+                    fallback.SetPixelData(decodedMips[mip], mip);
+
                 fallback.Apply(false, makeNoLongerReadable);
                 return fallback;
             }

@@ -41,6 +41,8 @@ namespace Aperture.Astcenc.Runtime
 
         private static bool EnsureEightHdrQueues(int blocks)
         {
+            if (!IsVulkanOrGles3Device)
+                return false;
             if (blocks <= s_EightHdrQueueCap && s_EightHdrQueueA != null && s_EightHdrQueueB != null)
                 return true;
             s_EightHdrQueueA?.Dispose();
@@ -70,6 +72,8 @@ namespace Aperture.Astcenc.Runtime
 
         private static bool EnsureEightHdrLoaded(uint qualityTier, uint mode)
         {
+            if (!IsVulkanOrGles3Device)
+                return false;
             if (!s_Hdr8LoadAttempted)
             {
                 s_Hdr8LoadAttempted = true;

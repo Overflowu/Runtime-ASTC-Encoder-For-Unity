@@ -13,6 +13,8 @@ namespace Aperture.Astcenc.Runtime
 
         private static bool EnsureHdrFastLightmapLoaded()
         {
+            if (!IsVulkanOrGles3Device)
+                return false;
             if (!s_HdrFastLightmapLoadAttempted)
             {
                 s_HdrFastLightmapLoadAttempted = true;

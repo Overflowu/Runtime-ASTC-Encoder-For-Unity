@@ -511,11 +511,24 @@ bool AstcFitNarrowPlanes(float4 pixels[16], float4 low, float4 high, float4 sum,
     float2 lo = (total-highSum) / max(16.0-counts,1.0);
     float2 hi = highSum / max(counts,1.0);
     uint4 first = (uint4)low, last = (uint4)high;
+#if defined(SHADER_API_WEBGPU)
+    uint loX = (uint)floor(lo.x+0.5), loY = (uint)floor(lo.y+0.5);
+    uint hiX = (uint)floor(hi.x+0.5), hiY = (uint)floor(hi.y+0.5);
+    first = uint4((0u == secondary) ? loY : ((0u == primary) ? loX : first.x),
+                  (1u == secondary) ? loY : ((1u == primary) ? loX : first.y),
+                  (2u == secondary) ? loY : ((2u == primary) ? loX : first.z),
+                  (3u == secondary) ? loY : ((3u == primary) ? loX : first.w));
+    last  = uint4((0u == secondary) ? hiY : ((0u == primary) ? hiX : last.x),
+                  (1u == secondary) ? hiY : ((1u == primary) ? hiX : last.y),
+                  (2u == secondary) ? hiY : ((2u == primary) ? hiX : last.z),
+                  (3u == secondary) ? hiY : ((3u == primary) ? hiX : last.w));
+#else
     uint4 channelIndices = uint4(0u,1u,2u,3u);
     first = (channelIndices == primary) ? (uint4)floor(lo.x+0.5) : first;
     first = (channelIndices == secondary) ? (uint4)floor(lo.y+0.5) : first;
     last = (channelIndices == primary) ? (uint4)floor(hi.x+0.5) : last;
     last = (channelIndices == secondary) ? (uint4)floor(hi.y+0.5) : last;
+#endif
 
     uint rgbError = 0u;
     [unroll] for (uint j=0u; j<16u; ++j)

@@ -13,7 +13,7 @@ namespace Aperture.Astcenc.Runtime
 
         private static bool CanUseNaturalMedium(uint tier)
         {
-            if (tier != 1u)
+            if (tier != 1u || !IsVulkanOrGles3Device)
                 return false;
             if (!s_NaturalMediumLoadAttempted)
             {

@@ -39,6 +39,8 @@ namespace Aperture.Astcenc.Runtime
 
         private static bool EnsureTwelveLdrQueues(int blocks)
         {
+            if (!IsVulkanOrGles3Device)
+                return false;
             if (blocks <= s_TwelveLdrQueueCap && s_TwelveLdrQueueA != null && s_TwelveLdrQueueB != null && s_TwelveLdrQueueC != null && s_TwelveLdrQueueD != null)
                 return true;
             s_TwelveLdrQueueA?.Dispose();
@@ -75,6 +77,8 @@ namespace Aperture.Astcenc.Runtime
 
         private static bool EnsureTwelveLdrLoaded(uint qualityTier, uint mode, bool isSRGB)
         {
+            if (!IsVulkanOrGles3Device)
+                return false;
             if (!s_Ldr12LoadAttempted)
             {
                 s_Ldr12LoadAttempted = true;

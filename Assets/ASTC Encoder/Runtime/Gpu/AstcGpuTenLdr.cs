@@ -38,6 +38,8 @@ namespace Aperture.Astcenc.Runtime
 
         private static bool EnsureTenLdrQueues(int blocks)
         {
+            if (!IsVulkanOrGles3Device)
+                return false;
             if (blocks <= s_TenLdrQueueCap && s_TenLdrQueueA != null && s_TenLdrQueueB != null && s_TenLdrQueueC != null && s_TenLdrQueueD != null)
                 return true;
             s_TenLdrQueueA?.Dispose();
@@ -74,6 +76,8 @@ namespace Aperture.Astcenc.Runtime
 
         private static bool EnsureTenLdrLoaded(uint qualityTier, uint mode, bool isSRGB)
         {
+            if (!IsVulkanOrGles3Device)
+                return false;
             if (!s_Ldr10LoadAttempted)
             {
                 s_Ldr10LoadAttempted = true;

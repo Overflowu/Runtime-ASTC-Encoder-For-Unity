@@ -1,3 +1,4 @@
+#pragma only_renderers vulkan gles3
 #pragma use_dxc
 #pragma kernel EncodeBoundedMedium TEST_DUAL_MEDIUM CLASSIFY_ALPHA
 #pragma kernel EncodeFixedWeightMedium TEST_DUAL_MEDIUM CLASSIFY_ALPHA ASTC_HDR_FIXED_MEDIUM_WEIGHT

@@ -13,6 +13,8 @@ on:
       - master
     paths:
       - 'ThirdParty/astc-encoder'
+      - 'Assets/ASTC Encoder/Plugins/WebGL/**'
+      - '.github/scripts/sync-webgl-cpu-plugin.py'
       - '.github/workflows/build-native-plugins.yml'
 
 permissions:
@@ -324,6 +326,37 @@ jobs:
           path: build-android-${{ matrix.abi }}/Source/${{ matrix.output_name }}
           if-no-files-found: error
 
+  test-webgl-wasm:
+    name: WebGL Emscripten WASM (SIMD128 & Scalar Roundtrip)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository and astc-encoder submodule
+        uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - name: Setup Emscripten SDK (emsdk)
+        uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: '3.1.56'
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Verify Plugins/WebGL source sync & run SIMD128 + Scalar WASM roundtrip tests
+        run: |
+          python3 .github/scripts/sync-webgl-cpu-plugin.py --check
+          if [ -f ".github/scripts/test-webgl-wasm-cpu.py" ]; then
+            python3 .github/scripts/test-webgl-wasm-cpu.py
+          elif [ -f ".github/scripts/test-webgl-wasm-cpu.mjs" ]; then
+            node .github/scripts/test-webgl-wasm-cpu.mjs
+          else
+            echo "ERROR: Missing WebGL WASM roundtrip test script under .github/scripts/" >&2
+            exit 1
+          fi
+
   package-plugins:
     name: Package Unity Native Plugins
     runs-on: ubuntu-latest
@@ -334,6 +367,7 @@ jobs:
       - build-macos-universal
       - build-ios-arm64
       - build-android
+      - test-webgl-wasm
     permissions:
       contents: write
     steps:

@@ -1,3 +1,4 @@
+#pragma only_renderers vulkan gles3 metal
 #pragma kernel EncodeDirectional
 
 #define BLOCK_X 5

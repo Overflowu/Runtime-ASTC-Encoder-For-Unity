@@ -5,6 +5,7 @@ using System.Linq;
 using UnityEditor;
 using UnityEditor.Build.Reporting;
 using UnityEngine;
+using UnityEngine.Rendering;
 
 namespace Aperture.Astcenc.Editor
 {
@@ -24,20 +25,94 @@ namespace Aperture.Astcenc.Editor
             Dictionary<string, string> args = ParseCommandLineArgs();
 
             string targetName = GetArg(args, "customBuildTarget", GetArg(args, "buildTarget", EditorUserBuildSettings.activeBuildTarget.ToString()));
-            if (!TryParseBuildTarget(targetName, out BuildTarget buildTarget))
+            if (!TryParseBuildTarget(targetName, out BuildTarget buildTarget, out string impliedWebGraphicsApi))
             {
                 Fail($"Unsupported buildTarget: '{targetName}'.");
                 return;
             }
 
             string buildName = GetArg(args, "customBuildName", PlayerSettings.productName);
-            string outputPath = GetArg(args, "customBuildPath", Path.Combine("build", buildTarget.ToString(), buildName));
+            string defaultDirName = !string.IsNullOrEmpty(impliedWebGraphicsApi) && string.Equals(impliedWebGraphicsApi, "WebGPU", StringComparison.OrdinalIgnoreCase)
+                ? "WebGPU"
+                : buildTarget.ToString();
+            string outputPath = GetArg(args, "customBuildPath", Path.Combine("build", defaultDirName, buildName));
             string scriptingBackendArg = GetArg(args, "scriptingBackend", string.Empty);
+            string webGraphicsApi = GetArg(args, "webGraphicsApi", impliedWebGraphicsApi);
+            string webCompression = GetArg(args, "webCompression", string.Empty);
+            bool? wasmSimd = args.ContainsKey("wasmSimd") ? HasFlag(args, "wasmSimd") : (bool?)null;
             bool enableE2ESmoke = HasFlag(args, "enableE2ESmoke");
             bool isDevelopment = HasFlag(args, "development");
             bool astcAcceptance = HasFlag(args, "astcAcceptance");
 
-            ExecuteBuild(buildTarget, outputPath, buildName, scriptingBackendArg, enableE2ESmoke, isDevelopment, astcAcceptance);
+            ExecuteBuild(
+                buildTarget,
+                outputPath,
+                buildName,
+                scriptingBackendArg,
+                enableE2ESmoke,
+                isDevelopment,
+                astcAcceptance,
+                webGraphicsApi,
+                webCompression,
+                wasmSimd);
+        }
+
+        /// <summary>
+        /// Batchmode CLI entry point for pure WebGL 2.0 (OpenGLES3 + WASM SIMD128) builds:
+        /// <c>-executeMethod Aperture.Astcenc.Editor.CIBuildScript.BuildWebGL2</c>.
+        /// </summary>
+        public static void BuildWebGL2()
+        {
+            Dictionary<string, string> args = ParseCommandLineArgs();
+            string buildName = GetArg(args, "customBuildName", "ASTCEncoder");
+            string outputPath = GetArg(args, "customBuildPath", Path.Combine("build", "WebGL", buildName));
+            string webCompression = GetArg(args, "webCompression", "None");
+            bool wasmSimd = !args.ContainsKey("wasmSimd") || HasFlag(args, "wasmSimd");
+            bool enableE2ESmoke = !args.ContainsKey("enableE2ESmoke") || HasFlag(args, "enableE2ESmoke");
+            bool isDevelopment = HasFlag(args, "development");
+
+            ExecuteBuild(
+                BuildTarget.WebGL,
+                outputPath,
+                buildName,
+                "IL2CPP",
+                enableE2ESmoke,
+                isDevelopment,
+                astcAcceptance: false,
+                webGraphicsApi: "WebGL2",
+                webCompression: webCompression,
+                wasmSimd: wasmSimd);
+        }
+
+        /// <summary>
+        /// Batchmode CLI entry point for Unity 6+ WebGPU builds:
+        /// <c>-executeMethod Aperture.Astcenc.Editor.CIBuildScript.BuildWebGPU</c>.
+        /// </summary>
+        public static void BuildWebGPU()
+        {
+#if !UNITY_6000_0_OR_NEWER
+            Fail("WebGPU builds require Unity 6000.0 or newer.");
+#else
+            Dictionary<string, string> args = ParseCommandLineArgs();
+            string buildName = GetArg(args, "customBuildName", "ASTCEncoder");
+            string outputPath = GetArg(args, "customBuildPath", Path.Combine("build", "WebGPU", buildName));
+            string webCompression = GetArg(args, "webCompression", "None");
+            bool wasmSimd = !args.ContainsKey("wasmSimd") || HasFlag(args, "wasmSimd");
+            bool enableE2ESmoke = !args.ContainsKey("enableE2ESmoke") || HasFlag(args, "enableE2ESmoke");
+            bool isDevelopment = HasFlag(args, "development");
+
+            ExecuteBuild(
+                BuildTarget.WebGL,
+                outputPath,
+                buildName,
+                "IL2CPP",
+                enableE2ESmoke,
+                isDevelopment,
+                astcAcceptance: false,
+                webGraphicsApi: "WebGPU",
+                webCompression: webCompression,
+                wasmSimd: wasmSimd);
+#endif
         }
 
         [MenuItem("Build/CI/Android (ARM64 IL2CPP)")]
@@ -70,6 +145,49 @@ namespace Aperture.Astcenc.Editor
             ExecuteBuild(BuildTarget.StandaloneLinux64, "build/StandaloneLinux64/ASTCEncoder.x86_64", "ASTCEncoder", "Mono", enableE2ESmoke: false, isDevelopment: false);
         }
 
+        [MenuItem("Build/CI/WebGL 2.0 (WASM)")]
+        public static void BuildWebGL2Local()
+        {
+            ExecuteBuild(
+                BuildTarget.WebGL,
+                "build/WebGL/ASTCEncoder",
+                "ASTCEncoder",
+                "IL2CPP",
+                enableE2ESmoke: false,
+                isDevelopment: false,
+                webGraphicsApi: "WebGL2",
+                webCompression: "None",
+                wasmSimd: true);
+        }
+
+#if UNITY_6000_0_OR_NEWER
+        [MenuItem("Build/CI/WebGPU (Unity 6+)")]
+        public static void BuildWebGPULocal()
+        {
+            ExecuteBuild(
+                BuildTarget.WebGL,
+                "build/WebGPU/ASTCEncoder",
+                "ASTCEncoder",
+                "IL2CPP",
+                enableE2ESmoke: false,
+                isDevelopment: false,
+                webGraphicsApi: "WebGPU",
+                webCompression: "None",
+                wasmSimd: true);
+        }
+#endif
+
+        private sealed class WebGLSettingsSnapshot
+        {
+            public bool UseDefaultGraphicsApis;
+            public GraphicsDeviceType[] GraphicsApis;
+            public WebGLCompressionFormat CompressionFormat;
+            public string EmscriptenArgs;
+#if UNITY_2023_2_OR_NEWER
+            public bool Wasm2023;
+#endif
+        }
+
         private static void ExecuteBuild(
             BuildTarget buildTarget,
             string outputPath,
@@ -77,7 +195,10 @@ namespace Aperture.Astcenc.Editor
             string scriptingBackendArg,
             bool enableE2ESmoke,
             bool isDevelopment,
-            bool astcAcceptance = false)
+            bool astcAcceptance = false,
+            string webGraphicsApi = null,
+            string webCompression = null,
+            bool? wasmSimd = null)
         {
             if (astcAcceptance && buildTarget != BuildTarget.Android)
             {
@@ -98,6 +219,11 @@ namespace Aperture.Astcenc.Editor
             }
 
             ConfigurePlatformSettings(buildTarget, targetGroup, scriptingBackendArg);
+            WebGLSettingsSnapshot webSnapshot = null;
+            if (buildTarget == BuildTarget.WebGL)
+            {
+                webSnapshot = CaptureAndConfigureWebSettings(webGraphicsApi, webCompression, wasmSimd, enableE2ESmoke);
+            }
 
             string originalDefines = PlayerSettings.GetScriptingDefineSymbolsForGroup(targetGroup);
             if (enableE2ESmoke)
@@ -108,7 +234,7 @@ namespace Aperture.Astcenc.Editor
             string locationPath = NormalizeOutputPath(buildTarget, outputPath, buildName);
             EnsureParentDirectory(buildTarget, locationPath);
 
-            Debug.Log($"[CIBuildScript] Building target={buildTarget}, group={targetGroup}, backend={PlayerSettings.GetScriptingBackend(targetGroup)}, e2e={enableE2ESmoke}, output='{locationPath}'");
+            Debug.Log($"[CIBuildScript] Building target={buildTarget}, group={targetGroup}, backend={PlayerSettings.GetScriptingBackend(targetGroup)}, webApi={webGraphicsApi ?? "default"}, e2e={enableE2ESmoke}, output='{locationPath}'");
 
             BuildPlayerOptions options = new BuildPlayerOptions
             {
@@ -137,6 +263,10 @@ namespace Aperture.Astcenc.Editor
                 if (enableE2ESmoke)
                 {
                     PlayerSettings.SetScriptingDefineSymbolsForGroup(targetGroup, originalDefines);
+                }
+                if (webSnapshot != null)
+                {
+                    RestoreWebSettings(webSnapshot);
                 }
             }
         }
@@ -170,7 +300,118 @@ namespace Aperture.Astcenc.Editor
                     PlayerSettings.SetScriptingBackend(BuildTargetGroup.iOS, ScriptingImplementation.IL2CPP);
                     PlayerSettings.iOS.sdkVersion = iOSSdkVersion.DeviceSDK;
                     break;
+
+                case BuildTarget.WebGL:
+                    PlayerSettings.SetScriptingBackend(BuildTargetGroup.WebGL, ScriptingImplementation.IL2CPP);
+                    break;
             }
+        }
+
+        private static WebGLSettingsSnapshot CaptureAndConfigureWebSettings(
+            string webGraphicsApi,
+            string webCompression,
+            bool? wasmSimd,
+            bool enableE2ESmoke)
+        {
+            var snapshot = new WebGLSettingsSnapshot
+            {
+                UseDefaultGraphicsApis = PlayerSettings.GetUseDefaultGraphicsAPIs(BuildTarget.WebGL),
+                GraphicsApis = PlayerSettings.GetGraphicsAPIs(BuildTarget.WebGL),
+                CompressionFormat = PlayerSettings.WebGL.compressionFormat,
+                EmscriptenArgs = PlayerSettings.WebGL.emscriptenArgs,
+#if UNITY_2023_2_OR_NEWER
+                Wasm2023 = PlayerSettings.WebGL.wasm2023,
+#endif
+            };
+
+            if (!string.IsNullOrEmpty(webGraphicsApi))
+            {
+                if (string.Equals(webGraphicsApi, "WebGL2", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(webGraphicsApi, "OpenGLES3", StringComparison.OrdinalIgnoreCase))
+                {
+                    PlayerSettings.SetUseDefaultGraphicsAPIs(BuildTarget.WebGL, false);
+                    PlayerSettings.SetGraphicsAPIs(BuildTarget.WebGL, new[] { GraphicsDeviceType.OpenGLES3 });
+                }
+                else if (string.Equals(webGraphicsApi, "WebGPU", StringComparison.OrdinalIgnoreCase))
+                {
+#if UNITY_6000_0_OR_NEWER
+                    PlayerSettings.SetUseDefaultGraphicsAPIs(BuildTarget.WebGL, false);
+                    PlayerSettings.SetGraphicsAPIs(BuildTarget.WebGL, new[] { GraphicsDeviceType.WebGPU });
+#else
+                    RestoreWebSettings(snapshot);
+                    Fail("WebGPU graphics API requires Unity 6000.0 or newer.");
+#endif
+                }
+                else if (string.Equals(webGraphicsApi, "Both", StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(webGraphicsApi, "WebGPU+WebGL2", StringComparison.OrdinalIgnoreCase))
+                {
+#if UNITY_6000_0_OR_NEWER
+                    PlayerSettings.SetUseDefaultGraphicsAPIs(BuildTarget.WebGL, false);
+                    PlayerSettings.SetGraphicsAPIs(BuildTarget.WebGL, new[] { GraphicsDeviceType.WebGPU, GraphicsDeviceType.OpenGLES3 });
+#else
+                    PlayerSettings.SetUseDefaultGraphicsAPIs(BuildTarget.WebGL, false);
+                    PlayerSettings.SetGraphicsAPIs(BuildTarget.WebGL, new[] { GraphicsDeviceType.OpenGLES3 });
+#endif
+                }
+            }
+
+            if (!string.IsNullOrEmpty(webCompression))
+            {
+                if (string.Equals(webCompression, "None", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(webCompression, "Disabled", StringComparison.OrdinalIgnoreCase))
+                {
+                    PlayerSettings.WebGL.compressionFormat = WebGLCompressionFormat.Disabled;
+                }
+                else if (string.Equals(webCompression, "Gzip", StringComparison.OrdinalIgnoreCase))
+                {
+                    PlayerSettings.WebGL.compressionFormat = WebGLCompressionFormat.Gzip;
+                }
+                else if (string.Equals(webCompression, "Brotli", StringComparison.OrdinalIgnoreCase))
+                {
+                    PlayerSettings.WebGL.compressionFormat = WebGLCompressionFormat.Brotli;
+                }
+            }
+            else if (enableE2ESmoke)
+            {
+                PlayerSettings.WebGL.compressionFormat = WebGLCompressionFormat.Disabled;
+            }
+
+            if (wasmSimd.HasValue)
+            {
+#if UNITY_2023_2_OR_NEWER
+                PlayerSettings.WebGL.wasm2023 = wasmSimd.Value;
+#endif
+                string emArgs = snapshot.EmscriptenArgs ?? string.Empty;
+                if (wasmSimd.Value)
+                {
+                    if (emArgs.IndexOf("-msimd128", StringComparison.Ordinal) < 0)
+                    {
+                        PlayerSettings.WebGL.emscriptenArgs = string.IsNullOrWhiteSpace(emArgs)
+                            ? "-msimd128"
+                            : (emArgs.Trim() + " -msimd128");
+                    }
+                }
+                else
+                {
+                    PlayerSettings.WebGL.emscriptenArgs = emArgs.Replace("-msimd128", string.Empty).Trim();
+                }
+            }
+
+            return snapshot;
+        }
+
+        private static void RestoreWebSettings(WebGLSettingsSnapshot snapshot)
+        {
+            PlayerSettings.SetUseDefaultGraphicsAPIs(BuildTarget.WebGL, snapshot.UseDefaultGraphicsApis);
+            if (!snapshot.UseDefaultGraphicsApis && snapshot.GraphicsApis != null)
+            {
+                PlayerSettings.SetGraphicsAPIs(BuildTarget.WebGL, snapshot.GraphicsApis);
+            }
+            PlayerSettings.WebGL.compressionFormat = snapshot.CompressionFormat;
+            PlayerSettings.WebGL.emscriptenArgs = snapshot.EmscriptenArgs;
+#if UNITY_2023_2_OR_NEWER
+            PlayerSettings.WebGL.wasm2023 = snapshot.Wasm2023;
+#endif
         }
 
         private static string NormalizeOutputPath(BuildTarget buildTarget, string outputPath, string buildName)
@@ -216,7 +457,7 @@ namespace Aperture.Astcenc.Editor
 
         private static void EnsureParentDirectory(BuildTarget buildTarget, string locationPath)
         {
-            if (buildTarget == BuildTarget.iOS)
+            if (buildTarget == BuildTarget.iOS || buildTarget == BuildTarget.WebGL)
             {
                 Directory.CreateDirectory(locationPath);
             }
@@ -245,8 +486,23 @@ namespace Aperture.Astcenc.Editor
             }
         }
 
-        private static bool TryParseBuildTarget(string targetName, out BuildTarget buildTarget)
+        private static bool TryParseBuildTarget(string targetName, out BuildTarget buildTarget, out string impliedWebGraphicsApi)
         {
+            impliedWebGraphicsApi = null;
+            if (string.Equals(targetName, "webgpu", StringComparison.OrdinalIgnoreCase))
+            {
+                buildTarget = BuildTarget.WebGL;
+                impliedWebGraphicsApi = "WebGPU";
+                return true;
+            }
+            if (string.Equals(targetName, "webgl2", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(targetName, "webgl", StringComparison.OrdinalIgnoreCase))
+            {
+                buildTarget = BuildTarget.WebGL;
+                impliedWebGraphicsApi = "WebGL2";
+                return true;
+            }
+
             if (Enum.TryParse(targetName, ignoreCase: true, out buildTarget))
             {
                 return true;

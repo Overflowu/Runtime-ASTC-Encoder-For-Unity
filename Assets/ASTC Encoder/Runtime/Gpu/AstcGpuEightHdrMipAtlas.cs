@@ -13,6 +13,8 @@ namespace Aperture.Astcenc.Runtime
 
         private static bool EnsureEightHdrMipAtlasLoaded(bool hasTail)
         {
+            if (!IsVulkanOrGles3Device)
+                return false;
             if (!s_Hdr8MipAtlasAttempted)
             {
                 s_Hdr8MipAtlasAttempted = true;

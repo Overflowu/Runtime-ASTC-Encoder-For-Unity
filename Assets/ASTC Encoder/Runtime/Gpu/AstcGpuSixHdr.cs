@@ -43,6 +43,8 @@ namespace Aperture.Astcenc.Runtime
 
         private static bool EnsureSixHdrQueues(int blocks)
         {
+            if (!IsVulkanOrGles3Device)
+                return false;
             if (blocks <= s_SixHdrQueueCap && s_SixHdrQueueA != null && s_SixHdrQueueB != null)
                 return true;
             s_SixHdrQueueA?.Dispose();
@@ -72,6 +74,8 @@ namespace Aperture.Astcenc.Runtime
 
         private static bool EnsureSixHdrLoaded(uint qualityTier, uint mode)
         {
+            if (!IsVulkanOrGles3Device)
+                return false;
             if (!s_Hdr6LoadAttempted)
             {
                 s_Hdr6LoadAttempted = true;

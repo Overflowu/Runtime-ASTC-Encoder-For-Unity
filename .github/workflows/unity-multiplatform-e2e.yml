@@ -145,6 +145,8 @@ jobs:
             customParameters: "-scriptingBackend IL2CPP -enableE2ESmoke"
           - targetPlatform: iOS
             customParameters: "-scriptingBackend IL2CPP -enableE2ESmoke"
+          - targetPlatform: WebGL
+            customParameters: "-scriptingBackend IL2CPP -webGraphicsApi WebGL2 -webCompression None -wasmSimd true -enableE2ESmoke"
     steps:
       - name: Checkout repository (with Git LFS)
         uses: actions/checkout@v4
@@ -393,3 +395,38 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             build
+
+  e2e-webgl:
+    name: E2E Player (WebGL 2.0 Headless Chromium)
+    needs: build-players
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout E2E runner script
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            .github/scripts/run-web-e2e.mjs
+
+      - name: Download WebGL build
+        uses: actions/download-artifact@v4
+        with:
+          name: build-WebGL
+          path: build/WebGL
+
+      - name: Setup Node.js & Playwright Chromium
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install Playwright & run headless WebGL 2.0 E2E smoke test
+        run: |
+          npm init -y > /dev/null
+          npm install --no-save playwright@1.49.1
+          npx playwright install --with-deps chromium
+          WEB_DIR="$(dirname "$(find build/WebGL -maxdepth 3 -name 'index.html' | head -n 1)")"
+          if [[ -z "${WEB_DIR}" || ! -f "${WEB_DIR}/index.html" ]]; then
+            echo "ERROR: WebGL build index.html not found." >&2
+            find build/WebGL -maxdepth 3
+            exit 1
+          fi
+          node .github/scripts/run-web-e2e.mjs --build-dir "${WEB_DIR}" --api webgl2 --timeout 180000

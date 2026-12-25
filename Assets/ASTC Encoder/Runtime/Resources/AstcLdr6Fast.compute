@@ -1,3 +1,4 @@
+#pragma only_renderers vulkan gles3
 #pragma kernel Six6ResetQueues            F6_RESET=1
 #pragma kernel Six6CompactQueue           F6_COMPACT=1
 #pragma kernel Fast6Opaque_Only_Srgb      F6_OPAQUE=1 ASTC6_FAST_ONLY=1 ASTC6_SRGB=1

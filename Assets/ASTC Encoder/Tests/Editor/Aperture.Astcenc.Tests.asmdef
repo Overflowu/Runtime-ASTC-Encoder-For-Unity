@@ -3,7 +3,9 @@
     "rootNamespace": "Aperture.Astcenc.Tests",
     "references": [
         "Aperture.Astcenc.Runtime",
-        "Aperture.Astcenc.Editor"
+        "Aperture.Astcenc.Editor",
+        "UnityEngine.TestRunner",
+        "UnityEditor.TestRunner"
     ],
     "includePlatforms": [
         "Editor"

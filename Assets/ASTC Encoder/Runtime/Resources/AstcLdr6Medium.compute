@@ -1,3 +1,4 @@
+#pragma only_renderers vulkan gles3
 #pragma kernel Med6Rgba_1P_Dir_Srgb  M6_RGBA_1P_DIR=1 ASTC6_RGBA=1 ASTC6_SRGB=1
 #pragma kernel Med6Rgba_1P_Dir_Lin   M6_RGBA_1P_DIR=1 ASTC6_RGBA=1
 #pragma kernel Med6Rgba_1P_Opp_Srgb  M6_RGBA_1P_OPP=1 ASTC6_RGBA=1 ASTC6_SRGB=1

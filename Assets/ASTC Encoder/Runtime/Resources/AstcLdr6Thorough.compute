@@ -1,3 +1,4 @@
+#pragma only_renderers vulkan gles3
 #pragma kernel Tho6Rgba_DirAlt_Srgb     T6_RGBA_DIRALT=1 ASTC6_RGBA=1 ASTC6_SRGB=1
 #pragma kernel Tho6Rgba_DirAlt_Lin      T6_RGBA_DIRALT=1 ASTC6_RGBA=1
 #pragma kernel Tho6Rgba_DP_Srgb         T6_RGBA_DP=1 ASTC6_RGBA=1 ASTC6_SRGB=1

@@ -12,26 +12,27 @@ All compression methods accept `EncodeBackend` (default `EncodeBackend.Auto`: pr
 
 | Method / Property | Description |
 | :--- | :--- |
-| `Encoder.IsCpuSupported` | Returns `true` if a native `astc-encoder` binary is available on the current platform |
-| `Encoder.IsGpuSupported` | Returns `true` if the device supports Compute Shaders and `R32G32B32A32_UInt` UAV writes |
-| `Encoder.SupportsGpuDirectCopy(blockSize, srgb, isHdr)` | Checks the device capability and target format, not the dimensions |
-| `Encoder.SupportsGpuDirectCopy(source, options)` | Checks whether a GPU 2D encode can use direct copy for this source, format and effective mip chain. On Android every mip must be block-aligned |
-| `Encoder.IsSupport(Texture texture, EncodeBackend backend = EncodeBackend.Auto)` | Validates texture compatibility for the given backend (GPU accepts non-readable `Texture2D` and non-MSAA `RenderTexture`) |
+| `Encoder.IsCpuSupported` | Returns `true` if a native or WebAssembly (`Plugins/WebGL/`) `astc-encoder` binary is available on the current platform |
+| `Encoder.IsGpuSupported` | Returns `true` if GPU ASTC encoding is supported — either via Compute Shaders + `R32G32B32A32_UInt` UAV (Mobile, Desktop, Unity 6 WebGPU) or the WebGL 2.0 `#version 300 es` Fragment + `GL_RGBA32UI` FBO + PBO pipeline |
+| `Encoder.SupportsGpuDirectCopy(blockSize, srgb, isHdr)` | Checks whether the active GPU backend and device support zero-readback hardware ASTC texture delivery (via `CopyTexture` on Native or dual-bound PBO `compressedTexSubImage2D/3D` on WebGL 2.0 with `WEBGL_compressed_texture_astc`; `false` on WebGPU) |
+| `Encoder.SupportsGpuDirectCopy(source, options)` | Checks whether a GPU 2D encode can deliver a GPU-resident ASTC texture without CPU readback for this source, format, and effective mip chain |
+| `Encoder.IsSupport(Texture texture, EncodeBackend backend = EncodeBackend.Auto)` | Validates texture compatibility for the given backend (GPU accepts non-readable `Texture2D` and non-MSAA `RenderTexture` on Native, WebGL 2.0, and WebGPU) |
 | `Encoder.GetTargetAstcFormat(sourceFormat, blockSize, textureType)` | Resolves the target ASTC `GraphicsFormat` (`TextureType.Normal` always resolves to linear `_UNorm`) |
-| `Encoder.PreloadGpu(blockSize)` | Warms up the LDR and HDR Fast, Medium, and Full GPU kernels for both output types, plus the GPU mipmap generator |
-| `Encoder.ReleaseGpuCache()` | On the Unity main thread, releases cached shader references and idle block buffers; in-flight readbacks release their buffers on completion |
-| `Encoder.ReleaseCpuContextPool()` | Releases all cached native `AstcContext` instances held by the static CPU pool |
+| `Encoder.PreloadGpu(blockSize)` | Warms up the LDR and HDR Fast, Medium, and Full GPU kernels (or `KHR_parallel_shader_compile` GLSL ES 3.00 programs on WebGL 2.0), plus the GPU mipmap generator |
+| `Encoder.ReleaseGpuCache()` | On the Unity main thread, releases cached Compute/WebGL2 shader programs, FBO/PBO scratch resources, and idle block buffers |
+| `Encoder.ReleaseCpuContextPool()` | Releases all cached native/WASM `AstcContext` instances held by the static CPU pool |
 
 ### Compression & Encoding
 
 | Method | Description |
 | :--- | :--- |
-| `Texture.CompressToTexture(..., backend = EncodeBackend.Auto)` | Compresses a 2D `Texture` / `RenderTexture` into a newly allocated ASTC `Texture2D`. The GPU uses direct copy when eligible and otherwise reads back and uploads the encoded blocks |
-| `Texture.CompressToTextureAsync(..., backend = EncodeBackend.Auto)` | Non-blocking version using `AsyncGPUReadback` or background CPU worker threads (supports `CancellationToken`) |
+| `Texture.CompressToTexture(..., backend = EncodeBackend.Auto)` | Compresses a 2D `Texture` / `RenderTexture` into a newly allocated ASTC `Texture2D` (zero-readback on Native & WebGL 2.0 when supported; falls back to WASM CPU on synchronous WebGPU `Auto`; supports `options.FallbackToSoftwareDecompress`) |
+| `Texture.CompressToTextureAsync(..., backend = EncodeBackend.Auto)` | Non-blocking async compression across all platforms (zero-readback or `fenceSync` on WebGL 2.0, `AsyncGPUReadback` on Native & Unity 6 WebGPU, worker threads on Native CPU, or frame-yielding WASM on Web CPU; supports `FallbackToSoftwareDecompress` and `CancellationToken`) |
 | `Texture2D.Compress(..., backend = EncodeBackend.Auto)` | In-place compression via `Reinitialize` (requires `isReadable == true`; uses GPU zero-readback when `makeNoLongerReadable == true`) |
-| `Encoder.Encode(CommandBuffer cmd, source, destination, ...)` | Records GPU ASTC encoding + `CopyTexture` into a `CommandBuffer` (`sourceSlice` / `destSlice`, `sourceMip` / `destMip`, block-aligned `destX` / `destY`) for batching, Async Compute, or Virtual Texture / atlas updates |
-| `Texture.CompressTexture(...)` / `CompressTextureAsync(...)` | Compresses all mip levels into unmanaged memory and returns `AstcRaw` (caller must `Dispose()`) |
-| `Encoder.CompressCubemap(...)` / `CompressTexture2DArray(...)` | Compresses multi-slice assets. Requires direct copy for all requested mips; returns null otherwise |
+| `Encoder.Encode(CommandBuffer cmd, source, destination, ...)` | Records GPU ASTC encoding + direct upload (`CopyTexture` on Native, immediate/deferred PBO `compressedTexSubImage2D/3D` on WebGL 2.0) into a `CommandBuffer` (`sourceSlice` / `destSlice`, `sourceMip` / `destMip`, block-aligned `destX` / `destY`) |
+| `Texture.CompressTexture(...)` / `CompressTextureAsync(...)` | Compresses all mip levels into unmanaged memory and returns `AstcRaw` (caller must `Dispose()`; hardware-accelerated on WebGL 2.0 & WebGPU even on desktop browsers without hardware ASTC sampling) |
+| `Encoder.CompressCubemap(...)` / `CompressCubemapAsync(...)` | Compresses all 6 `Cubemap` faces (and optional mipmaps) via zero-readback GPU (Native / WebGL 2.0), async WebGPU readback, or software-decompress fallback when `options.FallbackToSoftwareDecompress` is `true` |
+| `Encoder.CompressTexture2DArray(...)` / `CompressTexture2DArrayAsync(...)` | Compresses all `Texture2DArray` slices (and optional mipmaps) via zero-readback GPU (Native / WebGL 2.0), async WebGPU readback, or software-decompress fallback when `options.FallbackToSoftwareDecompress` is `true` |
 | `Encoder.CompressRawPixels(...)` / `CompressRawPixelsAsync(...)` | Compresses raw `NativeArray<byte>` or `byte[]` pixel buffers directly on CPU |
 | `Encoder.CompressRawPixelsInto(..., NativeArray<byte> destination)` | Zero-allocation CPU compression directly into a caller-owned `NativeArray<byte>` (uses pooled `AstcContext`) |
 | `Texture.EncodeToASTC(...)` / `EncodeToASTCAsync(...)` | Encodes mip 0 only and prepends the standard 16-byte `.astc` file header, returning `byte[]` |
@@ -42,7 +43,7 @@ All compression methods accept `EncodeBackend` (default `EncodeBackend.Auto`: pr
 | Method | Description |
 | :--- | :--- |
 | `Texture2D.LoadRawTextureData(AstcRaw raw)` | Uploads unmanaged `AstcRaw` directly into a `Texture2D` without managed copies |
-| `Encoder.LoadFromKTX(byte[] ktxData, ...)` | Parses a KTX v1 container and creates an ASTC `Texture2D` (automatically falls back to CPU software decompression on non-ASTC devices) |
+| `Encoder.LoadFromKTX(byte[] ktxData, ...)` / `LoadFromKTXAsync(...)` | Parses a KTX v1 container and creates an ASTC `Texture2D` with full mipmaps (automatically falls back to full-mip CPU/WASM software decompression on non-ASTC devices when `fallbackToSoftwareDecompress` is `true`) |
 | `Encoder.Decompress(...)` / `DecompressToTexture(...)` / `DecompressAstcFile(...)` | CPU software decompression of raw ASTC blocks or `.astc` file bytes via native `astc-encoder` |
 
 ---
@@ -57,8 +58,8 @@ Frame-budgeted scheduler for runtime streaming and UGC pipelines:
 - Pooled native `AstcContext` with safe `parentContext` table sharing
 
 ### `AstcKtxContainer` & `AstcDiskCache`
-- **`AstcKtxContainer`**: Reads and writes standard KTX v1 files (`Encode`, `TryDecode`, `LoadTexture`) with full mipmap chains and color-space/HDR metadata.
-- **`AstcDiskCache`** (`static class`): Persistent on-disk KTX v1 cache (`TryLoad`, `TryLoadAsync`, `CompressAndSaveAsync`, `LoadOrCompressAsync`) using atomic `File.Replace` writes and zero-copy `AstcRaw` uploads.
+- **`AstcKtxContainer`**: Reads and writes standard KTX v1 files (`Encode`, `TryDecode`, `LoadTexture`, `LoadTextureAsync`) with full mipmap chains, UNorm/sRGB/HDR metadata, and full-mip CPU/WASM software decompression fallback.
+- **`AstcDiskCache`** (`static class`): Persistent on-disk / IndexedDB KTX v1 cache (`TryLoad`, `TryLoadAsync`, `CompressAndSaveAsync`, `LoadOrCompressAsync`) using atomic writes (`File.Replace` on Native, safe temp-write + move + `FS.syncfs` IndexedDB flush on WebGL/WebGPU) and zero-copy `AstcRaw` uploads.
 
 ---
 
@@ -87,7 +88,7 @@ All static CPU `Encoder` APIs already reuse pooled native contexts automatically
 
 ## Configuration & Enums
 
-- **`AstcCompressOptions`**: Unified struct with `Default`, `NormalMap`, and `Transparent` presets; exposes `GenerateMipmaps`, `UseAlphaWeight`, `UsePerceptual`, `AlphaScaleRadius`, `UseUnityJobSystem`, and `ThreadCount`.
+- **`AstcCompressOptions`**: Unified struct with `Default`, `NormalMap`, and `Transparent` presets; exposes `GenerateMipmaps`, `UseAlphaWeight`, `UsePerceptual`, `AlphaScaleRadius`, `UseUnityJobSystem`, `ThreadCount`, and `FallbackToSoftwareDecompress` (default `false`; when `true` on desktop browsers/GPUs without hardware ASTC sampling, encodes via GPU/CPU and software-decompresses all mip levels via CPU/WASM into `RGBA8`/`sRGB` or `RGBA16F`).
 - **`EncodeBackend`**: `Auto` (default), `Gpu`, `Cpu`.
 - **`TextureType`**: `Default` (color / ORM), `Normal` (`GGGR` swizzle, always linear `_UNorm` output).
 - **`BlockSize`** (16 bytes per block, all 6 supported on both CPU and GPU):
@@ -186,5 +187,27 @@ public void SaveAstcFile(Texture2D src, string path)
     byte[] bytes = src.EncodeToASTC(TextureType.Default, BlockSize.ASTC_6x6, CompressQuality.Medium);
     if (bytes != null)
         File.WriteAllBytes(path, bytes);
+}
+```
+
+### Cross-Browser WebGL 2.0 & Unity 6 WebGPU Streaming (with Desktop Software Fallback)
+
+```csharp
+using System.Threading.Tasks;
+using Aperture.Astcenc.Runtime;
+using UnityEngine;
+
+public async Task<Texture2D> CompressForWebAsync(Texture downloadedOrRendered)
+{
+    var options = AstcCompressOptions.Default;
+    options.BlockSize = BlockSize.ASTC_6x6;
+    options.Quality = CompressQuality.Fast;
+    options.GenerateMipmaps = true;
+    // Mobile/Apple Silicon browsers receive zero-readback hardware ASTC;
+    // desktop Windows/Linux browsers without ASTC hardware automatically GPU-encode
+    // and WASM-decompress into RGBA8/sRGB or RGBA16F so one codebase runs everywhere.
+    options.FallbackToSoftwareDecompress = true;
+
+    return await downloadedOrRendered.CompressToTextureAsync(options);
 }
 ```

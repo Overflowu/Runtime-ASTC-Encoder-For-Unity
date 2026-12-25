@@ -41,6 +41,8 @@ namespace Aperture.Astcenc.Runtime
 
         private static bool EnsureTwelveHdrQueues(int blocks)
         {
+            if (!IsVulkanOrGles3Device)
+                return false;
             if (blocks <= s_TwelveHdrQueueCap && s_TwelveHdrQueueA != null && s_TwelveHdrQueueB != null)
                 return true;
             s_TwelveHdrQueueA?.Dispose();
@@ -70,6 +72,8 @@ namespace Aperture.Astcenc.Runtime
 
         private static bool EnsureTwelveHdrLoaded(uint qualityTier, uint mode)
         {
+            if (!IsVulkanOrGles3Device)
+                return false;
             if (!s_Hdr12LoadAttempted)
             {
                 s_Hdr12LoadAttempted = true;

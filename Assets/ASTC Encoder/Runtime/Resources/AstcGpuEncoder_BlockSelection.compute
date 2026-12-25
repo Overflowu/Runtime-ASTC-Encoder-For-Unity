@@ -1,3 +1,4 @@
+#pragma only_renderers vulkan gles3 metal
 #pragma kernel InitializeWinner ASTC_INITIALIZE_WINNER
 #pragma kernel ImproveWinner
 

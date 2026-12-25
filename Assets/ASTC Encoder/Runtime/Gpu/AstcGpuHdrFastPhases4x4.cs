@@ -26,6 +26,8 @@ namespace Aperture.Astcenc.Runtime
 
         private static bool EnsureHdrFastPhasesLoaded()
         {
+            if (!IsVulkanOrGles3Device)
+                return false;
             if (!s_HdrFastPhasesLoadAttempted)
             {
                 s_HdrFastPhasesLoadAttempted = true;

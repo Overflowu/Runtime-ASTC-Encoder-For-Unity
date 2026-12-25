@@ -50,6 +50,8 @@ namespace Aperture.Astcenc.Runtime
 
         private static bool EnsureSixLdrQueues(int blocks)
         {
+            if (!IsVulkanOrGles3Device)
+                return false;
             if (blocks <= s_SixLdrQueueCap && s_SixLdrQueueA != null && s_SixLdrQueueB != null && s_SixLdrQueueC != null)
                 return true;
             s_SixLdrQueueA?.Dispose();
@@ -82,6 +84,8 @@ namespace Aperture.Astcenc.Runtime
 
         private static bool EnsureSixLdrLoaded(uint qualityTier, uint mode, bool isSRGB)
         {
+            if (!IsVulkanOrGles3Device)
+                return false;
             if (!s_Ldr6LoadAttempted)
             {
                 s_Ldr6LoadAttempted = true;

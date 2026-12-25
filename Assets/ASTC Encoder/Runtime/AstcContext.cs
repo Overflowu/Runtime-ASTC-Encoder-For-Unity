@@ -20,6 +20,8 @@ namespace Aperture.Astcenc.Runtime
         private IntPtr m_Context;
         private int m_Disposed;
 
+        private bool m_UseUnityJobSystem;
+
         public BlockSize BlockSize { get; }
         public CompressQuality Quality { get; }
         public int ThreadCount { get; }
@@ -27,8 +29,17 @@ namespace Aperture.Astcenc.Runtime
         /// <summary>
         /// When true, schedules multi-threaded astcenc work via Unity's native <see cref="IJobParallelFor"/>
         /// Worker Thread Pool instead of .NET ThreadPool. Only enable when invoking from the Unity main thread.
+        /// Always clamped to false on single-threaded WebGL builds.
         /// </summary>
-        public bool UseUnityJobSystem { get; set; }
+        public bool UseUnityJobSystem
+        {
+            get => m_UseUnityJobSystem;
+#if UNITY_WEBGL && !UNITY_EDITOR
+            set => m_UseUnityJobSystem = false;
+#else
+            set => m_UseUnityJobSystem = value;
+#endif
+        }
 
         internal uint BlockX { get; }
         internal uint BlockY { get; }
@@ -36,6 +47,7 @@ namespace Aperture.Astcenc.Runtime
         internal CodecFlags Flags { get; }
         internal bool IsDecompressOnly => (Flags & CodecFlags.DecompressOnly) != 0;
 
+#if !(UNITY_WEBGL && !UNITY_EDITOR)
         private unsafe struct AstcCompressParallelJob : IJobParallelFor
         {
             public IntPtr Context;
@@ -63,6 +75,7 @@ namespace Aperture.Astcenc.Runtime
                 }
             }
         }
+#endif
 
         private AstcContext(
             IntPtr context,
@@ -145,9 +158,14 @@ namespace Aperture.Astcenc.Runtime
                 parentPtr = parentContext.m_Context;
             }
 
+#if UNITY_WEBGL && !UNITY_EDITOR
+            int resolvedThreads = 1;
+            useUnityJobSystem = false;
+#else
             int resolvedThreads = threadCount <= 0
                 ? Math.Max(1, Math.Min(Environment.ProcessorCount, 4))
                 : threadCount;
+#endif
 
             float qualityValue = AstcCpuBackend.GetQualityValue(quality);
             CodecFlags flags = AstcCpuBackend.GetFlags(textureType, graphicsFormat, useAlphaWeight, usePerceptual);
@@ -199,9 +217,13 @@ namespace Aperture.Astcenc.Runtime
                 return null;
             }
 
+#if UNITY_WEBGL && !UNITY_EDITOR
+            int resolvedThreads = 1;
+#else
             int resolvedThreads = threadCount <= 0
                 ? Math.Max(1, Math.Min(Environment.ProcessorCount, 4))
                 : threadCount;
+#endif
 
             astcenc_profile profile = isHdr
                 ? astcenc_profile.ASTCENC_PRF_HDR
@@ -272,6 +294,15 @@ namespace Aperture.Astcenc.Runtime
                 astcenc_error status;
                 try
                 {
+#if UNITY_WEBGL && !UNITY_EDITOR
+                    status = astcenc_api.astcenc_decompress_image(
+                        m_Context,
+                        compressedData,
+                        new UIntPtr((uint)compressedLength),
+                        ref imageOut,
+                        ref swizzle,
+                        0);
+#else
                     if (ThreadCount == 1 || compressedLength <= k_ParallelMinOutputBytes)
                     {
                         status = astcenc_api.astcenc_decompress_image(
@@ -309,6 +340,7 @@ namespace Aperture.Astcenc.Runtime
 
                         status = (astcenc_error)firstError;
                     }
+#endif
                 }
                 finally
                 {
@@ -333,6 +365,9 @@ namespace Aperture.Astcenc.Runtime
                 {
                     try
                     {
+#if UNITY_WEBGL && !UNITY_EDITOR
+                        status = astcenc_api.astcenc_compress_image(m_Context, ref image, ref swizzle, output, new UIntPtr((uint)outputLength), 0);
+#else
                         if (ThreadCount == 1 || outputLength <= k_ParallelMinOutputBytes)
                         {
                             status = astcenc_api.astcenc_compress_image(m_Context, ref image, ref swizzle, output, new UIntPtr((uint)outputLength), 0);
@@ -383,6 +418,7 @@ namespace Aperture.Astcenc.Runtime
 
                             status = (astcenc_error)firstError;
                         }
+#endif
                     }
                     finally
                     {

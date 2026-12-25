@@ -123,7 +123,11 @@ void DownsampleNormal2x2(uint3 id : SV_DispatchThreadID)
         return;
 
     uint2 first = id.xy * 2u;
+#if defined(SHADER_API_WEBGPU)
+    float3 normal = UnpackTangentNormal(_MipSrcTex.Load(int3(first, _MipSrcLevel)));
+#else
     precise float3 normal = UnpackTangentNormal(_MipSrcTex.Load(int3(first, _MipSrcLevel)));
+#endif
     normal += UnpackTangentNormal(_MipSrcTex.Load(int3(first + uint2(1u, 0u), _MipSrcLevel)));
     normal += UnpackTangentNormal(_MipSrcTex.Load(int3(first + uint2(0u, 1u), _MipSrcLevel)));
     normal += UnpackTangentNormal(_MipSrcTex.Load(int3(first + uint2(1u, 1u), _MipSrcLevel)));

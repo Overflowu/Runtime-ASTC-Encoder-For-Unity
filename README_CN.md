@@ -10,16 +10,19 @@
 ![astc-encoder v5.7.1](https://img.shields.io/badge/astc--encoder-v5.7.1-informational)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](Assets/ASTC%20Encoder/LICENSE.md)
 
-面向 Unity 的**生产级运行时 ASTC 纹理压缩包**（`com.aperture.astcenc`），在统一的 `Encoder` API 下同时集成**实时 GPU Compute Shader 编码器**与**原生 CPU 编码器**（ARM [astc-encoder](https://github.com/ARM-software/astc-encoder) `v5.7.1`）。
+面向 Unity 的**生产级运行时 ASTC 纹理压缩包**（`com.aperture.astcenc`），在统一的 `Encoder` API 下同时集成**实时 GPU 编码器**（移动端/桌面端/Unity 6 WebGPU Compute Shader + **WebGL 2.0 零回读 Fragment+PBO 管线**）与**原生 / WebAssembly SIMD128 CPU 编码器**（ARM [astc-encoder](https://github.com/ARM-software/astc-encoder) `v5.7.1`）。
 
 ---
 
 ## 为什么选择 Runtime ASTC Encoder？
 
 - **运行时显存直降 75%–97%**：在端侧将下载的 UGC 图片、程序化贴图、捏脸头像或 `RenderTexture` 截图实时压为 ASTC（`4x4`–`12x12`），告别未压缩 RGBA32 显存膨胀。
-- **全块尺寸 GPU 零回读管线（含 Android Vulkan & GLES3）**：支持非可读 `Texture2D` 与 `RenderTexture`，覆盖**全部 6 种块尺寸（`4x4`–`12x12`）**直接通过 `CommandBuffer.CopyTexture` 交付至硬件 ASTC 纹理；包括非整除分辨率（如 `5x5`/`6x6` 编码 `1024×1024`）及 Android Vulkan / OpenGLES3 完整 11 级 Mip 链（GLES3 采用纯 GPU 两步 `glCopyImageSubData` ASTC Scratch 拷贝，彻底消除 PBO 停顿与 CPU 回读）。
-- **双后端统一切换（`Auto` / `Gpu` / `Cpu`）**：默认 `EncodeBackend.Auto`，设备支持时优先走 GPU，不支持时无缝回退至带上下文池化的原生 CPU 编码器。
-- **开箱即用的生产配套**：内置帧预算优先级调度队列（`AstcCompressionQueue`）与流式分块编码（`GpuStripHeight`）、CPU/GPU 统一 Shader 与特性裁剪（`ASTC_STRIP_*`）、标准 KTX v1 容器与原子磁盘缓存（`AstcKtxContainer` / `AstcDiskCache`）、零分配原始像素直压（`CompressRawPixelsInto`）以及 Editor 质检窗口。
+- **跨移动端、桌面端与 WebGL 2.0 的全块尺寸 GPU 零回读管线**：
+  - **移动端与桌面端（Metal / Vulkan / GLES 3.1+ / D3D11 / D3D12）**：支持非可读 `Texture2D` 与 `RenderTexture`，覆盖**全部 6 种块尺寸（`4x4`–`12x12`）**直接通过 `CommandBuffer.CopyTexture` 交付至硬件 ASTC 纹理；包括非整除分辨率及 Android Vulkan / OpenGLES3 完整 11 级 Mip 链（GLES3 采用纯 GPU 两步 `glCopyImageSubData` ASTC Scratch 拷贝）。
+  - **WebGL 2.0（纯 GPU 零回读 Fragment + FBO + 双绑 PBO 管线）**：即便无 Compute Shader 与 SSBO，也能通过 `#version 300 es` 无 VBO 全屏三角形片元着色器 → `GL_RGBA32UI` FBO → 双绑 `PIXEL_PACK_BUFFER` + `PIXEL_UNPACK_BUFFER` → `gl.compressedTexSubImage2D/3D` 实现**全 6 种块尺寸（`4x4`–`12x12`）、LDR/sRGB/法线（`GGGR`）/HDR 与 GPU Mipmap 纯 GPU 零回读直出**，并支持 `gl.fenceSync` 非阻塞字节流导出。
+  - **Unity 6 WebGPU 与 Emscripten WASM SIMD128**：内置 WGSL 兼容加固的 WebGPU 异步 Compute + `AsyncGPUReadback` 管线，配合免 ABI 冲突的源码级 Emscripten C++ CPU 插件（`__wasm_simd128__` 128-bit 向量化 + 标量回退）、IndexedDB `AstcDiskCache`（`FS.syncfs` 持久化）以及桌面无硬件 ASTC 浏览器的 `FallbackToSoftwareDecompress` 自动软解开关。
+- **双后端统一切换（`Auto` / `Gpu` / `Cpu`）**：默认 `EncodeBackend.Auto`，设备支持时优先走 GPU，不支持时无缝回退至带上下文池化的原生 / WASM CPU 编码器。
+- **开箱即用的生产配套**：内置帧预算优先级调度队列（`AstcCompressionQueue`）与流式分块编码（`GpuStripHeight`）、CPU/GPU/WebGL2 统一 Shader 与特性裁剪（`ASTC_STRIP_*` + 纯 WebGL 2.0 构建自动 100% 剔除 Compute Shader 变体）、标准 KTX v1 容器与持久化缓存（`AstcKtxContainer` / `AstcDiskCache`）、零分配原始像素直压（`CompressRawPixelsInto`）以及 Editor 质检窗口。
 
 ---
 
@@ -31,8 +34,8 @@
 | **输入要求** | 任意 2D `Texture2D`（无需 `isReadable`）或非 MSAA `RenderTexture` | 可读 `Texture2D`（`isReadable == true`）或原始 `NativeArray<byte>` / `byte[]` |
 | **块尺寸与格式** | 全部 6 种（`4x4`–`12x12`），LDR / sRGB / Normal（`GGGR`）/ HDR（`CEM 7/11/14/15`）；全部 6 种正方形块（`4x4`、`5x5`、`6x6`、`8x8`、`10x10`、`12x12`，LDR & HDR）均配备专用微核管线与融合 Mip Atlas | 全部 6 种（`4x4`–`12x12`），24 种 `GraphicsFormat`（8/16-bit LDR、16/32-bit HDR、法线） |
 | **画质档位** | 实时 `Fast` → `Medium`（Dual-Plane + 端点重拟合）→ `Thorough`（2-Partition）；0 非法块、严格档位单调、Vulkan/GLES3 跨 API 一致 | 完整 ARM `astc-encoder v5.7.1` 档位（`Fastest` ~ `Exhaustive`） |
-| **CPU 回读与并发** | `CopyTexture` + Android GLES3 纯 GPU ASTC Scratch **全程零回读**（仅在显式请求字节数据时走非阻塞 `AsyncGPUReadback`） | 后台线程池 / Unity Job System，静态接口自动池化复用 `AstcContext` |
-| **GPU 依赖** | Compute Shader + `R32G32B32A32_UInt` UAV | 无（凡提供原生库的平台均可运行） |
+| **CPU 回读与并发** | `CopyTexture`（原生）、Android GLES3 纯 GPU ASTC Scratch 或双绑 PBO `compressedTexSubImage2D/3D`（WebGL 2.0）**全程零回读**；WebGPU 或请求字节数据时走非阻塞 `AsyncGPUReadback` / `fenceSync` | 原生平台走后台线程池 / Unity Job System；WebGL/WebGPU 单线程按 Mip 帧间让出（`Task.Yield`），自动池化复用 `AstcContext` |
+| **GPU 依赖** | Compute Shader + `R32G32B32A32_UInt` UAV（原生 / Unity 6 WebGPU），或 WebGL 2.0（`GL_RGBA32UI` FBO + PBO） | 无（支持全部原生平台及 WebAssembly SIMD128 / Scalar） |
 
 ---
 
@@ -141,7 +144,8 @@ public void UpdateAtlasTile(CommandBuffer cmd, Texture tileSrc, Texture2D astcAt
 | **macOS**（11.0+） | Universal（`arm64` NEON + `x86_64` SSE4.1 + `x86_64h` AVX2） | Metal | Editor & Standalone |
 | **Windows x64** | **AVX2** + **SSE4.1**（运行时自动分派） | D3D11 / D3D12 | 双 DLL 已内置于 `Plugins/x64/`，静态 `/MT` 运行时 |
 | **Linux x64** | SSE4.1（CI 产物 / 本地构建脚本） | Vulkan / OpenGL | 由 GitHub Actions 或 `.github/scripts/build-linux-astcenc.sh` 构建 |
-| **WebGL / 其他** | 平滑降级（`IsCpuSupported == false`） | 支持 Compute 时可用 | 无需原生库即可正常编译 |
+| **WebGL 2.0**（Unity 2022.3+） | C++ 源码插件 → Emscripten **WASM SIMD128** / Scalar（`__Internal`） | **WebGL 2.0 Fragment+PBO GPU**（`#version 300 es` Fragment + `GL_RGBA32UI` FBO + 双绑 PBO） | `4x4`–`12x12` 全 Mip 直至 `1x1` 零回读 `compressedTexSubImage2D/3D`；`fenceSync` 非阻塞字节导出；IndexedDB `AstcDiskCache`（`FS.syncfs`）；纯 WebGL2 构建 100% 剔除 Compute Shader |
+| **WebGPU**（Unity 6+） | C++ 源码插件 → Emscripten **WASM SIMD128** / Scalar（`__Internal`） | **WebGPU Compute**（WGSL + `AsyncGPUReadback`） | 非阻塞异步 Compute → `LoadRawTextureData` / `AstcRaw`；同步 `EncodeBackend.Auto` 自动无缝回退 WASM CPU；桌面浏览器可选 `FallbackToSoftwareDecompress` |
 
 ---
 
@@ -255,7 +259,11 @@ public void UpdateAtlasTile(CommandBuffer cmd, Texture tileSrc, Texture2D astcAt
 - **非托管资源释放**：`AstcRaw` 与手动创建的 `AstcContext` 请务必配合 `using` 或 `Dispose()` 释放；静态 CPU 接口已自动通过 `AstcContextPool` 复用原生上下文（如需立即回收池内存可调用 `Encoder.ReleaseCpuContextPool()`）。
 - **GPU Shader 预热**：建议在加载界面调用 `Encoder.PreloadGpu(blockSize)` 避免首帧编译卡顿，空闲时可调用 `Encoder.ReleaseGpuCache()` 释放引用。
 - **Alpha 权重开关**：透明 UI / 精灵 / 植被贴图建议传 `useAlphaWeight: true`；通道打包贴图（ORM / MRAO / Mask）请保持默认 `false`。
-- **桌面非 ASTC 显卡行为**：Windows D3D11/D3D12 等不支持硬件 ASTC 采样的显卡仍可通过 GPU 后端导出原始字节 / `.astc` / `.ktx`；在 Unity Editor 下 `CompressToTexture` 会自动走软解预览回退。
+- **桌面非 ASTC 显卡与桌面浏览器行为**：Windows/Linux 桌面独显或不支持硬件 ASTC 采样（`WEBGL_compressed_texture_astc` / `texture-compression-astc`）的桌面 WebGL 2.0 / WebGPU 浏览器，依然可通过 GPU 后端硬件加速压缩并导出原始字节 / `.astc` / `.ktx`！若希望跨端一套代码预览贴图，可在 `AstcCompressOptions` 中开启 `FallbackToSoftwareDecompress = true`，`CompressToTexture*`、`AstcCompressionQueue`、`CompressCubemap*` 与 `CompressTexture2DArray*` 会在完成 GPU/CPU 压缩后自动通过原生/WASM CPU 软解为 `RGBA8`/`sRGB` 或 `RGBA16F` 贴图。
+- **WebGL 2.0 与 Unity 6 WebGPU 最佳实践**：
+  - Web 平台优先使用异步 API（`CompressToTextureAsync`、`CompressTextureAsync`、`EncodeToKTXAsync`、`AstcCompressionQueue`）；Unity 6 WebGPU 受浏览器单线程事件循环限制禁止同步 GPU 回读，同步 `EncodeBackend.Auto` 调用会自动平滑回退至 WASM CPU。
+  - 在 Unity WebGL Player Settings 中开启 **WebAssembly 2023**（或编译参数 `-msimd128`），源码级 `Plugins/WebGL/` C++ 编码器会自动启用 `__wasm_simd128__` 128-bit 向量化加速（较标量 WASM 提速 3–4×）。
+  - 纯 WebGL 2.0 构建会由 `AstcComputeShaderStripper` 自动 100% 剥离全部 `.compute` 变体，同时 `ASTC_STRIP_*` 宏会在 IL2CPP 编译期剔除 `AstcWebGL2Shaders` 中未启用的 GLSL ES 3.00 着色器字符串。
 - **Y 轴方向约定**：双后端均按 Unity `Texture2D` 自底向上（`y = 0` 在底部）直接编码，相机渲染或 `Graphics.Blit` 得到的 `RenderTexture` 无需额外翻转。
 
 ---
