@@ -1,10 +1,13 @@
-#if UNITY_ANDROID && !UNITY_EDITOR && ASTC_GPU_ACCEPTANCE
+#if (UNITY_ANDROID || UNITY_OPENHARMONY) && !UNITY_EDITOR && ASTC_GPU_ACCEPTANCE
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Net.Http;
 using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using Aperture.Astcenc.Runtime;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
@@ -17,6 +20,36 @@ internal static partial class AstcAcceptancePlayer
     private const int WarmupCount = 5;
     private const int SampleCount = 60;
     private const int ModerateThermalStatus = 2;
+    private const int DefaultLoopbackBridgePort = 18765;
+
+    private sealed class AcceptanceThermalMonitor : IDisposable
+    {
+#if UNITY_ANDROID
+        private readonly AndroidJavaClass m_Player;
+        private readonly AndroidJavaObject m_Activity;
+        private readonly AndroidJavaObject m_Power;
+
+        public AcceptanceThermalMonitor()
+        {
+            m_Player = new AndroidJavaClass("com.unity3d.player.UnityPlayer");
+            m_Activity = m_Player.GetStatic<AndroidJavaObject>("currentActivity");
+            m_Power = m_Activity.Call<AndroidJavaObject>("getSystemService", "power");
+        }
+
+        public int GetCurrentThermalStatus() => m_Power.Call<int>("getCurrentThermalStatus");
+
+        public void Dispose()
+        {
+            m_Power?.Dispose();
+            m_Activity?.Dispose();
+            m_Player?.Dispose();
+        }
+#else
+        public int GetCurrentThermalStatus() => 0;
+
+        public void Dispose() { }
+#endif
+    }
 
     [Serializable]
     private sealed class Config
@@ -107,18 +140,36 @@ internal static partial class AstcAcceptancePlayer
     {
         string root = Application.persistentDataPath;
         string configPath = Path.Combine(root, "astc-acceptance-case.json");
-        if (!File.Exists(configPath))
-            return;
+        bool useLoopbackBridge = false;
+        string bridgeBaseUrl = null;
+        string configJson = null;
 
+        if (File.Exists(configPath))
+        {
+            configJson = File.ReadAllText(configPath);
+            File.Delete(configPath);
+        }
+        else
+        {
+            bridgeBaseUrl = ResolveLoopbackBridgeBaseUrl();
+            configJson = await TryFetchLoopbackCaseJsonAsync(bridgeBaseUrl);
+            if (string.IsNullOrEmpty(configJson))
+                return;
+            useLoopbackBridge = true;
+        }
+
+        string runId = string.Empty;
         try
         {
-            var config = JsonUtility.FromJson<Config>(File.ReadAllText(configPath));
-            File.Delete(configPath);
-            if (!Guid.TryParseExact(config.RunId, "N", out _) || config.Size < 32 || config.Size > 1024 ||
+            var config = JsonUtility.FromJson<Config>(configJson);
+            if (config == null || !Guid.TryParseExact(config.RunId, "N", out _) || config.Size < 32 || config.Size > 1024 ||
                 (config.Size & 3) != 0)
                 throw new InvalidDataException("Invalid acceptance run ID or input size.");
 
-            var input = File.ReadAllBytes(Path.Combine(root, "input.rgba"));
+            runId = config.RunId;
+            byte[] input = useLoopbackBridge
+                ? await FetchLoopbackInputBytesAsync(bridgeBaseUrl)
+                : File.ReadAllBytes(Path.Combine(root, "input.rgba"));
             int bytesPerPixel = config.Standard && config.SourceProfile == "hdr" ? 8 : 4;
             if (input.Length != bytesPerPixel * config.Size * config.Size || Hash(input) != config.InputSha256)
                 throw new InvalidDataException("Input bytes do not match the prepared case.");
@@ -127,11 +178,97 @@ internal static partial class AstcAcceptancePlayer
             Directory.CreateDirectory(output);
             var report = config.Standard ? await RunStandard(config, input, output) : Run(config, input, output);
             File.WriteAllText(Path.Combine(output, "report.json"), JsonUtility.ToJson(report, true));
+            if (useLoopbackBridge)
+                await UploadLoopbackArtifactsAsync(bridgeBaseUrl, config.RunId, output);
             Debug.Log("[ASTC_ACCEPTANCE_DONE] " + config.RunId);
         }
         catch (Exception error)
         {
+            if (useLoopbackBridge)
+                await NotifyLoopbackFailureAsync(bridgeBaseUrl, runId, error.ToString());
             Debug.LogError("[ASTC_ACCEPTANCE_FAILED] " + error);
+        }
+    }
+
+    private static string ResolveLoopbackBridgeBaseUrl()
+    {
+        int port = DefaultLoopbackBridgePort;
+        string envPort = Environment.GetEnvironmentVariable("ASTC_ACCEPTANCE_BRIDGE_PORT");
+        if (!string.IsNullOrEmpty(envPort) && int.TryParse(envPort, out int parsedEnv) && parsedEnv > 0 && parsedEnv <= 65535)
+            port = parsedEnv;
+
+        string[] args = Environment.GetCommandLineArgs();
+        for (int i = 0; i + 1 < args.Length; i++)
+        {
+            if (string.Equals(args[i], "-astc-bridge-port", StringComparison.OrdinalIgnoreCase) &&
+                int.TryParse(args[i + 1], out int parsedArg) && parsedArg > 0 && parsedArg <= 65535)
+            {
+                port = parsedArg;
+                break;
+            }
+        }
+        return $"http://127.0.0.1:{port}";
+    }
+
+    private static async Task<string> TryFetchLoopbackCaseJsonAsync(string baseUrl)
+    {
+        try
+        {
+            using var client = new HttpClient { Timeout = TimeSpan.FromMilliseconds(2500) };
+            using HttpResponseMessage response = await client.GetAsync(baseUrl + "/case.json");
+            if (!response.IsSuccessStatusCode)
+                return null;
+            return await response.Content.ReadAsStringAsync();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static async Task<byte[]> FetchLoopbackInputBytesAsync(string baseUrl)
+    {
+        using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
+        using HttpResponseMessage response = await client.GetAsync(baseUrl + "/input.rgba");
+        response.EnsureSuccessStatusCode();
+        return await response.Content.ReadAsByteArrayAsync();
+    }
+
+    private static async Task UploadLoopbackArtifactsAsync(string baseUrl, string runId, string outputDir)
+    {
+        using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(120) };
+        string[] files = Directory.GetFiles(outputDir, "*", SearchOption.TopDirectoryOnly);
+        Array.Sort(files, StringComparer.Ordinal);
+        for (int i = 0; i < files.Length; i++)
+        {
+            string filePath = files[i];
+            string fileName = Path.GetFileName(filePath);
+            byte[] payload = File.ReadAllBytes(filePath);
+            using var content = new ByteArrayContent(payload);
+            string url = $"{baseUrl}/artifact/{Uri.EscapeDataString(runId)}/{Uri.EscapeDataString(fileName)}";
+            using HttpResponseMessage response = await client.PostAsync(url, content);
+            response.EnsureSuccessStatusCode();
+        }
+
+        using var doneContent = new StringContent(runId, Encoding.UTF8, "text/plain");
+        using HttpResponseMessage doneResponse = await client.PostAsync($"{baseUrl}/done/{Uri.EscapeDataString(runId)}", doneContent);
+        doneResponse.EnsureSuccessStatusCode();
+    }
+
+    private static async Task NotifyLoopbackFailureAsync(string baseUrl, string runId, string message)
+    {
+        try
+        {
+            using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+            string target = string.IsNullOrEmpty(runId)
+                ? $"{baseUrl}/failed"
+                : $"{baseUrl}/failed/{Uri.EscapeDataString(runId)}";
+            using var content = new StringContent(message ?? string.Empty, Encoding.UTF8, "text/plain");
+            await client.PostAsync(target, content);
+        }
+        catch
+        {
+            // Ignore secondary transport failures while logging the primary acceptance exception.
         }
     }
 
@@ -186,9 +323,7 @@ internal static partial class AstcAcceptancePlayer
 
         var source = new Texture2D(config.Size, config.Size, GraphicsFormat.R8G8B8A8_UNorm, TextureCreationFlags.None);
         var sync = RenderTexture.GetTemporary(4, 4, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear);
-        using var player = new AndroidJavaClass("com.unity3d.player.UnityPlayer");
-        using var activity = player.GetStatic<AndroidJavaObject>("currentActivity");
-        using var power = activity.Call<AndroidJavaObject>("getSystemService", "power");
+        using var power = new AcceptanceThermalMonitor();
         try
         {
             source.LoadRawTextureData(input);
@@ -324,7 +459,7 @@ internal static partial class AstcAcceptancePlayer
         }
     }
 
-    private static void Measure(Texture2D source, RenderTexture sync, AndroidJavaObject power,
+    private static void Measure(Texture2D source, RenderTexture sync, AcceptanceThermalMonitor power,
         Row row, BlockSize block, CompressQuality tier, GraphicsFormat format, bool spark, string output,
         bool measureCopyPhase)
     {
@@ -356,7 +491,7 @@ internal static partial class AstcAcceptancePlayer
                 Encoder.PreloadGpu(block);
             }
 
-            int thermalStart = power.Call<int>("getCurrentThermalStatus");
+            int thermalStart = power.GetCurrentThermalStatus();
             if (measureCopyPhase)
                 row.PhaseThermalStart = thermalStart;
             else
@@ -376,7 +511,7 @@ internal static partial class AstcAcceptancePlayer
                 if (completion.hasError)
                     throw new InvalidOperationException("Destination synchronization failed.");
 
-                int thermal = power.Call<int>("getCurrentThermalStatus");
+                int thermal = power.GetCurrentThermalStatus();
                 if (measureCopyPhase)
                     row.PhaseThermalMax = Math.Max(row.PhaseThermalMax, thermal);
                 else

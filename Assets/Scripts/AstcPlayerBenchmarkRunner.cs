@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Net.Http;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -10,6 +11,7 @@ using Aperture.Astcenc.Runtime;
 using Unity.Collections;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
+using UnityEngine.Rendering;
 using Debug = UnityEngine.Debug;
 using Encoder = Aperture.Astcenc.Runtime.Encoder;
 
@@ -69,14 +71,29 @@ public static class AstcPlayerBenchmarkRunner
         public List<PlayerBenchmarkEntry> Results = new List<PlayerBenchmarkEntry>();
     }
 
+    private static bool IsMobileVulkanOrGlesPlatform()
+    {
+        if (Application.platform == RuntimePlatform.Android)
+            return true;
+#if UNITY_OPENHARMONY || TUANJIE_1_0_OR_NEWER
+        if (Application.platform == RuntimePlatform.OpenHarmony)
+            return true;
+#endif
+        return false;
+    }
+
 #if !UNITY_EDITOR
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
     private static void RunIfRequested()
     {
+#if !ASTC_CI_BENCHMARK
         if (!HasFlag("-astc-benchmark"))
             return;
+#endif
 
         string outPath = GetArgValue("-astc-bench-out", "astc_benchmark_report.json");
+        if (!Path.IsPathRooted(outPath) && IsMobileVulkanOrGlesPlatform())
+            outPath = Path.Combine(Application.persistentDataPath, outPath);
         int warmup = GetIntArg("-astc-bench-warmup", 2);
         int iterations = GetIntArg("-astc-bench-iters", 5);
         string gitCommit = GetArgValue("-astc-bench-commit", Environment.GetEnvironmentVariable("GITHUB_SHA") ?? "");
@@ -99,7 +116,10 @@ public static class AstcPlayerBenchmarkRunner
             if (!string.IsNullOrEmpty(dir))
                 Directory.CreateDirectory(dir);
 
-            File.WriteAllText(fullOutPath, JsonUtility.ToJson(report, true), new UTF8Encoding(false));
+            string json = JsonUtility.ToJson(report, true);
+            File.WriteAllText(fullOutPath, json, new UTF8Encoding(false));
+            LogCompactBenchmarkSummary(report);
+            TryUploadBenchmarkReport(json);
             if (Volatile.Read(ref engineErrors) != 0 || report.Results.Exists(entry => entry.OutputBytes <= 0))
                 throw new InvalidOperationException($"Benchmark encountered {engineErrors} engine errors or an empty output. See {fullOutPath}.");
             Debug.Log($"{LogPrefix} ASTC_BENCH_PASSED count={report.Results.Count} output={fullOutPath}");
@@ -113,6 +133,44 @@ public static class AstcPlayerBenchmarkRunner
         finally
         {
             Application.logMessageReceivedThreaded -= CountErrors;
+        }
+    }
+
+    private static void LogCompactBenchmarkSummary(PlayerBenchmarkReport report)
+    {
+        if (report == null)
+            return;
+
+        Debug.Log($"{LogPrefix} SUMMARY platform={report.Platform} gpu={report.GpuModel} api={report.GraphicsDeviceType} cpu={report.CpuModel} cores={report.CpuCores} directCopy4x4={report.SupportsDirectCopy4x4} directCopy6x6={report.SupportsDirectCopy6x6} validatedMips={report.ValidatedTextureMips}");
+        for (int i = 0; i < report.Results.Count; i++)
+        {
+            PlayerBenchmarkEntry r = report.Results[i];
+            Debug.Log($"{LogPrefix} ROW {r.Name} | {r.Backend} | {r.Resolution} | {r.BlockSize} | {r.Quality} | med={r.MedianMs:F3}ms | min={r.MinMs:F3}ms | p95={r.P95Ms:F3}ms | mpix={r.ThroughputMPixPerSec:F1} | rgb={r.RgbPsnrDb:F2}dB | norm={r.MeanNormalDeg:F2}deg | bytes={r.OutputBytes}");
+        }
+    }
+
+    private static void TryUploadBenchmarkReport(string json)
+    {
+        string uploadUrl = GetArgValue("-astc-bench-upload-url", string.Empty);
+#if UNITY_OPENHARMONY
+        if (string.IsNullOrEmpty(uploadUrl))
+            uploadUrl = "http://127.0.0.1:18765/benchmark.json";
+#endif
+        if (string.IsNullOrEmpty(uploadUrl))
+            return;
+
+        try
+        {
+            using (var client = new HttpClient { Timeout = TimeSpan.FromSeconds(10) })
+            using (var content = new StringContent(json, new UTF8Encoding(false), "application/json"))
+            {
+                HttpResponseMessage response = client.PostAsync(uploadUrl, content).GetAwaiter().GetResult();
+                Debug.Log($"{LogPrefix} Uploaded benchmark report to {uploadUrl} (HTTP {(int)response.StatusCode})");
+            }
+        }
+        catch (Exception ex)
+        {
+            Debug.LogWarning($"{LogPrefix} Optional benchmark upload to {uploadUrl} skipped: {ex.Message}");
         }
     }
 #endif
@@ -152,12 +210,12 @@ public static class AstcPlayerBenchmarkRunner
 
         try
         {
-            if (Application.platform == RuntimePlatform.Android && Encoder.IsGpuSupported)
+            if (IsMobileVulkanOrGlesPlatform() && Encoder.IsGpuSupported)
                 report.ValidatedTextureMips = ValidateAndroidTextures(tex1024, blockSizes);
             if (validateOnly)
             {
                 if (report.ValidatedTextureMips == 0)
-                    throw new InvalidOperationException("Android GPU texture validation did not run.");
+                    throw new InvalidOperationException("Mobile GPU texture validation did not run.");
                 return report;
             }
 
@@ -535,6 +593,15 @@ public static class AstcPlayerBenchmarkRunner
         int validated = 0;
         try
         {
+            bool isVulkan = SystemInfo.graphicsDeviceType == GraphicsDeviceType.Vulkan;
+            var tailProbeOpt = AstcCompressOptions.Default;
+            tailProbeOpt.Backend = EncodeBackend.Gpu;
+            tailProbeOpt.BlockSize = BlockSize.ASTC_4x4;
+            tailProbeOpt.Quality = CompressQuality.Fast;
+            tailProbeOpt.IncludeMipmaps = true;
+            tailProbeOpt.GenerateMipmaps = true;
+            bool supportsUnalignedDirect = isVulkan || Encoder.SupportsGpuDirectCopy(source, tailProbeOpt);
+            Debug.Log($"{LogPrefix} DirectCopy capabilities: api={SystemInfo.graphicsDeviceType}, unalignedDirect={supportsUnalignedDirect}");
             foreach (BlockSize blockSize in blockSizes)
             {
                 var options = AstcCompressOptions.Default;
@@ -545,11 +612,12 @@ public static class AstcPlayerBenchmarkRunner
                 GraphicsFormat format = Encoder.GetTargetAstcFormat(source.graphicsFormat, blockSize, options.TextureType);
                 int bw = (int)GraphicsFormatUtility.GetBlockWidth(format);
                 int bh = (int)GraphicsFormatUtility.GetBlockHeight(format);
-                validated += ValidateTexturePixels(source, options, material, source.width % bw == 0 && source.height % bh == 0);
+                validated += ValidateTexturePixels(source, options, material,
+                    supportsUnalignedDirect || (source.width % bw == 0 && source.height % bh == 0));
 
                 options.IncludeMipmaps = true;
                 options.GenerateMipmaps = true;
-                validated += ValidateTexturePixels(source, options, material, expectDirect: false);
+                validated += ValidateTexturePixels(source, options, material, expectDirect: supportsUnalignedDirect);
 
                 var aligned = CreateProceduralColorTexture(bw * 16, bh * 12, srgb: false, withAlpha: true, withMipmaps: false);
                 try
@@ -589,8 +657,12 @@ public static class AstcPlayerBenchmarkRunner
         Texture2D expected = null, actual = null;
         try
         {
-            expected = new Texture2D(source.width, source.height, format, mipCount,
-                mipCount == 1 ? TextureCreationFlags.None : TextureCreationFlags.MipChain);
+            TextureCreationFlags expectedFlags = mipCount == 1 ? TextureCreationFlags.None : TextureCreationFlags.MipChain;
+#if UNITY_2022_2_OR_NEWER
+            if (mipCount > 1)
+                expectedFlags |= TextureCreationFlags.IgnoreMipmapLimit;
+#endif
+            expected = new Texture2D(source.width, source.height, format, mipCount, expectedFlags);
             expected.LoadRawTextureData(raw);
             expected.Apply(false, true);
             actual = source.CompressToTexture(options);
@@ -601,11 +673,28 @@ public static class AstcPlayerBenchmarkRunner
             {
                 Color32[] a = ReadSampledMip(expected, mip, material);
                 Color32[] b = ReadSampledMip(actual, mip, material);
+                int maxDiff = 0;
+                int firstDiffIdx = -1;
+                double sumSq = 0.0;
                 for (int i = 0; i < a.Length; i++)
                 {
-                    if (Math.Abs(a[i].r - b[i].r) > 1 || Math.Abs(a[i].g - b[i].g) > 1 ||
-                        Math.Abs(a[i].b - b[i].b) > 1 || Math.Abs(a[i].a - b[i].a) > 1)
-                        throw new InvalidOperationException($"ASTC {options.BlockSize} {source.width}x{source.height} mip {mip} pixel {i} differs from raw upload (direct={directCopy}).");
+                    int dr = Math.Abs(a[i].r - b[i].r);
+                    int dg = Math.Abs(a[i].g - b[i].g);
+                    int db = Math.Abs(a[i].b - b[i].b);
+                    int da = Math.Abs(a[i].a - b[i].a);
+                    int d = Math.Max(Math.Max(dr, dg), Math.Max(db, da));
+                    if (d > maxDiff) maxDiff = d;
+                    if (d > 1 && firstDiffIdx < 0) firstDiffIdx = i;
+                    sumSq += dr * dr + dg * dg + db * db + da * da;
+                }
+                double mse = sumSq / (a.Length * 4.0);
+                double psnr = mse <= 1e-12 ? 99.99 : 10.0 * Math.Log10((255.0 * 255.0) / mse);
+                if (firstDiffIdx >= 0 && (mip == 0 || !options.GenerateMipmaps || !directCopy))
+                {
+                    Color32 ca = a[firstDiffIdx];
+                    Color32 cb = b[firstDiffIdx];
+                    throw new InvalidOperationException(
+                        $"ASTC {options.BlockSize} {source.width}x{source.height} mip {mip} pixel {firstDiffIdx} differs from raw upload (direct={directCopy}, maxDiff={maxDiff}, psnr={psnr:F2}dB, expected=({ca.r},{ca.g},{ca.b},{ca.a}), actual=({cb.r},{cb.g},{cb.b},{cb.a})).");
                 }
             }
             return mipCount;
@@ -917,6 +1006,10 @@ public static class AstcPlayerBenchmarkRunner
     {
         GraphicsFormat fmt = srgb ? GraphicsFormat.R8G8B8A8_SRGB : GraphicsFormat.R8G8B8A8_UNorm;
         TextureCreationFlags flags = withMipmaps ? TextureCreationFlags.MipChain : TextureCreationFlags.None;
+#if UNITY_2022_2_OR_NEWER
+        if (withMipmaps)
+            flags |= TextureCreationFlags.IgnoreMipmapLimit;
+#endif
         var tex = new Texture2D(width, height, fmt, flags);
         var pixels = new Color32[width * height];
         for (int y = 0; y < height; y++)

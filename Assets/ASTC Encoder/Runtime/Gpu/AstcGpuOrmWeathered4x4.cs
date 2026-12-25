@@ -74,7 +74,7 @@ namespace Aperture.Astcenc.Runtime
         {
 #if UNITY_2022_3_OR_NEWER
             var api = SystemInfo.graphicsDeviceType;
-            if (Application.platform != RuntimePlatform.Android || !(source is Texture2D) ||
+            if (!AstcPlatform.IsMobileVulkanOrGlesPlatform || !(source is Texture2D) ||
                 source.graphicsFormat != GraphicsFormat.R8G8B8A8_UNorm || type != TextureType.Default ||
                 alphaWeight || tier > 2u || block != AstcEnumValues.Block4x4 ||
                 source.width < 32 || source.height < 32 || ((source.width | source.height) & 3) != 0 ||

@@ -43,7 +43,7 @@ namespace Aperture.Astcenc.Runtime
         {
             get
             {
-                if (s_Unavailable || Application.platform != RuntimePlatform.Android || IntPtr.Size != 8 ||
+                if (s_Unavailable || !AstcPlatform.IsMobileVulkanOrGlesPlatform || IntPtr.Size != 8 ||
                     SystemInfo.graphicsDeviceType != GraphicsDeviceType.OpenGLES3)
                     return false;
                 try { return AstcGlesMipTailCallbacks(out s_CopyCallback, out s_PollCallback); }

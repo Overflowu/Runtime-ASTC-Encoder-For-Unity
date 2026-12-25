@@ -59,7 +59,7 @@ namespace Aperture.Astcenc.Runtime
             CompressQuality quality, bool alphaWeight)
         {
             return type == TextureType.Default && !alphaWeight && MapQualityTier(quality) == 2u &&
-                Application.platform == RuntimePlatform.Android &&
+                AstcPlatform.IsMobileVulkanOrGlesPlatform &&
                 (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Vulkan ||
                  SystemInfo.graphicsDeviceType == GraphicsDeviceType.OpenGLES3) &&
                 block == AstcEnumValues.Block4x4 && source.graphicsFormat == GraphicsFormat.R16G16B16A16_SFloat;
@@ -92,7 +92,7 @@ namespace Aperture.Astcenc.Runtime
         private static HdrArguments RentOwnedHdrArguments(Texture source, BlockSize block, uint tier)
         {
 #if UNITY_2022_3_OR_NEWER
-            if (Application.platform != RuntimePlatform.Android || !(source is Texture2D) ||
+            if (!AstcPlatform.IsMobileVulkanOrGlesPlatform || !(source is Texture2D) ||
                 (SystemInfo.graphicsDeviceType != GraphicsDeviceType.OpenGLES3 && !SystemInfo.supportsGraphicsFence) ||
                 !SystemInfo.supportsIndirectArgumentsBuffer)
                 return null;

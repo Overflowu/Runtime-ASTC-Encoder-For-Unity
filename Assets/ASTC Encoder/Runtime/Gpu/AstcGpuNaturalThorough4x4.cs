@@ -30,7 +30,7 @@ namespace Aperture.Astcenc.Runtime
                 return false;
 #endif
             if (tier != 2u || width != 1024 || height != 1024 ||
-                Application.platform != RuntimePlatform.Android ||
+                !AstcPlatform.IsMobileVulkanOrGlesPlatform ||
                 (SystemInfo.graphicsDeviceType != GraphicsDeviceType.Vulkan &&
                  SystemInfo.graphicsDeviceType != GraphicsDeviceType.OpenGLES3) ||
                 !SystemInfo.supportsIndirectArgumentsBuffer)

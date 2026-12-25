@@ -20,7 +20,7 @@ namespace Aperture.Astcenc.Runtime
         private static bool SupportsOrmFour(GraphicsFormat format, TextureType type, bool alphaWeight,
             BlockSize block, uint tier, int width, int height)
         {
-            if (Application.platform != RuntimePlatform.Android ||
+            if (!AstcPlatform.IsMobileVulkanOrGlesPlatform ||
                 (SystemInfo.graphicsDeviceType != GraphicsDeviceType.Vulkan &&
                  SystemInfo.graphicsDeviceType != GraphicsDeviceType.OpenGLES3) ||
                 block != AstcEnumValues.Block4x4 || (tier != 1u && tier != 2u) ||

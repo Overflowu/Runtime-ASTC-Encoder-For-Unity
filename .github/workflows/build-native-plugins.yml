@@ -15,6 +15,9 @@ on:
       - 'ThirdParty/astc-encoder'
       - 'Assets/ASTC Encoder/Plugins/WebGL/**'
       - '.github/scripts/sync-webgl-cpu-plugin.py'
+      - 'Native/Android/**'
+      - 'Native/OpenHarmony/**'
+      - '.github/scripts/build-openharmony-plugins.sh'
       - '.github/workflows/build-native-plugins.yml'
 
 permissions:
@@ -372,6 +375,72 @@ jobs:
             Assets/ASTC Encoder/Plugins/WebGL/AstcCpuWebGL.cpp.meta
           if-no-files-found: error
 
+  build-openharmony:
+    name: OpenHarmony (${{ matrix.abi }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a
+            cpu_so: libastcenc-neon-shared.so
+          - abi: x86_64
+            cpu_so: libastcenc-sse4.1-shared.so
+    steps:
+      - name: Checkout repository and astc-encoder submodule
+        uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - name: Checkout Unity Native Rendering Plugin headers
+        uses: actions/checkout@v7
+        with:
+          repository: Unity-Technologies/NativeRenderingPlugin
+          path: unity-plugin-headers
+          sparse-checkout: PluginSource/source/Unity
+          sparse-checkout-cone-mode: false
+
+      - name: Setup OpenHarmony Native SDK (API 12 / 5.0.0)
+        id: setup-ohos
+        uses: openharmony-rs/setup-ohos-sdk@v1
+        with:
+          version: '5.0.0'
+          components: 'native'
+          cache: true
+          mirror: true
+
+      - name: Build OpenHarmony CPU & GPU native plugins (${{ matrix.abi }})
+        run: |
+          chmod +x .github/scripts/build-openharmony-plugins.sh
+          ./.github/scripts/build-openharmony-plugins.sh \
+            --sdk-native "${{ steps.setup-ohos.outputs.ohos_sdk_native }}" \
+            --unity-headers "${PWD}/unity-plugin-headers/PluginSource/source/Unity" \
+            --abi "${{ matrix.abi }}" \
+            --output-dir "${PWD}/build-openharmony-out"
+
+      - name: Inspect OpenHarmony ELF headers and exported symbols
+        run: |
+          LLVM_BIN="${{ steps.setup-ohos.outputs.ohos_sdk_native }}/llvm/bin"
+          OUT_DIR="${PWD}/build-openharmony-out/${{ matrix.abi }}"
+          for so in "${{ matrix.cpu_so }}" libastc-gles-mip-tail.so libastc-gpu-timestamp.so; do
+            SO_PATH="${OUT_DIR}/${so}"
+            test -f "${SO_PATH}"
+            ls -lh "${SO_PATH}"
+            file "${SO_PATH}"
+            "${LLVM_BIN}/llvm-readelf" -l "${SO_PATH}" | grep LOAD
+            "${LLVM_BIN}/llvm-readelf" -d "${SO_PATH}" | grep NEEDED || true
+          done
+          "${LLVM_BIN}/llvm-nm" -D --defined-only "${OUT_DIR}/${{ matrix.cpu_so }}" | grep "astcenc_config_init"
+          "${LLVM_BIN}/llvm-nm" -D --defined-only "${OUT_DIR}/libastc-gles-mip-tail.so" | grep "AstcGlesMipTailCreateGeneral"
+          "${LLVM_BIN}/llvm-nm" -D --defined-only "${OUT_DIR}/libastc-gpu-timestamp.so" | grep "AstcGpuTimestampGetCallback"
+
+      - name: Upload OpenHarmony ${{ matrix.abi }} artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: plugin-openharmony-${{ matrix.abi }}
+          path: build-openharmony-out/${{ matrix.abi }}/*.so
+          if-no-files-found: error
+
   package-plugins:
     name: Package Unity Native Plugins
     runs-on: ubuntu-latest
@@ -383,6 +452,7 @@ jobs:
       - build-ios-arm64
       - build-android
       - test-webgl-wasm
+      - build-openharmony
     permissions:
       contents: write
     steps:
@@ -406,7 +476,9 @@ jobs:
             dist/Plugins/iOS \
             dist/Plugins/Android/arm64-v8a \
             dist/Plugins/Android/armeabi-v7a \
-            dist/Plugins/WebGL
+            dist/Plugins/WebGL \
+            dist/Plugins/OpenHarmony/arm64-v8a \
+            dist/Plugins/OpenHarmony/x86_64
 
           cp staging/plugin-windows-x64/astcenc-sse4.1-shared.dll dist/Plugins/x64/
           cp staging/plugin-windows-x64-avx2/astcenc-avx2-shared.dll dist/Plugins/x64/
@@ -419,6 +491,8 @@ jobs:
           cp staging/plugin-android-armeabi-v7a/libastcenc-none-shared.so dist/Plugins/Android/armeabi-v7a/
           cp staging/plugin-webgl-cpu/AstcCpuWebGL.cpp dist/Plugins/WebGL/
           cp staging/plugin-webgl-cpu/AstcCpuWebGL.cpp.meta dist/Plugins/WebGL/
+          cp staging/plugin-openharmony-arm64-v8a/*.so dist/Plugins/OpenHarmony/arm64-v8a/
+          cp staging/plugin-openharmony-x86_64/*.so dist/Plugins/OpenHarmony/x86_64/
 
           VERSION=$(sed -n 's/^project(astcencoder VERSION \([^)]*\)).*/\1/p' ThirdParty/astc-encoder/CMakeLists.txt)
           VERSION="${VERSION:-unknown}"
@@ -436,11 +510,13 @@ jobs:
       - name: Commit updated plugins to branch (optional)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.commit_binaries }}
         run: |
-          mkdir -p "Assets/ASTC Encoder/Plugins/Linux/x86_64"
+          mkdir -p "Assets/ASTC Encoder/Plugins/Linux/x86_64" \
+            "Assets/ASTC Encoder/Plugins/OpenHarmony/arm64-v8a" \
+            "Assets/ASTC Encoder/Plugins/OpenHarmony/x86_64"
           cp dist/Plugins/x64/astcenc-sse4.1-shared.dll "Assets/ASTC Encoder/Plugins/x64/"
           cp dist/Plugins/x64/astcenc-avx2-shared.dll "Assets/ASTC Encoder/Plugins/x64/"
           cp dist/Plugins/Linux/x86_64/libastcenc-sse4.1-shared.so "Assets/ASTC Encoder/Plugins/Linux/x86_64/"
-          chmod +x .github/scripts/build-linux-astcenc.sh
+          chmod +x .github/scripts/build-linux-astcenc.sh .github/scripts/build-openharmony-plugins.sh .github/scripts/verify-native-plugins.sh
           ./.github/scripts/build-linux-astcenc.sh --meta-only
           cp dist/Plugins/Mac/libastcenc-shared.dylib "Assets/ASTC Encoder/Plugins/Mac/"
           cp dist/Plugins/iOS/libastcenc-neon-static.a "Assets/ASTC Encoder/Plugins/iOS/"
@@ -450,6 +526,10 @@ jobs:
           python3 .github/scripts/sync-webgl-cpu-plugin.py --check
           cmp -s dist/Plugins/WebGL/AstcCpuWebGL.cpp "Assets/ASTC Encoder/Plugins/WebGL/AstcCpuWebGL.cpp"
           cmp -s dist/Plugins/WebGL/AstcCpuWebGL.cpp.meta "Assets/ASTC Encoder/Plugins/WebGL/AstcCpuWebGL.cpp.meta"
+          cp dist/Plugins/OpenHarmony/arm64-v8a/*.so "Assets/ASTC Encoder/Plugins/OpenHarmony/arm64-v8a/"
+          cp dist/Plugins/OpenHarmony/x86_64/*.so "Assets/ASTC Encoder/Plugins/OpenHarmony/x86_64/"
+          ./.github/scripts/build-openharmony-plugins.sh --meta-only
+          ./.github/scripts/verify-native-plugins.sh --require-openharmony
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

@@ -92,6 +92,7 @@ PluginImporter:
         Exclude Editor: 0
         Exclude Linux64: 0
         Exclude OSXUniversal: 1
+        Exclude OpenHarmony: 1
         Exclude Win: 1
         Exclude Win64: 1
         Exclude iOS: 1

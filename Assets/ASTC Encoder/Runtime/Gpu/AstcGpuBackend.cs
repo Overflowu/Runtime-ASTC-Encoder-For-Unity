@@ -390,8 +390,8 @@ namespace Aperture.Astcenc.Runtime
             return true;
         }
 
-        // Android's region copy checks the rounded ASTC block extent against the logical mip size.
-        private static bool RequiresAlignedDirectCopy => Application.platform == RuntimePlatform.Android;
+        // Mobile Vulkan/GLES region copies check the rounded ASTC block extent against the logical mip size.
+        private static bool RequiresAlignedDirectCopy => AstcPlatform.IsMobileVulkanOrGlesPlatform;
 
         // Vulkan's whole-subresource copy accepts non-block-aligned extents for all ASTC mip dimensions.
         private static bool CanCopyAndroidMipTail(int width, int height, BlockSize blockSize) =>
@@ -614,10 +614,10 @@ namespace Aperture.Astcenc.Runtime
                     }
 
                     s_SpecializedFourShaders[variant] = shader;
-                    s_SpecializedFourKernels[variant, 0] = AstcStripConfig.IsFastQualityEnabled ? shader.FindKernel("EncodeFast") : -1;
-                    s_SpecializedFourKernels[variant, 1] = AstcStripConfig.IsMediumQualityEnabled ? shader.FindKernel("EncodeMed") : -1;
-                    s_SpecializedFourKernels[variant, 2] = AstcStripConfig.IsFullQualityEnabled ? shader.FindKernel("EncodeFull") : -1;
-                    if (useNormalFour && Application.platform == RuntimePlatform.Android &&
+                    s_SpecializedFourKernels[variant, 0] = AstcStripConfig.IsFastQualityEnabled ? FindSupportedHdrKernel(shader, "EncodeFast") : -1;
+                    s_SpecializedFourKernels[variant, 1] = AstcStripConfig.IsMediumQualityEnabled ? FindSupportedHdrKernel(shader, "EncodeMed") : -1;
+                    s_SpecializedFourKernels[variant, 2] = AstcStripConfig.IsFullQualityEnabled ? FindSupportedHdrKernel(shader, "EncodeFull") : -1;
+                    if (useNormalFour && AstcPlatform.IsMobileVulkanOrGlesPlatform &&
                         (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Vulkan ||
                          SystemInfo.graphicsDeviceType == GraphicsDeviceType.OpenGLES3))
                     {
@@ -657,7 +657,7 @@ namespace Aperture.Astcenc.Runtime
                         s_VulkanSrgbFastFourKernel = FindSupportedHdrKernel(shader, "EncodeFastSrgb");
                     }
                     if (!useNormalFour && AstcStripConfig.IsFastQualityEnabled &&
-                        Application.platform == RuntimePlatform.Android &&
+                        AstcPlatform.IsMobileVulkanOrGlesPlatform &&
                         (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Vulkan ||
                          SystemInfo.graphicsDeviceType == GraphicsDeviceType.OpenGLES3))
                     {
@@ -672,7 +672,9 @@ namespace Aperture.Astcenc.Runtime
                     if (specializedFast >= 0)
                         kernel = specializedFast;
                 }
-                return kernel >= 0;
+                if (kernel >= 0)
+                    return true;
+                shader = null;
             }
 
             ComputeShader[] shaders = isHdr ? s_HdrShaders : s_LdrShaders;
@@ -712,10 +714,19 @@ namespace Aperture.Astcenc.Runtime
         private static readonly int[] s_LdrFastLargeKernels = { -1, -1, -1, -1, -1, -1 };
         private static readonly bool[] s_LdrFastLargeAttempted = new bool[6];
 
+        private static bool IsMaleoonVulkan =>
+            SystemInfo.graphicsDeviceType == GraphicsDeviceType.Vulkan &&
+            SystemInfo.graphicsDeviceName != null &&
+            SystemInfo.graphicsDeviceName.IndexOf("Maleoon", StringComparison.OrdinalIgnoreCase) >= 0;
+
         private static bool TryGetLdrFastLarge(int slot, out ComputeShader shader, out int kernel)
         {
             shader = null;
             kernel = -1;
+            // Huawei Maleoon Vulkan driver triggers a GPU queue reset (device lost) when executing
+            // AstcGpuEncoder_Trial12packed; fall back to the universal AstcGpuEncoder_12x12 Fast kernel.
+            if (slot == 5 && IsMaleoonVulkan)
+                return false;
             if (!s_LdrFastLargeAttempted[slot])
             {
                 s_LdrFastLargeAttempted[slot] = true;
@@ -730,10 +741,11 @@ namespace Aperture.Astcenc.Runtime
                     default: return false;
                 }
                 var loaded = Resources.Load<ComputeShader>(resource);
-                if (loaded != null && loaded.HasKernel(entry))
+                int found = FindSupportedHdrKernel(loaded, entry);
+                if (found >= 0)
                 {
                     s_LdrFastLarge[slot] = loaded;
-                    s_LdrFastLargeKernels[slot] = loaded.FindKernel(entry);
+                    s_LdrFastLargeKernels[slot] = found;
                 }
             }
             shader = s_LdrFastLarge[slot];
@@ -935,7 +947,7 @@ namespace Aperture.Astcenc.Runtime
                         shader.SetTexture(kernel, s_PropDestTex, rt);
                         shader.Dispatch(kernel, 1, 1, 1);
                         if (!isHdr && blockSize == AstcEnumValues.Block4x4 && TryGetEncoderShader(slot, false, tier,
-                                out var ldrFour, out int ldrKernel, useLdrFour: true))
+                                out var ldrFour, out int ldrKernel, useLdrFour: true) && ldrFour != shader)
                         {
                             SetCommonUniforms(ldrFour, 4, 4, 0, 1, 1, mode, false, false, tier);
                             ldrFour.SetTexture(ldrKernel, s_PropSourceTex, dummySrc);
@@ -943,7 +955,7 @@ namespace Aperture.Astcenc.Runtime
                             ldrFour.Dispatch(ldrKernel, 1, 1, 1);
                         }
                         if (!isHdr && blockSize == AstcEnumValues.Block4x4 && TryGetEncoderShader(slot, false, tier,
-                                out var normalFour, out int normalKernel, useNormalFour: true))
+                                out var normalFour, out int normalKernel, useNormalFour: true) && normalFour != shader)
                         {
                             SetCommonUniforms(normalFour, 4, 4, 0, 1, 1, k_ModeLdrNormal, false, false, tier);
                             normalFour.SetTexture(normalKernel, s_PropSourceTex, dummySrc);
@@ -1040,7 +1052,7 @@ namespace Aperture.Astcenc.Runtime
 
             s_MipKernelColor = s_MipShader.FindKernel("DownsampleColor");
             s_MipKernelNormal = s_MipShader.FindKernel("DownsampleNormal");
-            if (Application.platform == RuntimePlatform.Android &&
+            if (AstcPlatform.IsMobileVulkanOrGlesPlatform &&
                 (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Vulkan ||
                  SystemInfo.graphicsDeviceType == GraphicsDeviceType.OpenGLES3))
                 s_MipKernelNormal2x2 = FindSupportedHdrKernel(s_MipShader, "DownsampleNormal2x2");
@@ -1658,6 +1670,12 @@ namespace Aperture.Astcenc.Runtime
                             blockCountX, blockCountY, blockSize, qualityTier, mode, useAlphaWeight) ||
                             TryDispatchSixLdr(encodeSrc, encodeSrcMip, blockRT, mipW, mipH,
                             blockCountX, blockCountY, blockSize, qualityTier, mode, encodeIsSRGB, useAlphaWeight) ||
+                            TryDispatchSixHdr(encodeSrc, encodeSrcMip, blockRT, mipW, mipH,
+                            blockCountX, blockCountY, blockSize, qualityTier, mode, useAlphaWeight) ||
+                            TryDispatchEightLdr(encodeSrc, encodeSrcMip, blockRT, mipW, mipH,
+                            blockCountX, blockCountY, blockSize, qualityTier, mode, encodeIsSRGB, useAlphaWeight) ||
+                            TryDispatchEightHdr(encodeSrc, encodeSrcMip, blockRT, mipW, mipH,
+                            blockCountX, blockCountY, blockSize, qualityTier, mode, useAlphaWeight) ||
                             TryDispatchTenLdr(encodeSrc, encodeSrcMip, blockRT, mipW, mipH,
                             blockCountX, blockCountY, blockSize, qualityTier, mode, encodeIsSRGB, useAlphaWeight) ||
                             TryDispatchTenHdr(encodeSrc, encodeSrcMip, blockRT, mipW, mipH,
@@ -2390,7 +2408,12 @@ namespace Aperture.Astcenc.Runtime
             TextureCreationFlags flags = TextureCreationFlags.None;
 #endif
             if (mipCount > 1)
+            {
                 flags |= TextureCreationFlags.MipChain;
+#if UNITY_2022_2_OR_NEWER
+                flags |= TextureCreationFlags.IgnoreMipmapLimit;
+#endif
+            }
 
             int depth = source.depth;
             var dst = new Texture2DArray(source.width, source.height, depth, astcFormat, flags, mipCount);
@@ -3033,7 +3056,12 @@ namespace Aperture.Astcenc.Runtime
                 TextureCreationFlags flags = TextureCreationFlags.None;
 #endif
                 if (mipCount > 1)
+                {
                     flags |= TextureCreationFlags.MipChain;
+#if UNITY_2022_2_OR_NEWER
+                    flags |= TextureCreationFlags.IgnoreMipmapLimit;
+#endif
+                }
 
                 var dst = new Texture2D(source.width, source.height, astcFormat, mipCount, flags);
                 var cmd = new CommandBuffer { name = "AstcGpuCompressToTexture" };
@@ -3090,6 +3118,10 @@ namespace Aperture.Astcenc.Runtime
                 return null;
 
             TextureCreationFlags fallbackFlags = mipCount > 1 ? TextureCreationFlags.MipChain : TextureCreationFlags.None;
+#if UNITY_2022_2_OR_NEWER
+            if (mipCount > 1)
+                fallbackFlags |= TextureCreationFlags.IgnoreMipmapLimit;
+#endif
             var fallbackTex = new Texture2D(source.width, source.height, astcFormat, mipCount, fallbackFlags);
             try
             {
@@ -3164,6 +3196,10 @@ namespace Aperture.Astcenc.Runtime
             cancellationToken.ThrowIfCancellationRequested();
 
             TextureCreationFlags flags = mipCount > 1 ? TextureCreationFlags.MipChain : TextureCreationFlags.None;
+#if UNITY_2022_2_OR_NEWER
+            if (mipCount > 1)
+                flags |= TextureCreationFlags.IgnoreMipmapLimit;
+#endif
             var result = new Texture2D(width, height, astcFormat, mipCount, flags);
             try
             {
@@ -3263,6 +3299,14 @@ namespace Aperture.Astcenc.Runtime
                         bool dedicatedFive = TryDispatchFiveLdr(inputTexture, mip, rt, mipW, mipH,
                             blockW, blockH, blockSize, qualityTier, mode, isSRGB, useAlphaWeight) ||
                             TryDispatchFiveHdr(inputTexture, mip, rt, mipW, mipH,
+                            blockW, blockH, blockSize, qualityTier, mode, useAlphaWeight) ||
+                            TryDispatchSixLdr(inputTexture, mip, rt, mipW, mipH,
+                            blockW, blockH, blockSize, qualityTier, mode, isSRGB, useAlphaWeight) ||
+                            TryDispatchSixHdr(inputTexture, mip, rt, mipW, mipH,
+                            blockW, blockH, blockSize, qualityTier, mode, useAlphaWeight) ||
+                            TryDispatchEightLdr(inputTexture, mip, rt, mipW, mipH,
+                            blockW, blockH, blockSize, qualityTier, mode, isSRGB, useAlphaWeight) ||
+                            TryDispatchEightHdr(inputTexture, mip, rt, mipW, mipH,
                             blockW, blockH, blockSize, qualityTier, mode, useAlphaWeight) ||
                             TryDispatchTenLdr(inputTexture, mip, rt, mipW, mipH,
                             blockW, blockH, blockSize, qualityTier, mode, isSRGB, useAlphaWeight) ||

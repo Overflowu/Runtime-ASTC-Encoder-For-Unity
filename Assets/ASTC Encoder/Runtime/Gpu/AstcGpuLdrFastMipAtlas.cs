@@ -45,7 +45,7 @@ namespace Aperture.Astcenc.Runtime
             AstcGlesMipTailTransfer tail)
         {
             var api = SystemInfo.graphicsDeviceType;
-            if (Application.platform != RuntimePlatform.Android ||
+            if (!AstcPlatform.IsMobileVulkanOrGlesPlatform ||
                 (api != GraphicsDeviceType.Vulkan && api != GraphicsDeviceType.OpenGLES3) ||
                 source is not Texture2D || source.width != 1024 || source.height != 1024 || mipCount != 11 ||
                 block != AstcEnumValues.Block4x4 || type != TextureType.Default || alphaWeight ||

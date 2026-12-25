@@ -2,6 +2,15 @@
 
 All notable changes to `com.aperture.astcenc` (Runtime ASTC Encoder for Unity) are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **OpenHarmony / HarmonyOS NEXT Platform Support (Tuanjie 1.x / API 12+)**:
+  - **Native CPU & GPU Helper Cross-Compilation Pipeline**: Added `Native/OpenHarmony/CMakeLists.txt`, `Native/OpenHarmony/Build-OpenHarmonyPlugins.ps1`, `.github/scripts/build-openharmony-plugins.sh`, and a `build-openharmony` matrix job (`arm64-v8a` NEON + `x86_64` SSE4.1) in `build-native-plugins.yml` using OpenHarmony NDK (`ohos.toolchain.cmake`, musl libc, `OHOS_STL=c++_static`, 16 KB page alignment) to build `libastcenc-neon-shared.so`, `libastcenc-sse4.1-shared.so`, `libastc-gles-mip-tail.so`, and `libastc-gpu-timestamp.so`, along with deterministic `PluginImporter` `.meta` generation and `verify-native-plugins.sh` ELF/musl checks.
+  - **Architecture-Aware CPU P/Invoke Dispatch**: Added `#elif UNITY_OPENHARMONY && !UNITY_EDITOR` branch in `astcenc_api.cs` dispatching via `RuntimeInformation.ProcessArchitecture` (`Arm64` → `libastcenc-neon-shared`, `X64` → `libastcenc-sse4.1-shared`, fallback → `libastcenc-none-shared`).
+  - **Cross-Engine Platform Gating (`AstcPlatform`) & Maleoon 910 Vulkan Compatibility (`AstcOpenHarmonyShaderCompat`)**: Unified mobile Vulkan/OpenGLES3 runtime checks across Android and OpenHarmony behind `UNITY_OPENHARMONY || TUANJIE_1_0_OR_NEWER` guards (zero compile regression on international Unity `2022.3.61f1`), added automatic OpenHarmony Vulkan DXC-to-FXC/HLSLcc compatibility eliminating Maleoon 910 `SPV_GOOGLE_user_type` rejections, added `TryDispatchSixHdr`/`TryDispatchEightLdr`/`TryDispatchEightHdr` parity, `IgnoreMipmapLimit`, and Maleoon `Trial12packed` fallback, verified on **HUAWEI Mate X5 (Kirin 9000S / Maleoon 910, HarmonyOS 6.1)**.
+  - **Editor Build, Stripping & `hdc` Verification Tooling**: Extended `AstcComputeShaderStripper`, `CIBuildScript` (`.hap` build, DevEco project export, `-ohosArch`, custom signing parameters), `AstcPlayerBenchmarkRunner`, and GPU acceptance players (abstracted thermal monitoring + `hdc rport` loopback HTTP data bridge for unrooted commercial HarmonyOS NEXT devices), plus added `run-openharmony-e2e.ps1`, `build-openharmony-acceptance.ps1`, and `run-openharmony-standard.ps1`.
+
 ## [2.4.0] - 2026-12-25
 
 ### Added

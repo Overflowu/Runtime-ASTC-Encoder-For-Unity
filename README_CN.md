@@ -17,8 +17,8 @@
 | :--- | :--- |
 | **运行时显存节省** | 较 RGBA8 节省 **75.0%–97.2%** · 较 RGBA16F 节省 **87.5%–98.6%**（`4×4`–`12×12`） |
 | **`1024×1024` 实时 GPU 编码** | Vulkan **`0.49–1.19 ms`**（`883–2,130 MP/s`） · GLES3 **`0.72–1.48 ms`**（`709–1,458 MP/s`）（`Fast`） |
-| **全程零 CPU 回读交付** | 原生 `CopyTexture`、Android GLES3 纯 GPU ASTC Scratch（`0.08–0.20 ms`）与 WebGL 2.0 双绑 PBO |
-| **全平台覆盖** | **iOS · Android · macOS · Windows x64 · Linux x64 · WebGL 2.0 · Unity 6 WebGPU** |
+| **全程零 CPU 回读交付** | 原生 `CopyTexture`、Android/OpenHarmony GLES3 纯 GPU ASTC Scratch（`0.08–0.20 ms`）与 WebGL 2.0 双绑 PBO |
+| **全平台覆盖** | **iOS · Android · OpenHarmony · macOS · Windows x64 · Linux x64 · WebGL 2.0 · Unity 6 WebGPU** |
 
 [架构与路由](#架构与后端路由) · [安装](#安装) · [快速上手](#快速上手) · [块尺寸选型](#块尺寸与质量档位选型) · [支持平台](#平台支持矩阵) · [真机基准](#真机性能基准测试) · [裁剪与包体](#包体优化与-shader-裁剪) · [进阶文档](#进阶文档)
 
@@ -28,7 +28,7 @@
 
 - **全 6 种正方形 ASTC 块尺寸（`4×4`–`12×12`），全面覆盖 LDR 与 HDR**：支持 sRGB、Linear、切线空间法线（`GGGR`）、Alpha 加权透明贴图、ORM/PBR 与 HDR（`CEM 7/11/14/15`），兼容 `Texture2D`、`RenderTexture`、`Cubemap`、`Texture2DArray` 及原始像素缓冲。
 - **跨移动端、桌面端与 WebGL 2.0 的 GPU 零回读管线**：
-  - **移动端与桌面端**：单条 `CommandBuffer` 完成 GPU Mipmap 生成 + ASTC 编码 + 硬件纹理直拷，全面支持非整除分辨率及 Android Vulkan / OpenGLES3 完整 11 级 Mip 链（GLES3 两步 `glCopyImageSubData` ASTC Scratch 拷贝）。
+  - **移动端与桌面端（含 Android & OpenHarmony Vulkan / GLES3）**：单条 `CommandBuffer` 完成 GPU Mipmap 生成 + ASTC 编码 + 硬件纹理直拷，全面支持非整除分辨率、Android / OpenHarmony Vulkan & OpenGLES3 完整 11 级 Mip 链（GLES3 两步 `glCopyImageSubData` ASTC Scratch 拷贝）及自动 Maleoon Vulkan SPIR-V 兼容钩子（`AstcOpenHarmonyShaderCompat`）。
   - **WebGL 2.0（100% MIT，无需 Compute Shader）**：通过自动转译的 `#version 300 es` 全屏三角形片元着色器 → `GL_RGBA32UI` FBO → 双绑 `PIXEL_PACK_BUFFER` / `PIXEL_UNPACK_BUFFER` → `compressedTexSubImage2D/3D` 零回读直出，并支持 `fenceSync` 非阻塞字节导出。
   - **Unity 6 WebGPU 与 Emscripten WASM SIMD128**：WGSL 兼容加固的异步 Compute + `AsyncGPUReadback` 管线，配合免 ABI 冲突的源码级 Emscripten C++ CPU 插件（`-msimd128` 128-bit 向量化 + 标量回退），以及无硬件 ASTC 桌面浏览器的 `FallbackToSoftwareDecompress` 自动软解预览开关。
 - **开箱即用的生产配套**：帧预算优先级调度队列（`AstcCompressionQueue`）与流式分块编码（`GpuStripHeight`）、标准 KTX v1 容器（`AstcKtxContainer`）、磁盘 / IndexedDB 原子缓存（`AstcDiskCache`）、零分配原始像素直压（`CompressRawPixelsInto`）、统一构建期裁剪（`ASTC_STRIP_*`）及 Editor 质检窗口。
@@ -66,7 +66,7 @@ flowchart LR
 | **输入要求** | 任意 2D `Texture2D`（无需 `isReadable`）或非 MSAA `RenderTexture` | 可读 `Texture2D`（`isReadable == true`）或 `NativeArray<byte>` / `byte[]` |
 | **块尺寸与格式** | 全部 6 种（`4×4`–`12×12`），LDR / sRGB / Normal（`GGGR`）/ HDR（`CEM 7/11/14/15`）；全 6 种正方形块均配备专用微核管线与融合 Mip Atlas | 全部 6 种（`4×4`–`12×12`），24 种 `GraphicsFormat`（8/16-bit LDR、16/32-bit HDR、法线） |
 | **画质档位** | `Fast` → `Medium`（Dual-Plane + 端点重拟合）→ `Thorough`（2-Partition）；0 非法块、严格单调 | 完整 ARM `astc-encoder v5.7.1` 档位（`Fastest` ~ `Exhaustive`） |
-| **回读与并发** | 原生、Android GLES3 Scratch 与 WebGL 2.0 PBO **全程零回读**；WebGPU 或导出字节流走非阻塞 `AsyncGPUReadback` / `fenceSync` | 原生走后台线程池 / Unity Job System；Web 端单线程 `Task.Yield` 帧间让出 |
+| **回读与并发** | 原生、Android/OpenHarmony GLES3 Scratch 与 WebGL 2.0 PBO **全程零回读**；WebGPU 或导出字节流走非阻塞 `AsyncGPUReadback` / `fenceSync` | 原生走后台线程池 / Unity Job System；Web 端单线程 `Task.Yield` 帧间让出 |
 
 ---
 
@@ -136,7 +136,7 @@ using UnityEngine.Rendering;
 public Texture2D CompressRenderTextureWithMips(RenderTexture rt)
 {
     // 单条 CommandBuffer 完成 GPU Mipmap 生成 + 全级 ASTC 编码，全程零 CPU 回读
-    // （覆盖 Android Vulkan、OpenGLES3 纯 GPU ASTC Scratch 及 WebGL 2.0 双绑 PBO）。
+    // （覆盖 Android & OpenHarmony Vulkan、OpenGLES3 纯 GPU ASTC Scratch 及 WebGL 2.0 双绑 PBO）。
     var options = AstcCompressOptions.Default;
     options.BlockSize = BlockSize.ASTC_6x6;
     options.Quality = CompressQuality.Fast;
@@ -221,6 +221,7 @@ public async Task<Texture2D> LoadOrCompressUgcAsync(string assetId, System.Func<
 | :--- | :--- | :--- | :--- |
 | **iOS**（12.0+） | ARM64 NEON 静态库（`__Internal`） | Metal Compute | 内置 `libastcenc-neon-static.a`；CI 同步产出真机+模拟器 `astcenc.xcframework` |
 | **Android**（API 21+） | `arm64-v8a`（NEON）与 `armeabi-v7a`（NONE） | Vulkan / GLES 3.1+ Compute | `c++_static`、16 KB 页对齐、32/64 位自动分派；`4×4`–`12×12` 全块尺寸零回读直拷（含 GLES3 纯 GPU ASTC Scratch） |
+| **OpenHarmony / 鸿蒙 NEXT**（API 12+，团结引擎 1.x） | `arm64-v8a`（NEON）与 `x86_64`（SSE4.1） | Vulkan / GLES 3.2 Compute | 已内置预编译 musl `.so`（`Plugins/OpenHarmony/{arm64-v8a,x86_64}/`，`c++_static`、16 KB 页对齐，按 `ProcessArchitecture` 自动分派）；完整支持 Vulkan/GLES3 GPU 零回读直拷、GLES3 纯 GPU Mip Tail（`libastc-gles-mip-tail.so`）、硬件时间戳（`libastc-gpu-timestamp.so`）及自动 Maleoon Vulkan SPIR-V 兼容钩子（`AstcOpenHarmonyShaderCompat`）；已在**华为 Mate X5（麒麟 9000S / Maleoon 910，HarmonyOS 6.1）**真机实测通过；商用真机安装需通过 DevEco Studio 自动签名或命令行传入自定义证书 |
 | **macOS**（11.0+） | Universal（`arm64` NEON + `x86_64` SSE4.1 + `x86_64h` AVX2） | Metal Compute | Editor & Standalone |
 | **Windows x64** | **AVX2** + **SSE4.1**（运行时自动分派） | D3D11 / D3D12 Compute | `Plugins/x64/` 内置静态 `/MT` 双 DLL |
 | **Linux x64** | SSE4.1（CI 产物 / 本地构建脚本） | Vulkan / OpenGL Compute | 由 GitHub Actions 或 `.github/scripts/build-linux-astcenc.sh` 构建 |
@@ -303,6 +304,31 @@ public async Task<Texture2D> LoadOrCompressUgcAsync(string assetId, System.Func<
 
 > 全部 6 种块尺寸（`4×4`–`12×12`）耗时均为语料各图 `P50` GPU 时间戳均值。`4×4`、`5×5` 与 `6×6` LDR PSNR 均值按 16 张有限值图像统计（另有 2 张 UI 图像实现无损 `∞ dB` 重建）。完整数据与自有设备测速方法见 [docs/Benchmarks.md](docs/Benchmarks.md)。
 
+### 鸿蒙真机实测（OpenHarmony — 华为 Mate X5 / 麒麟 9000S / Maleoon 910）
+
+以下数据在 **华为 Mate X5（`ALT-AL10`，麒麟 9000S 12 核 ARM64 NEON / Maleoon 910 GPU，HarmonyOS 6.1 / OpenHarmony API 24）** 上使用 **团结引擎 1.6.3（`2022.3.61t4`，Release IL2CPP `arm64-v8a`，提交 `2bada2e`）** 直接实测，涵盖硬件 Vulkan GPU 时间戳（`libastc-gpu-timestamp.so`，`public-direct-encode-and-texture-copy`，预热后 21 轮采样）与完整 80 项 Standalone 基准套件（**Vulkan 1.1** 与 **OpenGLES3**）：
+
+- **亚毫秒至 3.6 ms 硬件 GPU 时间戳（`1024×1024`，零回读）**：HDR `Fast` 在 `4×4`/`6×6`/`8×8`/`12×12` 下仅需 **`0.49–1.49 ms`**（`704–2,126 MP/s`），较同机麒麟 9000S 4 线程 CPU NEON（`astcenc -medium`）加速 **514×–577×**，且 mPSNR **反超 ARM `-medium` `+0.44～+1.48 dB`**；`6×6` LDR `Fast` 覆盖全部 6 类场景均值 **`2.52 ms`**（`416 MP/s`，区间 `1.56–3.61 ms`），全量 **0 非法块**、**0 非有限 HDR 值**且 **`MaxArmByteDifference = 0`**。
+- **自动 Maleoon 910 Vulkan SPIR-V 兼容（`AstcOpenHarmonyShaderCompat`）**：在 OpenHarmony Vulkan 构建期自动移除 `#pragma use_dxc` 着色器对 `SPV_GOOGLE_user_type` 扩展的依赖并在构建后还原，完整激活全部 51 个专用 Compute Shader（**0 条 `SPV01` 报错 / 0 次 GPU 重置**），将 `4×4`/`6×6` HDR 编码提速 **2.3×–15.0×**（`6×6` HDR mPSNR 同步提升 `+4.6–10.2 dB`）。
+- **双 API 80/80 基准与 78/78 严格 Mip 校验全通（Vulkan & OpenGLES3）**：Vulkan 与 OpenGLES3（`libastc-gles-mip-tail.so`）均 100% 通过 `4×4`–`12×12` 共 78 个硬件采样 Mip 校验（`maxDiff ≤ 1`）；`1024×1024` 端到端 GPU 编码（含回读）相对麒麟 9000S CPU NEON 实现 **94×–231×**（`Fast`）与 **44×–169×**（`Medium`）加速，零回读 `CompressToTexture` 主线程提交仅需 **`0.30–0.83 ms`**（Mip 0）/ **`0.56–0.92 ms`**（全 11 级 Mip 链，`0 KB` GC 分配）。
+
+#### Maleoon 910 Vulkan 硬件 GPU 时间戳实测（`1024×1024`，`libastc-gpu-timestamp.so`）
+
+| 块尺寸 | 代表性语料 | 格式 | `Fast` P50 (ms) | `Fast` 吞吐 | `Medium` P50 (ms) | `Thorough` P50 (ms) | 实测画质（`Fast` / `Med` / `Tho`） | 相对麒麟 CPU `-medium` (4T) 加速 |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | :--- | ---: |
+| **ASTC 4×4** | `hdr-lightmap` | `RGBA16F` | **1.49** | `704 MP/s` | 9.95 | 39.19 | `68.58` / `69.00` / `69.21 dB` mPSNR | **514×**（CPU `766 ms`） |
+| **ASTC 6×6** | `hdr-lightmap` | `RGBA16F` | **1.14** | **`923 MP/s`** | 6.73 | 19.76 | `67.30` / `68.60` / `69.04 dB` mPSNR | **577×**（CPU `656 ms`） |
+| **ASTC 6×6** | `gradient-sky` | `RGBA8 sRGB` | **1.56** | `670 MP/s` | 4.23 | 4.46 | `60.74` / `60.42` / `60.42 dB` PSNR | **471×**（CPU `736 ms`） |
+| **ASTC 6×6** | `orm-plates` | `RGBA8 UNorm` | **2.28** | `460 MP/s` | 6.50 | 8.10 | `50.60` / `51.45` / `52.92 dB` PSNR | **350×**（CPU `798 ms`） |
+| **ASTC 6×6** | `ui-icons` | `RGBA8 sRGB` | **2.47** | `425 MP/s` | 3.35 | 4.59 | 无损 **`∞ dB`**（`SSIM 1.0000`） | **60×**（CPU `147 ms`） |
+| **ASTC 6×6** | `normal-organic` | `RGBA8 UNorm` | **2.73** | `384 MP/s` | 7.36 | 8.15 | `0.46°` / `0.44°` / `0.42°` 法线 | **631×**（CPU `1,723 ms`） |
+| **ASTC 8×8** | `hdr-lightmap` | `RGBA16F` | **0.72** | **`1,455 MP/s`** | 4.48 | 18.29 | `65.42` / `67.44` / `67.96 dB` mPSNR | — |
+| **ASTC 8×8** | `normal-organic` | `RGBA8 UNorm` | **4.78** | `220 MP/s` | 13.62 | 16.70 | `1.38°` / `1.04°` / `0.99°` 法线 | — |
+| **ASTC 12×12** | `hdr-lightmap` | `RGBA16F` | **0.49** | **`2,126 MP/s`** | 3.39 | 27.01 | `64.47` / `65.72` / `66.23 dB` mPSNR | — |
+| **ASTC 12×12** | `normal-organic` | `RGBA8 UNorm` | **5.63** | `186 MP/s` | 12.16 | 15.24 | `1.60°` / `1.48°` / `1.41°` 法线 | — |
+
+> 完整华为 Mate X5 实测矩阵（含 `6×6` 全 6 类 LDR 场景、Maleoon 910 Vulkan `SPV_GOOGLE_user_type` 修复前后对比、`1024×1024` 与 `512×512` Vulkan / OpenGLES3 / CPU NEON 全量对比、零回读提交耗时、Normal / sRGB / HDR16F、CPU 软解与 KTX 磁盘缓存）请见 [docs/Benchmarks.md](docs/Benchmarks.md#4-real-device-openharmony-benchmarks-huawei-mate-x5--kirin-9000s--maleoon-910)。
+
 ---
 
 ## 包体优化与 Shader 裁剪
@@ -345,12 +371,13 @@ public async Task<Texture2D> LoadOrCompressUgcAsync(string assetId, System.Func<
 | 文档 | 内容说明 |
 | :--- | :--- |
 | [完整 API 参考（docs/API.md）](docs/API.md) | `Encoder`、`AstcContext`、`AstcCompressionQueue`、`AstcKtxContainer`、`AstcDiskCache`、`AstcRaw`、24 种格式映射表与高级代码范例 |
-| [架构与实现细节（docs/Architecture.md）](docs/Architecture.md) | 数据流架构、无表 HLSL/WGSL Compute 内核、WebGL 2.0 Fragment+PBO 管线、Emscripten WASM SIMD128 与 CI 流水线 |
-| [真机性能基准报告（docs/Benchmarks.md）](docs/Benchmarks.md) | 小米 14（Vulkan / OpenGLES3）全 6 种正方形块（`4×4`–`12×12`）LDR & HDR 完整真机实测矩阵 |
+| [架构与实现细节（docs/Architecture.md）](docs/Architecture.md) | 数据流架构、无表 HLSL/WGSL Compute 内核、WebGL 2.0 Fragment+PBO 管线、Emscripten WASM SIMD128、OpenHarmony musl/Maleoon 适配与 CI 流水线 |
+| [真机性能基准报告（docs/Benchmarks.md）](docs/Benchmarks.md) | 小米 14（Android）与华为 Mate X5（OpenHarmony）Vulkan / OpenGLES3 全块尺寸（`4×4`–`12×12`）LDR & HDR 完整真机实测矩阵 |
 | [GPU 质量与性能验收标准](docs/benchmarks/ASTC_GPU_Quality_Performance_Standard.md) | 验收门禁、21 张标准冻结语料规范与硬件 GPU 时间戳测量规程 |
 | [GPU 压缩贴图优化实践总结](docs/GPU-Compressed-Texture-Optimization-CN.md) | 全 6 种正方形块分阶段移动 GPU 优化手段与真机验收全记录 |
 | [优化工程复盘](docs/Runtime-ASTC-Optimization-Retrospective-CN.md) | 移动 GPU 寄存器压力、Wave 占用率调优与真机测量方法深度复盘 |
-| [多平台 CI 与端到端测试指南](docs/CI_E2E_GUIDE.md) | GameCI EditMode 单元测试与 6 平台（含 WebGL 2.0）端到端构建配置说明 |
+| [多平台 CI 与端到端测试指南](docs/CI_E2E_GUIDE.md) | GameCI EditMode 单元测试、6 平台（含 WebGL 2.0）端到端构建与 OpenHarmony（`hdc`）自动化验收指南 |
+| [OpenHarmony 平台支持技术方案](docs/OpenHarmony-Support-Plan-CN.md) | 鸿蒙 NEXT musl 工具链交叉编译、双引擎预编译宏隔离与麒麟 Maleoon GPU 验证规划 |
 | [更新日志（CHANGELOG.md）](Assets/ASTC%20Encoder/CHANGELOG.md) | `com.aperture.astcenc` 完整版本变更历史 |
 
 ---

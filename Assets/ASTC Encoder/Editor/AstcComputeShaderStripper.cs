@@ -66,13 +66,17 @@ namespace Aperture.Astcenc.Editor
                 Array.IndexOf(rawDefines, "ASTC_GPU_ACCEPTANCE") >= 0;
 
             s_ActiveStripDefines = GetActiveStripDefines(group);
-            if (group == BuildTargetGroup.Android)
-                AddAcceptanceBlockStripping(s_ActiveStripDefines, args);
+            bool isAcceptanceGroup = group == BuildTargetGroup.Android;
+#if TUANJIE_1_0_OR_NEWER || UNITY_OPENHARMONY
+            isAcceptanceGroup |= group == BuildTargetGroup.OpenHarmony;
+#endif
+            if (isAcceptanceGroup)
+                AddAcceptanceBlockStripping(s_ActiveStripDefines, args, group);
             s_StrippedVariantCount = 0;
             s_KeptVariantCount = 0;
         }
 
-        private static void AddAcceptanceBlockStripping(HashSet<string> defines, string[] args)
+        private static void AddAcceptanceBlockStripping(HashSet<string> defines, string[] args, BuildTargetGroup group)
         {
             if (Array.IndexOf(args, "-astcAcceptance") < 0)
                 return;
@@ -94,7 +98,7 @@ namespace Aperture.Astcenc.Editor
             if (Array.IndexOf(blockDefines, keep) < 0)
                 throw new BuildFailedException($"Unsupported acceptance ASTC block size '{block}'.");
             if (defines.Contains(keep))
-                throw new BuildFailedException($"The Android project disables the requested acceptance block size {block}.");
+                throw new BuildFailedException($"The {group} project disables the requested acceptance block size {block}.");
             foreach (string define in blockDefines)
             {
                 if (define != keep)
@@ -549,7 +553,7 @@ namespace Aperture.Astcenc.Editor
             shaderName is "AstcGpuBufferCopy" or "AstcGpuMipGenerator" ||
             IsManagedAstcShader(shaderName);
 
-        private static bool IsManagedAstcShader(string shaderName) =>
+        internal static bool IsManagedAstcShader(string shaderName) =>
             !string.IsNullOrEmpty(shaderName) && (
                 shaderName.StartsWith(k_EncoderShaderPrefix, StringComparison.Ordinal) ||
                 shaderName is "AstcGpuHdrMipPair" or "AstcStandardChainEvidence" or "AstcNormalFastMipSuffix"

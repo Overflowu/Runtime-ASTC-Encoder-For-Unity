@@ -274,6 +274,35 @@ namespace Aperture.Astcenc.Runtime
             return true;
         }
 
+        private static bool TryDispatchSixHdr(
+            Texture source,
+            int sourceMip,
+            RenderTexture destBlocks,
+            int width,
+            int height,
+            int columns,
+            int rows,
+            BlockSize blockSize,
+            uint qualityTier,
+            uint mode,
+            bool useAlphaWeight)
+        {
+            if (blockSize != AstcEnumValues.Block6x6 || (mode != k_ModeHdrRgb && mode != k_ModeHdrRgba) || width <= 0 || height <= 0)
+                return false;
+            if (!IsLoadStoreSupported(GraphicsFormat.R32_UInt) || !IsLoadStoreSupported(GraphicsFormat.R32G32B32A32_UInt))
+                return false;
+            if (!SystemInfo.supportsIndirectArgumentsBuffer || !EnsureSixHdrQueues(columns * rows))
+                return false;
+            if (!EnsureSixHdrLoaded(qualityTier, mode))
+                return false;
+
+            using var cmd = new CommandBuffer { name = "ASTC 6x6 HDR" };
+            TryRecordSixHdr(cmd, source, sourceMip, destBlocks, width, height, columns, rows,
+                blockSize, qualityTier, mode, useAlphaWeight);
+            Graphics.ExecuteCommandBuffer(cmd);
+            return true;
+        }
+
         private static void ReleaseSixHdr()
         {
             s_Hdr6FastOnlyShader = null;

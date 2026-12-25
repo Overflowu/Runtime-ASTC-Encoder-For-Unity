@@ -65,7 +65,7 @@ namespace Aperture.Astcenc.Runtime
             int columns, int rows, BlockSize block, uint mode)
         {
             var api = SystemInfo.graphicsDeviceType;
-            return Application.platform == RuntimePlatform.Android &&
+            return AstcPlatform.IsMobileVulkanOrGlesPlatform &&
                 (api == GraphicsDeviceType.Vulkan || api == GraphicsDeviceType.OpenGLES3) &&
                 sourceMip == 0 && block == AstcEnumValues.Block4x4 && mode == k_ModeHdrRgba &&
                 format == GraphicsFormat.R16G16B16A16_SFloat && IsHdrFastPhasesExtent(width, height) &&
