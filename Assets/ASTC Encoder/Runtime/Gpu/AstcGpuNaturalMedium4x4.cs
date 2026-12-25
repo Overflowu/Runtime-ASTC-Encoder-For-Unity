@@ -54,5 +54,15 @@ namespace Aperture.Astcenc.Runtime
             else
                 cmd.DispatchCompute(shader, resolve, indirectRoutes, k_AlphaNaturalResolveDispatch);
         }
+
+        private static void ReleaseNaturalMedium()
+        {
+            s_NaturalMediumShader = null;
+            s_NaturalMediumEncode = -1;
+            s_NaturalMediumResolve = -1;
+            s_NaturalMediumStripEncode = -1;
+            s_NaturalMediumStripResolve = -1;
+            s_NaturalMediumLoadAttempted = false;
+        }
     }
 }

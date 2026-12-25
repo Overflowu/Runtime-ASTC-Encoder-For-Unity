@@ -150,5 +150,16 @@ namespace Aperture.Astcenc.Runtime
                 cmd.SetComputeTextureParam(shader, kernel, s_PropDestTex, output);
             }
         }
+
+        private static void ReleaseNaturalThorough()
+        {
+            s_NaturalThoroughShader = null;
+            s_NaturalSelect = -1;
+            s_NaturalReset = -1;
+            s_NaturalSeed = -1;
+            s_NaturalDual = -1;
+            s_NaturalFallback = -1;
+            s_NaturalThoroughLoadAttempted = false;
+        }
     }
 }

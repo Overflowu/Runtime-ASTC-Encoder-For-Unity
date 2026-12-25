@@ -82,5 +82,14 @@ namespace Aperture.Astcenc.Runtime
             cmd.SetComputeBufferParam(shader, s_HdrFastQueueApply, s_HdrFastQueueInput, arguments);
             cmd.DispatchCompute(shader, s_HdrFastQueueApply, arguments, 0);
         }
+
+        private static void ReleaseHdrFastQueue()
+        {
+            s_HdrFastQueueShader = null;
+            s_HdrFastQueueReset = -1;
+            s_HdrFastQueuePrimary = -1;
+            s_HdrFastQueueApply = -1;
+            s_HdrFastQueueLoadAttempted = false;
+        }
     }
 }

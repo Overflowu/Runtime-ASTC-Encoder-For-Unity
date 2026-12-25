@@ -37,6 +37,7 @@ namespace Aperture.Astcenc.Editor
         };
 
         private static HashSet<string> s_ActiveStripDefines;
+        private static bool s_IsAcceptanceBuild;
         private static int s_StrippedVariantCount;
         private static int s_KeptVariantCount;
 
@@ -48,9 +49,14 @@ namespace Aperture.Astcenc.Editor
                 ? report.summary.platformGroup
                 : EditorUserBuildSettings.selectedBuildTargetGroup;
 
+            string[] args = Environment.GetCommandLineArgs();
+            string[] rawDefines = GetScriptingDefines(group);
+            s_IsAcceptanceBuild = Array.IndexOf(args, "-astcAcceptance") >= 0 ||
+                Array.IndexOf(rawDefines, "ASTC_GPU_ACCEPTANCE") >= 0;
+
             s_ActiveStripDefines = GetActiveStripDefines(group);
             if (group == BuildTargetGroup.Android)
-                AddAcceptanceBlockStripping(s_ActiveStripDefines, Environment.GetCommandLineArgs());
+                AddAcceptanceBlockStripping(s_ActiveStripDefines, args);
             s_StrippedVariantCount = 0;
             s_KeptVariantCount = 0;
         }
@@ -91,11 +97,15 @@ namespace Aperture.Astcenc.Editor
                 return;
 
             string shaderName = shader.name;
-            if (string.IsNullOrEmpty(shaderName) || (!shaderName.StartsWith(k_EncoderShaderPrefix, StringComparison.Ordinal) &&
-                !IsHdrFourTiersShader(shaderName) && !IsGradientFourShader(shaderName) &&
-                !IsLdrFastMipAtlasShader(shaderName) && !IsUiPaletteThoroughShader(shaderName) &&
-                !shaderName.StartsWith(k_OrmWeatheredShaderPrefix, StringComparison.Ordinal)))
+            if (!IsManagedAstcShader(shaderName))
                 return;
+
+            if (shaderName == "AstcStandardChainEvidence" && !s_IsAcceptanceBuild)
+            {
+                s_StrippedVariantCount += data.Count;
+                data.Clear();
+                return;
+            }
 
             HashSet<string> defines = s_ActiveStripDefines ?? GetActiveStripDefines(EditorUserBuildSettings.selectedBuildTargetGroup);
             if (ShouldStrip(shaderName, kernelName, defines))
@@ -120,6 +130,7 @@ namespace Aperture.Astcenc.Editor
             }
 
             s_ActiveStripDefines = null;
+            s_IsAcceptanceBuild = false;
             s_StrippedVariantCount = 0;
             s_KeptVariantCount = 0;
         }
@@ -133,11 +144,36 @@ namespace Aperture.Astcenc.Editor
             if (activeDefines == null || activeDefines.Count == 0)
                 return false;
 
-            if (string.IsNullOrEmpty(shaderName) || (!shaderName.StartsWith(k_EncoderShaderPrefix, StringComparison.Ordinal) &&
-                !IsHdrFourTiersShader(shaderName) && !IsGradientFourShader(shaderName) &&
-                !IsLdrFastMipAtlasShader(shaderName) && !IsUiPaletteThoroughShader(shaderName) &&
-                !shaderName.StartsWith(k_OrmWeatheredShaderPrefix, StringComparison.Ordinal)))
+            if (!IsManagedAstcShader(shaderName))
                 return false;
+
+            if (shaderName == "AstcGpuHdrMipPair")
+                return activeDefines.Contains(AstcStripConfig.DefineStripHdr);
+
+            if (shaderName == "AstcStandardChainEvidence")
+                return activeDefines.Contains(AstcStripConfig.DefineStrip4x4);
+
+            if (shaderName == "AstcNormalFastMipSuffix")
+                return activeDefines.Contains(AstcStripConfig.DefineStrip4x4) ||
+                    activeDefines.Contains(AstcStripConfig.DefineStripFast);
+
+            if (shaderName == "AstcHdrFastJoinedAtlas")
+                return activeDefines.Contains(AstcStripConfig.DefineStripHdr) ||
+                    activeDefines.Contains(AstcStripConfig.DefineStrip4x4) ||
+                    (activeDefines.Contains(AstcStripConfig.DefineStripFast) &&
+                     activeDefines.Contains(AstcStripConfig.DefineStripMed));
+
+            if (shaderName == "AstcLdrFastJoinedAtlas")
+                return activeDefines.Contains(AstcStripConfig.DefineStrip4x4) ||
+                    (activeDefines.Contains(AstcStripConfig.DefineStripFast) &&
+                     activeDefines.Contains(AstcStripConfig.DefineStripMed));
+
+            if (shaderName is "AstcLdr4GeneratedFourTrials" or "AstcLdr4GeneratedTrialRoutes")
+                return activeDefines.Contains(AstcStripConfig.DefineStrip4x4) ||
+                    activeDefines.Contains(AstcStripConfig.DefineStripFull);
+
+            if (TryParseDedicatedBlockShader(shaderName, out bool dedicatedHdr, out string dedicatedBlockDefine, out string dedicatedVariant))
+                return ShouldStripDedicatedBlockShader(shaderName, dedicatedHdr, dedicatedBlockDefine, dedicatedVariant, kernelName, activeDefines);
 
             if (shaderName == "AstcGpuEncoder_LdrMediumSuffix4x4")
                 return activeDefines.Contains(AstcStripConfig.DefineStrip4x4) ||
@@ -399,6 +435,120 @@ namespace Aperture.Astcenc.Editor
             };
 
             return qualityDefine != null && activeDefines.Contains(qualityDefine);
+        }
+
+        private static bool IsManagedAstcShader(string shaderName) =>
+            !string.IsNullOrEmpty(shaderName) && (
+                shaderName.StartsWith(k_EncoderShaderPrefix, StringComparison.Ordinal) ||
+                shaderName is "AstcGpuHdrMipPair" or "AstcStandardChainEvidence" or "AstcNormalFastMipSuffix"
+                    or "AstcHdrFastJoinedAtlas" or "AstcLdrFastJoinedAtlas"
+                    or "AstcLdr4GeneratedFourTrials" or "AstcLdr4GeneratedTrialRoutes" ||
+                IsHdrFourTiersShader(shaderName) ||
+                IsGradientFourShader(shaderName) ||
+                IsLdrFastMipAtlasShader(shaderName) ||
+                IsUiPaletteThoroughShader(shaderName) ||
+                shaderName.StartsWith(k_OrmWeatheredShaderPrefix, StringComparison.Ordinal) ||
+                TryParseDedicatedBlockShader(shaderName, out _, out _, out _));
+
+        private static bool TryParseDedicatedBlockShader(
+            string shaderName, out bool isHdr, out string blockDefine, out string variant)
+        {
+            isHdr = false;
+            blockDefine = null;
+            variant = null;
+
+            int prefixLen;
+            if (shaderName.StartsWith("AstcLdr", StringComparison.Ordinal))
+            {
+                prefixLen = 7;
+            }
+            else if (shaderName.StartsWith("AstcHdr", StringComparison.Ordinal))
+            {
+                isHdr = true;
+                prefixLen = 7;
+            }
+            else
+            {
+                return false;
+            }
+
+            if (shaderName.Length <= prefixLen)
+                return false;
+
+            int digitsEnd = prefixLen;
+            while (digitsEnd < shaderName.Length && char.IsDigit(shaderName[digitsEnd]))
+                digitsEnd++;
+            if (digitsEnd == prefixLen || digitsEnd >= shaderName.Length)
+                return false;
+
+            string blockDigits = shaderName.Substring(prefixLen, digitsEnd - prefixLen);
+            blockDefine = blockDigits switch
+            {
+                "5" => AstcStripConfig.DefineStrip5x5,
+                "6" => AstcStripConfig.DefineStrip6x6,
+                "8" => AstcStripConfig.DefineStrip8x8,
+                "10" => AstcStripConfig.DefineStrip10x10,
+                "12" => AstcStripConfig.DefineStrip12x12,
+                _ => null,
+            };
+            if (blockDefine == null)
+                return false;
+
+            variant = shaderName.Substring(digitsEnd);
+            return variant is "Fast" or "FastOnly" or "Medium" or "Thorough" or "MipAtlas";
+        }
+
+        private static bool ShouldStripDedicatedBlockShader(
+            string shaderName, bool isHdr, string blockDefine, string variant,
+            string kernelName, ICollection<string> activeDefines)
+        {
+            if (activeDefines.Contains(blockDefine))
+                return true;
+            if (isHdr && activeDefines.Contains(AstcStripConfig.DefineStripHdr))
+                return true;
+
+            bool stripFast = activeDefines.Contains(AstcStripConfig.DefineStripFast);
+            bool stripMed = activeDefines.Contains(AstcStripConfig.DefineStripMed);
+            bool stripFull = activeDefines.Contains(AstcStripConfig.DefineStripFull);
+            if (stripFast && stripMed && stripFull)
+                return true;
+
+            string kernel = kernelName ?? string.Empty;
+            if (isHdr)
+            {
+                return variant switch
+                {
+                    "FastOnly" => stripFast,
+                    "MipAtlas" => kernel == "FiveHdrMipEncode1To4_TailFast" && stripFast,
+                    "Fast" => (stripMed && stripFull) ||
+                        (kernel.EndsWith("CompactQueue", StringComparison.Ordinal)
+                            ? stripFull
+                            : kernel.EndsWith("ResetQueues", StringComparison.Ordinal)
+                                ? false
+                                : kernel.Contains("_Med_")
+                                    ? stripMed
+                                    : shaderName != "AstcHdr5Fast" && stripFull),
+                    "Medium" => (stripMed && stripFull) ||
+                        (kernel.EndsWith("_Med", StringComparison.Ordinal) ? stripMed : stripFull),
+                    _ => false,
+                };
+            }
+
+            return variant switch
+            {
+                "MipAtlas" => false,
+                "Thorough" => stripFull,
+                "Medium" => (stripMed && stripFull) ||
+                    (kernel.Contains("_86_Med_") && stripMed),
+                "Fast" => kernel.EndsWith("ResetQueues", StringComparison.Ordinal)
+                    ? false
+                    : (kernel.Contains("_Only") || kernel.Contains("Ex2_2D_"))
+                        ? stripFast
+                        : (kernel.Contains("_Refit_Med_") || kernel.Contains("Alpha_Med_"))
+                            ? stripMed
+                            : (stripMed && stripFull),
+                _ => false,
+            };
         }
 
         private static bool IsUiPaletteThoroughShader(string shaderName) =>

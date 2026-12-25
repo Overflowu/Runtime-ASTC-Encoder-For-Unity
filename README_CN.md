@@ -6,7 +6,7 @@
 [![Unity Multi-Platform E2E](https://github.com/Overflowu/Runtime-ASTC-Encoder-For-Unity/actions/workflows/unity-multiplatform-e2e.yml/badge.svg)](https://github.com/Overflowu/Runtime-ASTC-Encoder-For-Unity/actions/workflows/unity-multiplatform-e2e.yml)
 [![Build Native Plugins](https://github.com/Overflowu/Runtime-ASTC-Encoder-For-Unity/actions/workflows/build-native-plugins.yml/badge.svg)](https://github.com/Overflowu/Runtime-ASTC-Encoder-For-Unity/actions/workflows/build-native-plugins.yml)
 ![Unity 2022.3+](https://img.shields.io/badge/Unity-2022.3%2B-black?logo=unity)
-![UPM v2.3.2](https://img.shields.io/badge/UPM-v2.3.2-blue)
+![UPM v2.3.3](https://img.shields.io/badge/UPM-v2.3.3-blue)
 ![astc-encoder v5.7.1](https://img.shields.io/badge/astc--encoder-v5.7.1-informational)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](Assets/ASTC%20Encoder/LICENSE.md)
 
@@ -29,7 +29,7 @@
 | :--- | :--- | :--- |
 | **最适用场景** | 实时 `RenderTexture`、虚拟纹理、动态图集更新、非可读贴图 | 离线级高画质压缩、后台线程 UGC 压缩、CPU 软件解码 |
 | **输入要求** | 任意 2D `Texture2D`（无需 `isReadable`）或非 MSAA `RenderTexture` | 可读 `Texture2D`（`isReadable == true`）或原始 `NativeArray<byte>` / `byte[]` |
-| **块尺寸与格式** | 全部 6 种（`4x4`–`12x12`），LDR / sRGB / Normal（`GGGR`）/ HDR（`CEM 7/11/14/15`）；`4x4`、`6x6`、`8x8`（LDR & HDR）配备专用微核管线与融合 Mip Atlas | 全部 6 种（`4x4`–`12x12`），24 种 `GraphicsFormat`（8/16-bit LDR、16/32-bit HDR、法线） |
+| **块尺寸与格式** | 全部 6 种（`4x4`–`12x12`），LDR / sRGB / Normal（`GGGR`）/ HDR（`CEM 7/11/14/15`）；全部 6 种正方形块（`4x4`、`5x5`、`6x6`、`8x8`、`10x10`、`12x12`，LDR & HDR）均配备专用微核管线与融合 Mip Atlas | 全部 6 种（`4x4`–`12x12`），24 种 `GraphicsFormat`（8/16-bit LDR、16/32-bit HDR、法线） |
 | **画质档位** | 实时 `Fast` → `Medium`（Dual-Plane + 端点重拟合）→ `Thorough`（2-Partition）；0 非法块、严格档位单调、Vulkan/GLES3 跨 API 一致 | 完整 ARM `astc-encoder v5.7.1` 档位（`Fastest` ~ `Exhaustive`） |
 | **CPU 回读与并发** | `CopyTexture` + Android GLES3 纯 GPU ASTC Scratch **全程零回读**（仅在显式请求字节数据时走非阻塞 `AsyncGPUReadback`） | 后台线程池 / Unity Job System，静态接口自动池化复用 `AstcContext` |
 | **GPU 依赖** | Compute Shader + `R32G32B32A32_UInt` UAV | 无（凡提供原生库的平台均可运行） |
@@ -45,10 +45,10 @@
 在 Unity 中打开 **Window → Package Manager → `+` → Add package from git URL...**：
 
 ```text
-https://github.com/Overflowu/Runtime-ASTC-Encoder-For-Unity.git?path=/Assets/ASTC%20Encoder#v2.3.2
+https://github.com/Overflowu/Runtime-ASTC-Encoder-For-Unity.git?path=/Assets/ASTC%20Encoder#v2.3.3
 ```
 
-*（去掉 `#v2.3.2` 可直接跟踪 `master` 分支最新提交。）*
+*（去掉 `#v2.3.3` 可直接跟踪 `master` 分支最新提交。）*
 
 ### 方式二：本地克隆 / 直接拷贝
 
@@ -151,9 +151,9 @@ public void UpdateAtlasTile(CommandBuffer cmd, Texture tileSrc, Texture2D astcAt
 
 以下数据在 **小米 14（Snapdragon 8 Gen 3 / Adreno 750，Android 15）** 上通过硬件 GPU Timestamp（Vulkan）与 `GL_EXT_disjoint_timer_query`（OpenGLES3）直接实测，覆盖 21 张 `1024×1024` 多场景语料（18 张 LDR：UI、渐变、半透明、法线、ORM/PBR、自然图像 + 3 张 HDR，预热后 21 轮采样）：
 
-- **亚毫秒级 `1024×1024` 实时编码**：`Fast` 档位下 Vulkan 耗时 **`0.65–1.19 ms`**（`883–1,625 MP/s`），OpenGLES3 耗时 **`0.88–1.49 ms`**（`703–1,186 MP/s`）。
-- **1–2 ms 完成完整 11 级 Mip 链（零 CPU 回读）**：GPU Mipmap 生成 + 全 11 级 ASTC 编码 + 硬件纹理直拷，`Fast` 档位总耗时 `0.85–1.60 ms`（Vulkan）/ `0.86–2.01 ms`（OpenGLES3）。
-- **严格正确性与跨 API 一致性**：全量实测 **0 非法块**、严格满足 `Fast ≤ Medium ≤ Thorough` 档位单调、**100% 零回读交付**，且 **`max |Vulkan - OpenGLES3| ≤ 0.0001 dB`**。
+- **亚毫秒级 `1024×1024` 实时编码（全 6 种正方形块）**：`Fast` 档位下覆盖 `4×4`–`12×12` LDR & HDR，Vulkan 耗时 **`0.49–1.19 ms`**（`883–2,130 MP/s`），OpenGLES3 耗时 **`0.84–1.49 ms`**（`703–1,241 MP/s`）。
+- **0.6–2.0 ms 完成完整 11 级 Mip 链（零 CPU 回读）**：GPU Mipmap 生成 + 全 11 级 ASTC 编码 + 硬件纹理直拷，`Fast` 档位总耗时 `0.61–1.60 ms`（Vulkan）/ `0.86–2.03 ms`（OpenGLES3）。
+- **严格正确性与跨 API 一致性**：全量实测 **0 非法块**、**0 非有限 HDR 值**、严格满足 `Fast ≤ Medium ≤ Thorough` 档位单调与 `4×4 > 5×5 > 6×6 > 8×8 > 10×10 > 12×12` 跨块单调、**100% 零回读交付**，且 **`max |Vulkan - OpenGLES3| < 0.005 dB`**。
 
 #### LDR 真机实测（`1024×1024` RGBA8，18 张语料）
 
@@ -162,30 +162,48 @@ public void UpdateAtlasTile(CommandBuffer cmd, Texture tileSrc, Texture2D astcAt
 | **ASTC 4×4** | `Fast` | 全 Mip `0.88–1.60 ms` | — | 全 Mip `0.86–2.01 ms` | — | 完整 11 级 Mip 零回读 | -75.0% |
 | **ASTC 4×4** | `Medium` | 全 Mip `2.92–6.14 ms` | — | 全 Mip `0.99–4.86 ms` | — | 完整 11 级 Mip 零回读 | -75.0% |
 | **ASTC 4×4** | `Thorough` | 全 Mip `6.18–23.10 ms` | — | 全 Mip `4.62–26.11 ms` | — | 完整 11 级 Mip 零回读 | -75.0% |
+| **ASTC 5×5** | `Fast` | `0.89` / `1.16 ms` | **`1,172 MP/s`** | `0.94` / `1.49 ms` | **`1,111 MP/s`** | `48.3 dB` PSNR · `0.9922` SSIM · `0.74°` 法线 | -84.0% |
+| **ASTC 5×5** | `Medium` | `2.63` / `2.90 ms` | `399 MP/s` | `2.69` / `3.24 ms` | `390 MP/s` | `51.5 dB` PSNR · `0.9937` SSIM · `0.55°` 法线 | -84.0% |
+| **ASTC 5×5** | `Thorough` | `7.55` / `7.84 ms` | `139 MP/s` | `8.20` / `8.76 ms` | `128 MP/s` | `52.0 dB` PSNR · `0.9947` SSIM · `0.52°` 法线 | -84.0% |
 | **ASTC 6×6** | `Fast` | `0.90` / `1.19 ms` | **`1,161 MP/s`** | `0.88` / `1.46 ms` | **`1,186 MP/s`** | `45.9 dB` PSNR · `0.9806` SSIM · `0.91°` 法线 | -88.8% |
 | **ASTC 6×6** | `Medium` | `2.81` / `3.12 ms` | `373 MP/s` | `2.81` / `3.38 ms` | `373 MP/s` | `48.0 dB` PSNR · `0.9868` SSIM · `0.64°` 法线 | -88.8% |
 | **ASTC 6×6** | `Thorough` | `5.82` / `6.11 ms` | `180 MP/s` | `5.55` / `6.10 ms` | `189 MP/s` | `48.7 dB` PSNR · `0.9896` SSIM · `0.62°` 法线 | -88.8% |
 | **ASTC 8×8** | `Fast` | `1.19` / `1.58 ms` | `883 MP/s` | `1.38` / `1.71 ms` | `760 MP/s` | `42.5 dB` PSNR · `0.9629` SSIM · `1.70°` 法线 | -93.8% |
 | **ASTC 8×8** | `Medium` | `4.87` / `5.21 ms` | `215 MP/s` | `4.81` / `5.15 ms` | `218 MP/s` | `44.0 dB` PSNR · `0.9696` SSIM · `1.26°` 法线 | -93.8% |
 | **ASTC 8×8** | `Thorough` | `12.48` / `11.70 ms` | `84 MP/s` | `13.62` / `13.98 ms` | `77 MP/s` | `44.7 dB` PSNR · `0.9737` SSIM · `1.19°` 法线 | -93.8% |
+| **ASTC 10×10** | `Fast` | `1.00` / `1.34 ms` | **`1,046 MP/s`** | `1.01` / `1.54 ms` | **`1,043 MP/s`** | `36.0 dB` PSNR · `0.9430` SSIM · `2.04°` 法线 | -96.0% |
+| **ASTC 10×10** | `Medium` | `3.31` / `3.64 ms` | `316 MP/s` | `3.20` / `3.74 ms` | `328 MP/s` | `37.9 dB` PSNR · `0.9538` SSIM · `1.68°` 法线 | -96.0% |
+| **ASTC 10×10** | `Thorough` | `9.30` / `9.64 ms` | `113 MP/s` | `10.85` / `11.52 ms` | `97 MP/s` | `38.5 dB` PSNR · `0.9590` SSIM · `1.65°` 法线 | -96.0% |
+| **ASTC 12×12** | `Fast` | `0.93` / `1.26 ms` | **`1,122 MP/s`** | `0.84` / `1.37 ms` | **`1,241 MP/s`** | `34.2 dB` PSNR · `0.9266` SSIM · `2.31°` 法线 | -97.2% |
+| **ASTC 12×12** | `Medium` | `3.21` / `3.53 ms` | `326 MP/s` | `3.28` / `3.79 ms` | `319 MP/s` | `36.1 dB` PSNR · `0.9378` SSIM · `2.07°` 法线 | -97.2% |
+| **ASTC 12×12** | `Thorough` | `9.56` / `9.92 ms` | `110 MP/s` | `10.65` / `11.14 ms` | `98 MP/s` | `36.7 dB` PSNR · `0.9440` SSIM · `2.03°` 法线 | -97.2% |
 
 #### HDR 真机实测（`1024×1024` RGBA16F，3 张语料）
 
 | 块尺寸 | 质量档位 | Vulkan `Mip 0` / 全 Mip | Vulkan 吞吐 | GLES3 `Mip 0` / 全 Mip | GLES3 吞吐 | 实测 HDR mPSNR | 显存节省（相对 RGBA16F） |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
 | **ASTC 4×4** | `Fast` | `0.49–0.99 ms` | **`1,059–2,119 MP/s`** | `1.47–1.49 ms` | `703–714 MP/s` | 0 非有限值 / 0 非法块 | -87.5% |
+| **ASTC 5×5** | `Fast` | `0.69` / `0.96 ms` | **`1,513 MP/s`** | `1.34` / `2.03 ms` | `785 MP/s` | `49.3 dB` | -92.0% |
+| **ASTC 5×5** | `Medium` | `3.66` / `3.73 ms` | `287 MP/s` | `4.13` / `4.83 ms` | `254 MP/s` | `50.3 dB` | -92.0% |
+| **ASTC 5×5** | `Thorough` | `11.88` / `12.02 ms` | `88 MP/s` | `13.20` / `13.72 ms` | `79 MP/s` | `51.1 dB` | -92.0% |
 | **ASTC 6×6** | `Fast` | `0.73` / `1.01 ms` | **`1,439 MP/s`** | `1.40` / `2.00 ms` | `751 MP/s` | `46.9 dB` | -94.4% |
 | **ASTC 6×6** | `Medium` | `4.17` / `4.34 ms` | `252 MP/s` | `4.78` / `5.59 ms` | `219 MP/s` | `47.9 dB` | -94.4% |
 | **ASTC 6×6** | `Thorough` | `15.14` / `15.44 ms` | `69 MP/s` | `14.93` / `15.65 ms` | `70 MP/s` | `48.5 dB` | -94.4% |
 | **ASTC 8×8** | `Fast` | `0.65` / `0.85 ms` | **`1,625 MP/s`** | `1.24` / `1.83 ms` | `842 MP/s` | `43.9 dB` | -96.9% |
 | **ASTC 8×8** | `Medium` | `2.93` / `3.03 ms` | `358 MP/s` | `3.57` / `3.74 ms` | `294 MP/s` | `44.9 dB` | -96.9% |
 | **ASTC 8×8** | `Thorough` | `13.85` / `13.98 ms` | `76 MP/s` | `15.13` / `15.30 ms` | `69 MP/s` | `45.6 dB` | -96.9% |
+| **ASTC 10×10** | `Fast` | `0.55` / `0.65 ms` | **`1,917 MP/s`** | `1.22` / `1.58 ms` | `857 MP/s` | `42.8 dB` | -98.0% |
+| **ASTC 10×10** | `Medium` | `2.42` / `2.55 ms` | `433 MP/s` | `3.25` / `3.61 ms` | `322 MP/s` | `43.1 dB` | -98.0% |
+| **ASTC 10×10** | `Thorough` | `12.78` / `12.84 ms` | `82 MP/s` | `14.71` / `15.04 ms` | `71 MP/s` | `43.8 dB` | -98.0% |
+| **ASTC 12×12** | `Fast` | `0.49` / `0.61 ms` | **`2,130 MP/s`** | `0.96` / `1.46 ms` | **`1,089 MP/s`** | `41.3 dB` | -98.6% |
+| **ASTC 12×12** | `Medium` | `3.02` / `3.03 ms` | `347 MP/s` | `3.54` / `4.00 ms` | `297 MP/s` | `42.4 dB` | -98.6% |
+| **ASTC 12×12** | `Thorough` | `15.60` / `15.52 ms` | `67 MP/s` | `15.39` / `15.78 ms` | `68 MP/s` | `42.7 dB` | -98.6% |
 
 **其他真机管线实测指标**：
 - **帧预算分条流式编码（`4×4`，`GpuStripHeight = 32`）**：Vulkan 与 OpenGLES3 下 Fast / Medium / Thorough 单帧 GPU 耗时稳定控制在 **`0.18–1.30 ms`（P95）**，与整图编码结果逐字节一致。
 - **GLES3 纯 GPU Mip 尾级传输（`5×5`–`12×12`）**：通过两步 `glCopyImageSubData` ASTC Scratch 直拷，非整除分辨率全 11 级 Mip 边缘与尾级传输耗时仅 **`0.08–0.20 ms`**（较传统 PBO 上传 `2.24–2.62 ms` 提速 **13–28×**）。
 
-> `6×6` 与 `8×8` 耗时为语料各图 `P50` GPU 时间戳的均值；`4×4` 展示全语料 `P50` 最小–最大区间。`6×6` LDR PSNR 均值按 16 张有限值图像统计（另有 2 张 UI 图像实现无损 `∞ dB` 重建）。
+> `5×5`–`12×12` 耗时为语料各图 `P50` GPU 时间戳的均值；`4×4` 展示全语料 `P50` 最小–最大区间。`5×5` 与 `6×6` LDR PSNR 均值按 16 张有限值图像统计（另有 2 张 UI 图像实现无损 `∞ dB` 重建）。
 
 ### CI 自动化基准测试（macOS Metal 与跨平台 CPU）
 
@@ -225,6 +243,7 @@ public void UpdateAtlasTile(CommandBuffer cmd, Texture tileSrc, Texture2D astcAt
 - **[架构与实现细节（docs/Architecture.md）](docs/Architecture.md)** — 数据流架构图、GPU Compute Shader 算法与寄存器优化、CPU 上下文池化与指令集分派，以及 GitHub Actions CI 流水线。
 - **[完整性能基准报告（docs/Benchmarks.md）](docs/Benchmarks.md)** — 全矩阵 GPU/CPU 硬件实测数据与 CI 基准历史。
 - **[GPU 质量与性能验收标准（docs/benchmarks/ASTC_GPU_Quality_Performance_Standard.md）](docs/benchmarks/ASTC_GPU_Quality_Performance_Standard.md)** — 21 张标准测试语料定义、质量与性能指标及 GPU 时间戳测量规程。
+- **[GPU 压缩贴图优化实践总结（docs/GPU-Compressed-Texture-Optimization-CN.md）](docs/GPU-Compressed-Texture-Optimization-CN.md)** — 全 6 种正方形块（`4×4`–`12×12`）分阶段优化手段与小米 14（Vulkan / OpenGLES3）真机验收实测汇总。
 - **[优化工程复盘（docs/Runtime-ASTC-Optimization-Retrospective-CN.md）](docs/Runtime-ASTC-Optimization-Retrospective-CN.md)** — 移动 GPU ASTC 编码器优化方法、寄存器/占用率调优与真机测量实践。
 - **[多平台 CI 与端到端测试指南（docs/CI_E2E_GUIDE.md）](docs/CI_E2E_GUIDE.md)** — GameCI EditMode 单元测试与 5 平台端到端构建配置说明。
 - **[更新日志（CHANGELOG.md）](Assets/ASTC%20Encoder/CHANGELOG.md)** — `com.aperture.astcenc` 版本变更记录。

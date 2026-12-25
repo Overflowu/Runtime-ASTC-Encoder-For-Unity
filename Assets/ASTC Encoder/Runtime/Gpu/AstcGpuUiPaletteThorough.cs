@@ -133,5 +133,16 @@ namespace Aperture.Astcenc.Runtime
             cmd.SetComputeBufferParam(shader, s_UiPaletteFinish, s_UiPaletteQueueRead, arguments.UiPaletteQueue);
             cmd.DispatchCompute(shader, s_UiPaletteFinish, arguments.UiPaletteDispatch, 0);
         }
+
+        private static void ReleaseUiPaletteThorough()
+        {
+            s_UiPaletteShader = null;
+            s_UiPaletteSelect = -1;
+            s_UiPaletteSelectIndirect = -1;
+            s_UiPaletteResolve = -1;
+            s_UiPaletteEncode = -1;
+            s_UiPaletteFinish = -1;
+            s_UiPaletteLoadAttempted = false;
+        }
     }
 }

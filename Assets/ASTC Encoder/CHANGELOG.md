@@ -2,6 +2,25 @@
 
 All notable changes to `com.aperture.astcenc` (Runtime ASTC Encoder for Unity) are documented in this file.
 
+## [2.3.3] - 2026-12-25
+
+### Added
+- **Dedicated Real-Time GPU Micro-Kernel Pipelines & Fused Mip Atlases for All 6 Square ASTC Block Sizes (`4x4`, `5x5`, `6x6`, `8x8`, `10x10`, `12x12` — LDR & HDR)**:
+  - Completed specialized zero-LDS micro-kernel pipelines (`Fast` / `Medium` / `Thorough`), queue compaction, and fused 11-level GPU mipmap atlases for every square block size across LDR (sRGB / Linear / Alpha / Normal) and HDR (`CEM 7/11/14/15`).
+  - Verified on real Android hardware (**Xiaomi 14 / Adreno 750 / Android 15**) across the full 21-asset `1024×1024` corpus (18 LDR + 3 HDR) on both **Vulkan** and **OpenGLES3**: sub-millisecond to ~1.5 ms `Fast` encoding (`0.49–1.19 ms` Vulkan / `0.84–1.49 ms` GLES3), `0.61–2.03 ms` full 11-mip chains, **0 illegal blocks**, **0 non-finite HDR outputs**, strict per-tier and cross-block bitrate monotonicity (`4x4 > 5x5 > 6x6 > 8x8 > 10x10 > 12x12`), and `< 0.005 dB` Vulkan/GLES3 cross-API parity.
+- **Zero-Readback Android OpenGLES3 Pure-GPU Mip-Tail & Edge Transfer (`libastc-gles-mip-tail.so`)**:
+  - Added native ARM64 Android plugin (`Native/Android/AstcGlesMipTail.cpp` + `AstcGlesMipTailTransfer`) using a two-step pure-GPU `glCopyImageSubData` ASTC scratch transfer to eliminate GLES3 PBO pipeline stalls (`2.24–2.62 ms → 0.08–0.20 ms`, 13–28× faster) for non-block-aligned dimensions (`5x5`–`12x12`) and full 11-level mip chains.
+- **Hardware GPU Timestamp Instrumentation (`libastc-gpu-timestamp.so`) & Frame-Budgeted Tiled Streaming**:
+  - Added Android ARM64 Vulkan / GLES3 GPU timestamp plugin (`AstcGpuTimestamp`) and incremental tiled strip streaming (`GpuStripHeight` in `AstcCompressionQueue`) keeping per-frame GPU latency within `0.18–1.30 ms` (P95) with byte-identical output.
+
+### Changed & Optimized
+- **Complete `AstcComputeShaderStripper` Coverage**: Extended build-time `IPreprocessComputeShaders` stripping to cover all dedicated `5x5`–`12x12` LDR/HDR compute shaders (`AstcLdr{5,6,8,10,12}*`, `AstcHdr{5,6,8,10,12}*`), `AstcGpuHdrMipPair`, 4x4 specialized helpers, and automatic exclusion of acceptance-only `AstcStandardChainEvidence` from production builds.
+- **Unity 2022.3.61f1 CI Compatibility**: Upgraded project baseline to Unity `2022.3.61f1`, sanitized Tuanjie-only modules and registry URLs for GameCI builds, and expanded `verify-shaders-and-code.yml` to preprocess all 150 compute shaders under `Runtime/Resources/`.
+
+### Fixed
+- Restored all 22 missing Unity `.meta` files under `Assets/ASTC Encoder/` to guarantee deterministic UPM GUIDs and pass CI metadata verification.
+- Released remaining `4x4` static compute shader cache references (`AstcGpuHdrFastQueue4x4`, `AstcGpuNaturalMedium4x4`, `AstcGpuNaturalThorough4x4`, `AstcGpuUiPaletteThorough`, `AstcGpuNormal4x4.Suffix`) in `AstcGpuBackend.ReleaseCache()`.
+
 ## [2.3.2] - 2026-12-01
 
 ### Added
