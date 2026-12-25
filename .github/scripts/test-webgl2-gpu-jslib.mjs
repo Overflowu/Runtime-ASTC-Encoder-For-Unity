@@ -509,16 +509,19 @@ class MockWebGL2Context {
       const dstTex = this.texUnits.get(this.params.get(this.ACTIVE_TEXTURE))[bindTarget];
       if (dstTex && dstTex.levelDims && dstTex.levelDims.has(level)) {
         const [dstW, dstH] = dstTex.levelDims.get(level);
-        assert.ok(w % bDim === 0 || xoff + w === dstW,
-          `compressedTexSubImage width ${w} at xoff ${xoff} violates ASTC ${bDim}x${bDim} rule for dstW ${dstW}`);
-        assert.ok(h % bDim === 0 || yoff + h === dstH,
-          `compressedTexSubImage height ${h} at yoff ${yoff} violates ASTC ${bDim}x${bDim} rule for dstH ${dstH}`);
+        const wOk = (w % bDim === 0);
+        const hOk = (h % bDim === 0);
+        // Mirror Chromium/ANGLE WEBGL_compressed_texture_astc ValidateCompressedTexSubDimensions:
+        // either both w & h are block multiples, OR both edges reach the texture boundary.
+        assert.ok((wOk && hOk) || (xoff + w === dstW && yoff + h === dstH),
+          `compressedTexSubImage (${xoff},${yoff},${w},${h}) violates Chromium ASTC ${bDim}x${bDim} sub-rect rule for ${dstW}x${dstH}`);
       }
     }
     assert.equal(imageSize, Math.ceil(w / bDim) * Math.ceil(h / bDim) * depth * 16);
 
     this.uploads.push({
       fn, target, level, xoff, yoff, zoff, w, h, depth, format, imageSize,
+      pboId: pbo.id,
       firstByte: pbo.data[offset]
     });
   }
@@ -595,6 +598,9 @@ function runMockSuite() {
   };
 
   const src2D = makeSourceTex(gl, true);
+  const src2D_B = makeSourceTex(gl, true);
+  src2D_B.params.set(gl.TEXTURE_BASE_LEVEL, 2);
+  src2D_B.params.set(gl.TEXTURE_MAX_LEVEL, 5);
   const dstImmutable2D = makeSourceTex(gl, true);
   const dstMutable2D = makeSourceTex(gl, false);
   const srcCube = makeSourceTex(gl, true);
@@ -612,7 +618,8 @@ function runMockSuite() {
         4: srcCube,
         5: dstCube,
         6: srcArr,
-        7: dstArr
+        7: dstArr,
+        8: src2D_B
       }
     },
     HEAPU8: heap,
@@ -621,6 +628,7 @@ function runMockSuite() {
 
   const baselineState = gl.snapshotFullState();
   const baselineSrcParams = Object.fromEntries(src2D.params.entries());
+  const baselineSrcBParams = Object.fromEntries(src2D_B.params.entries());
 
   // 1. Capabilities & KHR_parallel_shader_compile non-blocking preload
   assert.equal(library.AstcWebGL2_IsSupported(), 1);
@@ -665,8 +673,11 @@ function runMockSuite() {
   const encDraw0 = gl.drawLog.find((d) => '_AstcSourceTex' in d.uniforms).uniforms;
   assert.deepEqual(
     Object.keys(encDraw0).sort(),
-    ['_AstcIsSRGB', '_AstcMipLevel', '_AstcMode', '_AstcSourceTex', '_AstcSrcHeight', '_AstcSrcWidth', '_AstcUseAlphaWeight']
+    ['_AstcBlockOffsetY', '_AstcIsSRGB', '_AstcMipLevel', '_AstcMode', '_AstcSourceTex', '_AstcSrcHeight', '_AstcSrcWidth', '_AstcUseAlphaWeight']
   );
+  // Verify Dual-PBO ping-pong alternated between two distinct PBO buffers across consecutive mips
+  assert.notEqual(gl.uploads[0].pboId, gl.uploads[1].pboId, 'Consecutive mips must ping-pong between two distinct PBOs');
+  assert.equal(gl.uploads[0].pboId, gl.uploads[2].pboId, 'Dual-PBO ring wraps back to slot 0 on mip 2');
   const mipDraw0 = gl.drawLog.find((d) => '_MipSrcTex' in d.uniforms).uniforms;
   assert.deepEqual(
     Object.keys(mipDraw0).sort(),
@@ -744,6 +755,58 @@ function runMockSuite() {
   assert.equal(gl.uploads.length, 6);
   assert.equal(gl.uploads[0].fn, 'sub3d');
   assert.equal(gl.uploads[4].zoff, 2);
+  assert.deepEqual(gl.snapshotFullState(), baselineState);
+
+  // 4b. Re-entrant Batch GL State (BeginBatch/EndBatch) + multi-source-texture param restoration + Strip & MipTail tiling
+  gl.uploads = [];
+  gl.drawLog = [];
+  assert.equal(library.AstcWebGL2_BeginBatch(), 1, 'Outer BeginBatch returns depth 1');
+  assert.equal(library.AstcWebGL2_BeginBatch(), 2, 'Nested BeginBatch returns depth 2');
+  assert.equal(library.AstcWebGL2_EncodeToTexture(12, 100, 1, 0, 0, 2, 0, 0, 16, 16, 1, 0, 0, 0, 0, 0, 0), 1);
+  assert.equal(library.AstcWebGL2_EncodeToTexture(12, 100, 8, 0, 0, 2, 0, 0, 16, 16, 1, 0, 0, 0, 0, 0, 0), 1);
+  // While inside batch, GL state stays in pipeline mode (BLEND disabled)
+  assert.equal(gl.isEnabled(gl.BLEND), false, 'Pipeline state remains active inside BeginBatch');
+  assert.equal(library.AstcWebGL2_EndBatch(), 1, 'Inner EndBatch decrements to depth 1 without restoring yet');
+  assert.equal(gl.isEnabled(gl.BLEND), false, 'GL state not restored until outermost EndBatch');
+  assert.equal(library.AstcWebGL2_EndBatch(), 0, 'Outermost EndBatch restores full GL state');
+  assert.deepEqual(gl.snapshotFullState(), baselineState, 'GLctx state must be 100% restored after batched multi-texture encode');
+  assert.deepEqual(Object.fromEntries(src2D.params.entries()), baselineSrcParams, 'src2D params must be 100% restored after batch');
+  assert.deepEqual(Object.fromEntries(src2D_B.params.entries()), baselineSrcBParams, 'src2D_B params must be 100% restored after batch');
+
+  // 4c. Strip-tiled Y encoding:
+  //   (i) Block-multiple width (16x16 @ ASTC_4x4): direct per-strip compressedTexSubImage2D uploads
+  dstImmutable2D.levelDims = new Map([[0, [16, 16]]]);
+  gl.uploads = [];
+  gl.drawLog = [];
+  assert.equal(library.AstcWebGL2_EncodeStripToTexture(12, 1, 0, 0, 0, 2, 0, 0, 0, 16, 16, 0, 8, 0, 1, 0, 0, 0), 1);
+  assert.equal(library.AstcWebGL2_EncodeStripToTexture(12, 1, 0, 0, 0, 2, 0, 0, 0, 16, 16, 8, 8, 0, 1, 0, 0, 0), 1);
+  assert.equal(gl.uploads.length, 2, 'Block-multiple width uploads each strip directly');
+  assert.equal(gl.uploads[0].yoff, 0);
+  assert.equal(gl.uploads[0].h, 8);
+  assert.equal(gl.uploads[1].yoff, 8);
+  assert.equal(gl.uploads[1].h, 8);
+  assert.equal(gl.drawLog[0].uniforms._AstcBlockOffsetY, 0);
+  assert.equal(gl.drawLog[1].uniforms._AstcBlockOffsetY, 2);
+
+  //   (ii) Non-block-multiple width (13x11 @ ASTC_6x6): stages into stripPbo and commits full mip on final strip + MipTail (mips 1..3)
+  dstImmutable2D.levelDims = new Map([[0, [13, 11]], [1, [6, 5]], [2, [3, 2]], [3, [1, 1]]]);
+  gl.uploads = [];
+  gl.drawLog = [];
+  assert.equal(library.AstcWebGL2_EncodeStripToTexture(12, 1, 0, 0, 0, 2, 0, 0, 0, 13, 11, 0, 6, 2, 1, 1, 0, 1), 1);
+  assert.equal(gl.uploads.length, 0, 'Non-block-multiple intermediate strip stages into stripPbo without violating ASTC sub-rect rule');
+  assert.equal(library.AstcWebGL2_EncodeStripToTexture(12, 1, 0, 0, 0, 2, 0, 0, 0, 13, 11, 6, 5, 2, 1, 1, 0, 1), 1);
+  assert.equal(library.AstcWebGL2_EncodeMipTailToTexture(12, 100, 1, 0, 0, 2, 0, 0, 13, 11, 1, 4, 1, 2, 1, 1, 0, 1), 1);
+  assert.equal(gl.drawLog[0].uniforms._AstcSrcHeight, 11, 'Strip encode passes full mipH for exact bottom-edge clamping');
+  assert.equal(gl.drawLog[0].uniforms._AstcBlockOffsetY, 0);
+  assert.equal(gl.drawLog[1].uniforms._AstcBlockOffsetY, 1, 'Second 6x6 strip offsets block Y by 1');
+  assert.equal(gl.uploads.length, 4, '1 committed full-mip0 upload from stripPbo + 3 tail mips (1, 2, 3)');
+  assert.equal(gl.uploads[0].yoff, 0);
+  assert.equal(gl.uploads[0].w, 13);
+  assert.equal(gl.uploads[0].h, 11);
+  assert.equal(gl.uploads[0].imageSize, 3 * 2 * 16);
+  assert.equal(gl.uploads[1].level, 1);
+  assert.equal(gl.uploads[3].level, 3);
+  dstImmutable2D.levelDims = null;
   assert.deepEqual(gl.snapshotFullState(), baselineState);
 
   // 5. Sync & Non-blocking Async Byte Readback WITHOUT WEBGL_compressed_texture_astc (Desktop browser scenario!)

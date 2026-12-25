@@ -235,6 +235,8 @@ namespace Aperture.Astcenc.Runtime
             AstcGpuBackend.HdrArguments batchHdrArguments = null;
             AstcGpuBackend.HdrArguments batchLdrTierArguments = null;
             AstcGpuBackend.HdrArguments batchHdrFastArguments = null;
+            AstcWebGLGpuBackend.BatchScope webglBatchScope = default;
+            bool hasWebGLBatch = false;
 #if ASTC_GPU_ACCEPTANCE
             bool ownedHdrFastQueue = !DisableOwnedHdrFastQueueForProbe;
 #else
@@ -244,6 +246,12 @@ namespace Aperture.Astcenc.Runtime
             try
             {
                 bool tiled = TryScheduleStrip(timestamp, out submittedDirectBatch);
+                if (!tiled && AstcWebGLGpuBackend.IsActivePlatform &&
+                    (m_GpuQueues[0].Count + m_GpuQueues[1].Count + m_GpuQueues[2].Count) > 0)
+                {
+                    webglBatchScope = AstcWebGLGpuBackend.BeginBatchScope();
+                    hasWebGLBatch = true;
+                }
                 while (!tiled && TryPeekHighestPriority(m_GpuQueues, out PendingJob nextGpu))
                 {
                     if (nextGpu.CancellationToken.IsCancellationRequested)
@@ -408,6 +416,10 @@ namespace Aperture.Astcenc.Runtime
             }
             finally
             {
+                if (hasWebGLBatch)
+                {
+                    webglBatchScope.Dispose();
+                }
                 if (batchGlesTails != null)
                 {
                     for (int i = 0; i < batchGlesTails.Count; i++)

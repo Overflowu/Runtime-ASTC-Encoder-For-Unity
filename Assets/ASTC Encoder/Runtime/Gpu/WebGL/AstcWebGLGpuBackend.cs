@@ -31,6 +31,8 @@ namespace Aperture.Astcenc.Runtime
 
         private const int k_MipProgramKeyLdr = 100;
         private const int k_MipProgramKeyHdr = 101;
+        private const int k_Fast4x4RgbaProgramKey = 110;
+        private const int k_Fast4x4NormalProgramKey = 111;
 
 #if UNITY_WEBGL && !UNITY_EDITOR
         [DllImport("__Internal")]
@@ -55,6 +57,12 @@ namespace Aperture.Astcenc.Runtime
         private static extern void AstcWebGL2_ReleaseCache();
 
         [DllImport("__Internal")]
+        private static extern int AstcWebGL2_BeginBatch();
+
+        [DllImport("__Internal")]
+        private static extern int AstcWebGL2_EndBatch();
+
+        [DllImport("__Internal")]
         private static extern int AstcWebGL2_EncodeToTexture(
             int encodeProgKey,
             int mipProgKey,
@@ -68,6 +76,48 @@ namespace Aperture.Astcenc.Runtime
             int height,
             int mipCount,
             int generateMipmaps,
+            int blockSlot,
+            int mode,
+            int isSrgb,
+            int isHdr,
+            int useAlphaWeight);
+
+        [DllImport("__Internal")]
+        private static extern int AstcWebGL2_EncodeMipTailToTexture(
+            int encodeProgKey,
+            int mipProgKey,
+            int srcTexId,
+            int srcKind,
+            int srcSlice,
+            int dstTexId,
+            int dstKind,
+            int dstSlice,
+            int width,
+            int height,
+            int startMip,
+            int mipCount,
+            int generateMipmaps,
+            int blockSlot,
+            int mode,
+            int isSrgb,
+            int isHdr,
+            int useAlphaWeight);
+
+        [DllImport("__Internal")]
+        private static extern int AstcWebGL2_EncodeStripToTexture(
+            int encodeProgKey,
+            int srcTexId,
+            int srcKind,
+            int srcSlice,
+            int srcMip,
+            int dstTexId,
+            int dstKind,
+            int dstSlice,
+            int dstMip,
+            int mipW,
+            int mipH,
+            int stripY,
+            int stripH,
             int blockSlot,
             int mode,
             int isSrgb,
@@ -354,7 +404,16 @@ namespace Aperture.Astcenc.Runtime
                     if (!AstcStripConfig.IsQualityTierEnabled(tier))
                         continue;
 
-                    EnsureEncodeProgramRegistered(slot, blockSize, isHdr, tierQualities[tier], tier, asyncCompile: true);
+                    if (!isHdr && slot == 0 && tier == 0u)
+                    {
+                        EnsureEncodeProgramRegistered(slot, blockSize, false, tierQualities[tier], tier, k_ModeLdrRgb, asyncCompile: true);
+                        EnsureEncodeProgramRegistered(slot, blockSize, false, tierQualities[tier], tier, k_ModeLdrRgba, asyncCompile: true);
+                        EnsureEncodeProgramRegistered(slot, blockSize, false, tierQualities[tier], tier, k_ModeLdrNormal, asyncCompile: true);
+                    }
+                    else
+                    {
+                        EnsureEncodeProgramRegistered(slot, blockSize, isHdr, tierQualities[tier], tier, isHdr ? k_ModeHdrRgba : k_ModeLdrRgba, asyncCompile: true);
+                    }
                 }
             }
 
@@ -377,6 +436,48 @@ namespace Aperture.Astcenc.Runtime
                 AstcWebGL2_ReleaseCache();
             }
 #endif
+        }
+
+        internal readonly struct BatchScope : IDisposable
+        {
+            private readonly bool m_Active;
+
+            internal BatchScope(bool active)
+            {
+                m_Active = active;
+            }
+
+            public void Dispose()
+            {
+                if (m_Active)
+                {
+                    EndBatch();
+                }
+            }
+        }
+
+        internal static bool BeginBatch()
+        {
+#if UNITY_WEBGL && !UNITY_EDITOR
+            return IsSupported && AstcWebGL2_BeginBatch() > 0;
+#else
+            return false;
+#endif
+        }
+
+        internal static void EndBatch()
+        {
+#if UNITY_WEBGL && !UNITY_EDITOR
+            if (IsActivePlatform)
+            {
+                AstcWebGL2_EndBatch();
+            }
+#endif
+        }
+
+        internal static BatchScope BeginBatchScope()
+        {
+            return new BatchScope(BeginBatch());
         }
 
         internal static Texture2D CompressToTexture(Texture source, AstcCompressOptions options)
@@ -413,7 +514,7 @@ namespace Aperture.Astcenc.Runtime
             }
 
             int mipCount = ResolveEffectiveMipCount(source, textureType, includeMipmaps, generateMipmaps, out bool willGenMips);
-            int encodeProgKey = EnsureEncodeProgramRegistered(slot, blockSize, isHdr, quality, qualityTier, asyncCompile: false);
+            int encodeProgKey = EnsureEncodeProgramRegistered(slot, blockSize, isHdr, quality, qualityTier, mode, asyncCompile: false);
             if (encodeProgKey < 0)
             {
                 Debug.LogError($"Failed to compile WebGL2 ASTC encoder shader for {blockSize} (HDR={isHdr}, tier={qualityTier}).");
@@ -521,7 +622,7 @@ namespace Aperture.Astcenc.Runtime
             int mipCount = ResolveEffectiveMipCount(source, textureType, includeMipmaps, generateMipmaps, out bool willGenMips);
 
             // If KHR_parallel_shader_compile is available, compile asynchronously across frames before drawing.
-            int encodeProgKey = EnsureEncodeProgramRegistered(slot, blockSize, isHdr, quality, qualityTier, asyncCompile: true);
+            int encodeProgKey = EnsureEncodeProgramRegistered(slot, blockSize, isHdr, quality, qualityTier, mode, asyncCompile: true);
             if (encodeProgKey < 0)
             {
                 Debug.LogError($"Failed to compile WebGL2 ASTC encoder shader for {blockSize} (HDR={isHdr}, tier={qualityTier}).");
@@ -549,9 +650,128 @@ namespace Aperture.Astcenc.Runtime
                 return null;
             }
 
-            Texture2D dst = CreateInitializedDestinationTexture2D(source.width, source.height, astcFormat, mipCount, source.name, out int dstTexId);
+            int width = source.width;
+            int height = source.height;
+            Texture2D dst = CreateInitializedDestinationTexture2D(width, height, astcFormat, mipCount, source.name, out int dstTexId);
             if (dst == null)
                 return null;
+
+            long mip0Texels = (long)width * height;
+            bool shouldTileMip0 = (qualityTier >= 1u && mip0Texels >= 512L * 512L)
+                               || (qualityTier == 0u && mip0Texels >= 2048L * 2048L);
+            if (shouldTileMip0 && Encoder.GetBlockSize(blockSize, out _, out uint blockY, out _))
+            {
+                int bDim = (int)blockY;
+                long stripTexelBudget = qualityTier >= 2u ? 65536L : (qualityTier == 1u ? 262144L : 1048576L);
+                int targetRows = Math.Max(bDim, (int)(stripTexelBudget / Math.Max(1, width)));
+                int stripH = Math.Max(bDim, (targetRows / bDim) * bDim);
+
+                if (stripH < height)
+                {
+                    try
+                    {
+                        for (int stripY = 0; stripY < height; stripY += stripH)
+                        {
+                            if (stripY > 0)
+                            {
+                                await Task.Yield();
+                                cancellationToken.ThrowIfCancellationRequested();
+                                if (source == null)
+                                {
+                                    UnityEngine.Object.DestroyImmediate(dst);
+                                    return null;
+                                }
+                                srcTexId = EnsureNativeTextureId(source);
+                                if (srcTexId <= 0)
+                                {
+                                    UnityEngine.Object.DestroyImmediate(dst);
+                                    return null;
+                                }
+                            }
+
+                            int curStripH = Math.Min(stripH, height - stripY);
+                            int okStrip = AstcWebGL2_EncodeStripToTexture(
+                                encodeProgKey,
+                                srcTexId,
+                                k_TexKind2D,
+                                0,
+                                0,
+                                dstTexId,
+                                k_TexKind2D,
+                                0,
+                                0,
+                                width,
+                                height,
+                                stripY,
+                                curStripH,
+                                slot,
+                                mode,
+                                isSrgb ? 1 : 0,
+                                isHdr ? 1 : 0,
+                                useAlphaWeight ? 1 : 0);
+
+                            if (okStrip == 0)
+                            {
+                                UnityEngine.Object.DestroyImmediate(dst);
+                                Debug.LogError($"WebGL2 strip-tiled async ASTC compression failed at stripY={stripY}.");
+                                return null;
+                            }
+                        }
+
+                        if (mipCount > 1)
+                        {
+                            await Task.Yield();
+                            cancellationToken.ThrowIfCancellationRequested();
+                            if (source == null)
+                            {
+                                UnityEngine.Object.DestroyImmediate(dst);
+                                return null;
+                            }
+                            srcTexId = EnsureNativeTextureId(source);
+                            if (srcTexId <= 0)
+                            {
+                                UnityEngine.Object.DestroyImmediate(dst);
+                                return null;
+                            }
+
+                            int okTail = AstcWebGL2_EncodeMipTailToTexture(
+                                encodeProgKey,
+                                mipProgKey,
+                                srcTexId,
+                                k_TexKind2D,
+                                0,
+                                dstTexId,
+                                k_TexKind2D,
+                                0,
+                                width,
+                                height,
+                                1,
+                                mipCount,
+                                willGenMips ? 1 : 0,
+                                slot,
+                                mode,
+                                isSrgb ? 1 : 0,
+                                isHdr ? 1 : 0,
+                                useAlphaWeight ? 1 : 0);
+
+                            if (okTail == 0)
+                            {
+                                UnityEngine.Object.DestroyImmediate(dst);
+                                Debug.LogError("WebGL2 strip-tiled async ASTC mip tail compression failed.");
+                                return null;
+                            }
+                        }
+
+                        return dst;
+                    }
+                    catch
+                    {
+                        if (dst != null)
+                            UnityEngine.Object.DestroyImmediate(dst);
+                        throw;
+                    }
+                }
+            }
 
             int ok = AstcWebGL2_EncodeToTexture(
                 encodeProgKey,
@@ -562,8 +782,8 @@ namespace Aperture.Astcenc.Runtime
                 dstTexId,
                 k_TexKind2D,
                 0,
-                source.width,
-                source.height,
+                width,
+                height,
                 mipCount,
                 willGenMips ? 1 : 0,
                 slot,
@@ -815,7 +1035,7 @@ namespace Aperture.Astcenc.Runtime
             uint qualityTier = MapQualityTier(quality);
             int mipCount = ResolveEffectiveMipCount(source, textureType, includeMipmaps, generateMipmaps, out bool willGenMips);
 
-            int encodeProgKey = EnsureEncodeProgramRegistered(slot, blockSize, isHdr, quality, qualityTier, asyncCompile: false);
+            int encodeProgKey = EnsureEncodeProgramRegistered(slot, blockSize, isHdr, quality, qualityTier, mode, asyncCompile: false);
             if (encodeProgKey < 0)
                 return null;
 
@@ -927,7 +1147,7 @@ namespace Aperture.Astcenc.Runtime
             uint qualityTier = MapQualityTier(quality);
             int mipCount = ResolveEffectiveMipCount(source, textureType, includeMipmaps, generateMipmaps, out bool willGenMips);
 
-            int encodeProgKey = EnsureEncodeProgramRegistered(slot, blockSize, isHdr, quality, qualityTier, asyncCompile: true);
+            int encodeProgKey = EnsureEncodeProgramRegistered(slot, blockSize, isHdr, quality, qualityTier, mode, asyncCompile: true);
             if (encodeProgKey < 0 || !await WaitProgramReadyAsync(encodeProgKey, cancellationToken))
                 return null;
 
@@ -1056,7 +1276,7 @@ namespace Aperture.Astcenc.Runtime
             uint qualityTier = MapQualityTier(quality);
             int mipCount = ResolveEffectiveMipCount(source, textureType, includeMipmaps, generateMipmaps, out bool willGenMips);
 
-            int encodeProgKey = EnsureEncodeProgramRegistered(slot, blockSize, isHdr, quality, qualityTier, asyncCompile: false);
+            int encodeProgKey = EnsureEncodeProgramRegistered(slot, blockSize, isHdr, quality, qualityTier, mode, asyncCompile: false);
             if (encodeProgKey < 0)
                 return null;
 
@@ -1169,7 +1389,7 @@ namespace Aperture.Astcenc.Runtime
             uint qualityTier = MapQualityTier(quality);
             int mipCount = ResolveEffectiveMipCount(source, textureType, includeMipmaps, generateMipmaps, out bool willGenMips);
 
-            int encodeProgKey = EnsureEncodeProgramRegistered(slot, blockSize, isHdr, quality, qualityTier, asyncCompile: true);
+            int encodeProgKey = EnsureEncodeProgramRegistered(slot, blockSize, isHdr, quality, qualityTier, mode, asyncCompile: true);
             if (encodeProgKey < 0 || !await WaitProgramReadyAsync(encodeProgKey, cancellationToken))
                 return null;
 
@@ -1341,7 +1561,7 @@ namespace Aperture.Astcenc.Runtime
                 return null;
             int totalBytes = totalBlocks * k_BytesPerBlock;
 
-            int encodeProgKey = EnsureEncodeProgramRegistered(slot, blockSize, isHdr, quality, qualityTier, asyncCompile: false);
+            int encodeProgKey = EnsureEncodeProgramRegistered(slot, blockSize, isHdr, quality, qualityTier, mode, asyncCompile: false);
             if (encodeProgKey < 0)
             {
                 Debug.LogError($"Failed to compile WebGL2 ASTC encoder shader for {blockSize} (HDR={isHdr}, tier={qualityTier}).");
@@ -1496,7 +1716,7 @@ namespace Aperture.Astcenc.Runtime
                 return null;
             int totalBytes = totalBlocks * k_BytesPerBlock;
 
-            int encodeProgKey = EnsureEncodeProgramRegistered(slot, blockSize, isHdr, quality, qualityTier, asyncCompile: true);
+            int encodeProgKey = EnsureEncodeProgramRegistered(slot, blockSize, isHdr, quality, qualityTier, mode, asyncCompile: true);
             if (encodeProgKey < 0 || !await WaitProgramReadyAsync(encodeProgKey, cancellationToken))
                 return null;
 
@@ -1861,7 +2081,7 @@ namespace Aperture.Astcenc.Runtime
             int sourceSlice,
             int destSlice)
         {
-            int encodeProgKey = EnsureEncodeProgramRegistered(slot, blockSize, isHdr, quality, qualityTier, asyncCompile: false);
+            int encodeProgKey = EnsureEncodeProgramRegistered(slot, blockSize, isHdr, quality, qualityTier, mode, asyncCompile: false);
             if (encodeProgKey < 0)
                 return false;
 
@@ -2012,14 +2232,23 @@ namespace Aperture.Astcenc.Runtime
             bool isHdr,
             CompressQuality quality,
             uint qualityTier,
+            int mode,
             bool asyncCompile)
         {
-            int key = slot * 6 + (isHdr ? 3 : 0) + (int)qualityTier;
+            int key;
+            if (!isHdr && slot == 0 && qualityTier == 0u)
+            {
+                key = mode == k_ModeLdrRgb ? 0 : (mode == k_ModeLdrNormal ? k_Fast4x4NormalProgramKey : k_Fast4x4RgbaProgramKey);
+            }
+            else
+            {
+                key = slot * 6 + (isHdr ? 3 : 0) + (int)qualityTier;
+            }
             if (AstcWebGL2_HasProgram(key) != 0)
                 return key;
 
             string vs = AstcWebGL2Shaders.GetFullscreenVertexShader();
-            string fs = AstcWebGL2Shaders.GetEncodeFragmentShader(blockSize, isHdr, quality);
+            string fs = AstcWebGL2Shaders.GetEncodeFragmentShaderForMode(blockSize, isHdr, quality, mode);
             if (string.IsNullOrEmpty(vs) || string.IsNullOrEmpty(fs))
                 return -1;
 

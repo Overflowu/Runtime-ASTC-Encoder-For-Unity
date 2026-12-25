@@ -24,6 +24,7 @@ import platform
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -473,6 +474,7 @@ def resolve_tools(args: argparse.Namespace) -> ToolPaths:
 def build_encode_hlsl(bx: int, by: int, is_hdr: bool, quality_tier: int) -> str:
     defines = [
         "#define SHADER_API_GLES3 1",
+        "#define ASTC_WEBGL2 1",
         f"#define BLOCK_X {bx}",
         f"#define BLOCK_Y {by}",
     ]
@@ -518,14 +520,38 @@ uint _AstcMipLevel;
 uint _AstcMode;
 uint _AstcIsSRGB;
 uint _AstcUseAlphaWeight;
+uint _AstcBlockOffsetY;
 static const uint _AstcQuality = {quality_tier}u;
 
 #include "AstcGpuCore.hlsl"
 {extra_include}
 uint4 FragMain(float4 svPos : SV_Position) : SV_Target0
 {{
-    uint2 bxy = uint2(svPos.xy);
+    uint2 bxy = uint2(svPos.xy) + uint2(0u, _AstcBlockOffsetY);
     return {encode_expr};
+}}
+"""
+
+
+def build_ldr_fast4x4_hlsl(mode_index: int) -> str:
+    extra_uniform = "uint _AstcUseAlphaWeight;\n" if mode_index == 1 else ""
+    return f"""#define SHADER_API_GLES3 1
+#define ASTC_FAST4_WEBGL_MODE {mode_index}
+
+Texture2D<float4> _AstcSourceTex : register(t0);
+
+uint _AstcSrcWidth;
+uint _AstcSrcHeight;
+uint _AstcMipLevel;
+uint _AstcIsSRGB;
+{extra_uniform}uint _AstcBlockOffsetY;
+
+#include "AstcGpuLdrFast4x4WebGL.hlsl"
+
+uint4 FragMain(float4 svPos : SV_Position) : SV_Target0
+{{
+    uint2 bxy = uint2(svPos.xy) + uint2(0u, _AstcBlockOffsetY);
+    return AstcEncodeLdrFast4x4WebGL(bxy);
 }}
 """
 
@@ -622,6 +648,277 @@ def _hoist_readonly_const_tables(glsl: str) -> str:
     return "\n".join(lines)
 
 
+GLSL_ES300_RESERVED = frozenset({
+    # Keywords & qualifiers
+    "attribute", "const", "uniform", "varying", "layout", "centroid", "flat", "smooth",
+    "break", "continue", "do", "for", "while", "switch", "case", "default",
+    "if", "else", "in", "out", "inout", "true", "false", "invariant", "discard", "return",
+    "lowp", "mediump", "highp", "precision", "struct",
+    # Future reserved keywords in GLSL ES 3.00 §3.6
+    "common", "partition", "active", "asm", "class", "union", "enum", "typedef", "template",
+    "this", "packed", "goto", "inline", "noinline", "volatile", "public", "static", "extern",
+    "external", "interface", "long", "short", "double", "half", "fixed", "unsigned", "superp",
+    "input", "output", "hvec2", "hvec3", "hvec4", "dvec2", "dvec3", "dvec4", "fvec2", "fvec3",
+    "fvec4", "sampler3DRect", "filter", "sizeof", "cast", "namespace", "using", "resource",
+    "patch", "sample", "subroutine", "coherent", "restrict", "readonly", "writeonly",
+    # Types
+    "void", "bool", "int", "uint", "float",
+    "vec2", "vec3", "vec4", "bvec2", "bvec3", "bvec4",
+    "ivec2", "ivec3", "ivec4", "uvec2", "uvec3", "uvec4",
+    "mat2", "mat3", "mat4", "mat2x2", "mat2x3", "mat2x4",
+    "mat3x2", "mat3x3", "mat3x4", "mat4x2", "mat4x3", "mat4x4",
+    "sampler2D", "sampler3D", "samplerCube", "sampler2DShadow", "samplerCubeShadow",
+    "sampler2DArray", "sampler2DArrayShadow", "isampler2D", "isampler3D", "isamplerCube",
+    "isampler2DArray", "usampler2D", "usampler3D", "usamplerCube", "usampler2DArray",
+    # Built-in functions
+    "radians", "degrees", "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh",
+    "asinh", "acosh", "atanh", "pow", "exp", "log", "exp2", "log2", "sqrt", "inversesqrt",
+    "abs", "sign", "floor", "trunc", "round", "roundEven", "ceil", "fract", "mod", "modf",
+    "min", "max", "clamp", "mix", "step", "smoothstep", "isnan", "isinf",
+    "floatBitsToInt", "floatBitsToUint", "intBitsToFloat", "uintBitsToFloat",
+    "packSnorm2x16", "unpackSnorm2x16", "packUnorm2x16", "unpackUnorm2x16",
+    "packHalf2x16", "unpackHalf2x16",
+    "length", "distance", "dot", "cross", "normalize", "faceforward", "reflect", "refract",
+    "matrixCompMult", "outerProduct", "transpose", "determinant", "inverse",
+    "lessThan", "lessThanEqual", "greaterThan", "greaterThanEqual", "equal", "notEqual",
+    "any", "all", "not",
+    "textureSize", "texture", "textureProj", "textureLod", "textureOffset", "texelFetch",
+    "texelFetchOffset", "textureProjOffset", "textureLodOffset", "textureProjLod",
+    "textureProjLodOffset", "textureGrad", "textureGradOffset", "textureProjGrad",
+    "textureProjGradOffset",
+    "dFdx", "dFdy", "fwidth",
+    # Entry point & layout qualifiers
+    "main", "location", "std140", "shared", "row_major", "column_major",
+    # Built-in variables
+    "gl_Position", "gl_PointSize", "gl_VertexID", "gl_InstanceID",
+    "gl_FragCoord", "gl_FrontFacing", "gl_FragDepth", "gl_PointCoord",
+})
+
+_GLSL_TOKEN_RE = re.compile(
+    r"(?P<FLOAT>(?:\d+\.\d*(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+)[fF]?)"
+    r"|(?P<INT>(?:0[xX][0-9a-fA-F]+|\d+)[uU]?)"
+    r"|(?P<IDENT>[A-Za-z_][A-Za-z0-9_]*)"
+    r"|(?P<OP><<=|>>=|\+=|-=|\*=|/=|%=|&=|\|=|\^=|<<|>>|<=|>=|==|!=|&&|\|\||\^\^|\+\+|--|[+\-*/%&|^~!?:=<>.,;()\[\]{}])"
+    r"|(?P<WS>\s+)"
+)
+
+_SWIZZLE_RE = re.compile(r"^(?:[xyzw]{1,4}|[rgba]{1,4}|[stpq]{1,4})$")
+_HIGHP_FLOAT_TYPES = frozenset({"float", "vec2", "vec3", "vec4", "mat2", "mat3", "mat4"})
+_MERGE_OP_PAIRS = frozenset({
+    ("+", "+"), ("-", "-"), ("<", "<"), (">", ">"), ("&", "&"), ("|", "|"), ("^", "^"),
+    ("=", "="), ("!", "="), ("<", "="), (">", "="), ("+", "="), ("-", "="), ("*", "="),
+    ("/", "="), ("%", "="), ("&", "="), ("|", "="), ("^", "="), ("/", "/"), ("/", "*"),
+    ("<<", "="), (">>", "="),
+})
+
+
+def _shorten_float32_literal(tok: str) -> str:
+    raw = tok.rstrip("fF")
+    val = float(raw)
+    f32_bytes = struct.pack("<f", val)
+    f32_val = struct.unpack("<f", f32_bytes)[0]
+    if f32_val == 0.0:
+        return "0.0"
+
+    candidates = [raw]
+    for digits in range(1, 10):
+        s = f"{f32_val:.{digits}g}"
+        s = re.sub(r"e([+-])0+(\d)", r"e\1\2", s)
+        s = s.replace("e+", "e")
+        if "." not in s and "e" not in s:
+            s += ".0"
+        candidates.append(s)
+        if s.startswith("0.") and len(s) > 2:
+            candidates.append(s[1:])
+
+    best = raw
+    for cand in candidates:
+        if len(cand) >= len(best):
+            continue
+        try:
+            if struct.pack("<f", float(cand)) == f32_bytes:
+                best = cand
+        except (ValueError, OverflowError):
+            continue
+    return best
+
+
+def _gen_short_names(forbidden: set[str]):
+    letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    alnum = letters + "0123456789"
+    for a in letters:
+        if a not in forbidden:
+            yield a
+    for a in letters:
+        for b in alnum:
+            name = a + b
+            if name not in forbidden:
+                yield name
+    for a in letters:
+        for b in alnum:
+            for c in alnum:
+                name = a + b + c
+                if name not in forbidden:
+                    yield name
+
+
+def minify_webgl2_glsl(glsl: str) -> str:
+    """Compiler-safe GLSL ES 3.00 minifier preserving exact interface, float32 bits, and AST semantics."""
+    lines = glsl.splitlines()
+    if not lines or lines[0].strip() != "#version 300 es":
+        raise ValueError("Cannot minify shader without '#version 300 es' header.")
+
+    # Extract directive, precision, uniform, and layout(location = 0) out interface lines verbatim.
+    # SPIRV-Cross sometimes emits struct declarations before uniforms/outputs; hoisting plain
+    # built-in-typed interface declarations preserves exact layout/uniform names and compliance.
+    header_lines: list[str] = [lines[0].strip()]
+    body_lines: list[str] = []
+    for raw_line in lines[1:]:
+        s = raw_line.strip()
+        if (
+            s.startswith("precision ")
+            or s.startswith("uniform ")
+            or s.startswith("layout(")
+        ):
+            header_lines.append(s)
+        else:
+            body_lines.append(s)
+
+    # Collect interface uniform/out identifiers so they are never renamed.
+    protected: set[str] = set(GLSL_ES300_RESERVED)
+    for hl in header_lines[1:]:
+        m = re.search(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*;$", hl)
+        if m:
+            protected.add(m.group(1))
+
+    body_src = "\n".join(body_lines)
+    tokens: list[tuple[str, str]] = []
+    pos = 0
+    n = len(body_src)
+    while pos < n:
+        m = _GLSL_TOKEN_RE.match(body_src, pos)
+        if not m:
+            raise ValueError(f"Unexpected GLSL character near: {body_src[pos:pos+40]!r}")
+        kind = m.lastgroup
+        val = m.group()
+        pos = m.end()
+        if kind != "WS":
+            tokens.append((kind, val))
+
+    # Pass 1: Strip redundant 'highp' on float/vec/mat declarations (precision highp float is global).
+    filtered: list[tuple[str, str]] = []
+    tlen = len(tokens)
+    for idx, (kind, val) in enumerate(tokens):
+        if (
+            kind == "IDENT"
+            and val == "highp"
+            and idx + 1 < tlen
+            and tokens[idx + 1][0] == "IDENT"
+            and tokens[idx + 1][1] in _HIGHP_FLOAT_TYPES
+        ):
+            continue
+        if kind == "FLOAT":
+            val = _shorten_float32_literal(val)
+        filtered.append((kind, val))
+    tokens = filtered
+
+    # Pass 2: Identify struct field declaration positions and member access positions.
+    struct_field_token_indices: set[int] = set()
+    struct_field_names: set[str] = set()
+    i = 0
+    tlen = len(tokens)
+    while i < tlen:
+        if tokens[i] == ("IDENT", "struct") and i + 2 < tlen and tokens[i + 2] == ("OP", "{"):
+            i += 3
+            depth = 1
+            while i < tlen and depth > 0:
+                if tokens[i] == ("OP", "{"):
+                    depth += 1
+                elif tokens[i] == ("OP", "}"):
+                    depth -= 1
+                elif depth == 1 and tokens[i][0] == "IDENT":
+                    # Member name immediately precedes ';' or ',' or '['
+                    if i + 1 < tlen and tokens[i + 1][1] in (";", ",", "["):
+                        struct_field_token_indices.add(i)
+                        struct_field_names.add(tokens[i][1])
+                i += 1
+        else:
+            i += 1
+
+    # Pass 3: Count frequencies for deterministic 1-to-1 bijection renaming.
+    ident_freq: dict[str, int] = {}
+    field_freq: dict[str, int] = {}
+    for idx, (kind, val) in enumerate(tokens):
+        if kind != "IDENT":
+            continue
+        is_dot_member = idx > 0 and tokens[idx - 1] == ("OP", ".")
+        if is_dot_member:
+            if val in struct_field_names and not _SWIZZLE_RE.match(val) and val != "length":
+                struct_field_token_indices.add(idx)
+                field_freq[val] = field_freq.get(val, 0) + 1
+            continue
+        if idx in struct_field_token_indices:
+            field_freq[val] = field_freq.get(val, 0) + 1
+            continue
+        if val in protected or val.startswith("gl_"):
+            continue
+        ident_freq[val] = ident_freq.get(val, 0) + 1
+
+    ident_map: dict[str, str] = {}
+    ident_gen = _gen_short_names(protected)
+    for name, _ in sorted(ident_freq.items(), key=lambda kv: (-kv[1], kv[0])):
+        ident_map[name] = next(ident_gen)
+
+    field_forbidden = set(GLSL_ES300_RESERVED) | set("xyzwrgbastpq")
+    field_map: dict[str, str] = {}
+    field_gen = _gen_short_names(field_forbidden)
+    for name, _ in sorted(field_freq.items(), key=lambda kv: (-kv[1], kv[0])):
+        field_map[name] = next(field_gen)
+
+    # Pass 4: Emit minimal-whitespace body with safe line wrapping (~1500 chars/line).
+    out_parts: list[str] = []
+    line_len = 0
+    prev_tok: tuple[str, str] | None = None
+
+    for idx, (kind, val) in enumerate(tokens):
+        if kind == "IDENT":
+            if idx in struct_field_token_indices:
+                val = field_map.get(val, val)
+            elif not (idx > 0 and tokens[idx - 1] == ("OP", ".")):
+                val = ident_map.get(val, val)
+
+        need_space = False
+        if prev_tok is not None:
+            pk, pv = prev_tok
+            prev_word = pk in ("IDENT", "INT", "FLOAT")
+            curr_word = kind in ("IDENT", "INT", "FLOAT")
+            if prev_word and curr_word:
+                need_space = True
+            elif pv == "." and kind in ("INT", "FLOAT"):
+                need_space = True
+            elif pk in ("INT", "FLOAT") and val == ".":
+                need_space = True
+            elif pk == "OP" and kind == "OP" and (pv[-1], val[0]) in _MERGE_OP_PAIRS:
+                need_space = True
+            elif pv in ("+", "-") and kind in ("INT", "FLOAT") and val.startswith(("+", "-")):
+                need_space = True
+
+        if need_space:
+            out_parts.append(" ")
+            line_len += 1
+        out_parts.append(val)
+        line_len += len(val)
+        prev_tok = (kind, val)
+
+        if line_len >= 1500 and val in (";", "}"):
+            out_parts.append("\n")
+            line_len = 0
+            prev_tok = None
+
+    body_min = "".join(out_parts).strip()
+    return "\n".join(header_lines) + "\n" + body_min + "\n"
+
+
 def normalize_webgl2_glsl(glsl: str, tex_name: str, out_type: str, out_name: str) -> str:
     glsl = glsl.replace("\r\n", "\n")
 
@@ -670,9 +967,10 @@ def normalize_webgl2_glsl(glsl: str, tex_name: str, out_type: str, out_name: str
     # 5. Hoist read-only kAstc* tables to file-scope const arrays.
     glsl = _hoist_readonly_const_tables(glsl)
 
-    # 6. Strip redundant leading indentation and blank lines while keeping 1 statement per line.
+    # 6. Strip redundant leading indentation and blank lines, then run compiler-safe minifier.
     compact_lines = [line.strip() for line in glsl.splitlines() if line.strip()]
-    return "\n".join(compact_lines) + "\n"
+    normalized = "\n".join(compact_lines) + "\n"
+    return minify_webgl2_glsl(normalized)
 
 
 def assert_webgl2_compliance(name: str, glsl: str, is_fragment: bool, expected_out: str | None = None) -> None:
@@ -883,7 +1181,10 @@ def render_csharp_file(jobs: list[FragmentJob], compiled: dict[str, str]) -> str
         lines.append("                    switch (tier)")
         lines.append("                    {")
         for q_name, q_tier, q_strip in QUALITY_SPECS:
-            const_name = f"k_Encode_{bx}x{by}_Ldr_{q_name}"
+            if bx == 4 and by == 4 and q_tier == 0:
+                const_name = "k_Encode_4x4_Ldr_Fast_Rgba"
+            else:
+                const_name = f"k_Encode_{bx}x{by}_Ldr_{q_name}"
             lines.append(f"#if !{q_strip}")
             lines.append(f"                        case {q_tier}: return {const_name};")
             lines.append("#endif")
@@ -899,6 +1200,23 @@ def render_csharp_file(jobs: list[FragmentJob], compiled: dict[str, str]) -> str
             "#else",
             "            return null;",
             "#endif",
+            "        }",
+            "",
+            "        internal static string GetEncodeFragmentShaderForMode(BlockSize blockSize, bool isHdr, CompressQuality quality, int mode)",
+            "        {",
+            "#if !ASTC_STRIP_4X4 && !ASTC_STRIP_FAST",
+            "            if (!isHdr && blockSize == AstcEnumValues.Block4x4 &&",
+            "                (quality == AstcEnumValues.QualityFastest || quality == AstcEnumValues.QualityFast))",
+            "            {",
+            "                switch (mode)",
+            "                {",
+            "                    case 0: return k_Encode_4x4_Ldr_Fast_Rgb;",
+            "                    case 2: return k_Encode_4x4_Ldr_Fast_Normal;",
+            "                    default: return k_Encode_4x4_Ldr_Fast_Rgba;",
+            "                }",
+            "            }",
+            "#endif",
+            "            return GetEncodeFragmentShader(blockSize, isHdr, quality);",
             "        }",
             "",
             f'        private const string k_FullscreenVertex = @"{escape_cs_verbatim(FULLSCREEN_VERTEX_GLSL)}";',
@@ -949,6 +1267,21 @@ def build_jobs() -> list[FragmentJob]:
                 guards = [f"!{block_strip}", f"!{q_strip}"]
                 if is_hdr:
                     guards.insert(1, "!ASTC_STRIP_HDR")
+                if (not is_hdr) and bx == 4 and by == 4 and q_tier == 0:
+                    for mode_idx, mode_suffix in ((0, "Rgb"), (1, "Rgba"), (2, "Normal")):
+                        jobs.append(
+                            FragmentJob(
+                                key=f"Encode_4x4_Ldr_Fast_{mode_suffix}",
+                                hlsl_source=build_ldr_fast4x4_hlsl(mode_idx),
+                                tex_name="_AstcSourceTex",
+                                out_type="uvec4",
+                                out_name="_AstcOutBlock",
+                                cs_const_name=f"k_Encode_4x4_Ldr_Fast_{mode_suffix}",
+                                cs_guard=" && ".join(guards),
+                                dxc_oconfig=DXC_SPIRV_OCONFIG,
+                            )
+                        )
+                    continue
                 use_inline = (not is_hdr) and bx == 12 and by == 12 and q_tier == 0
                 jobs.append(
                     FragmentJob(
@@ -1035,7 +1368,7 @@ def main() -> int:
             return 1
         print(
             f"OK: Verified {len(jobs) + 1} WebGL 2.0 (#version 300 es) shaders "
-            f"(1 vertex + 2 mip + 36 encode) via glslangValidator and confirmed "
+            f"(1 vertex + 2 mip + {len(jobs) - 2} encode) via glslangValidator and confirmed "
             f"{OUTPUT_CS_PATH.relative_to(REPO_ROOT)} is up to date."
         )
         return 0
