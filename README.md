@@ -2,50 +2,81 @@
 
 **English** | [简体中文](README_CN.md)
 
+[![GitHub Release](https://img.shields.io/github/v/release/Overflowu/Runtime-ASTC-Encoder-For-Unity?label=Release)](https://github.com/Overflowu/Runtime-ASTC-Encoder-For-Unity/releases)
 [![Verify Shaders & Metadata](https://github.com/Overflowu/Runtime-ASTC-Encoder-For-Unity/actions/workflows/verify-shaders-and-code.yml/badge.svg)](https://github.com/Overflowu/Runtime-ASTC-Encoder-For-Unity/actions/workflows/verify-shaders-and-code.yml)
 [![Unity Multi-Platform E2E](https://github.com/Overflowu/Runtime-ASTC-Encoder-For-Unity/actions/workflows/unity-multiplatform-e2e.yml/badge.svg)](https://github.com/Overflowu/Runtime-ASTC-Encoder-For-Unity/actions/workflows/unity-multiplatform-e2e.yml)
 [![Build Native Plugins](https://github.com/Overflowu/Runtime-ASTC-Encoder-For-Unity/actions/workflows/build-native-plugins.yml/badge.svg)](https://github.com/Overflowu/Runtime-ASTC-Encoder-For-Unity/actions/workflows/build-native-plugins.yml)
-![Unity 2022.3+](https://img.shields.io/badge/Unity-2022.3%2B-black?logo=unity)
+![Unity 2022.3+ / Unity 6](https://img.shields.io/badge/Unity-2022.3%2B%20%7C%20Unity%206-black?logo=unity)
 ![UPM v2.4.0](https://img.shields.io/badge/UPM-v2.4.0-blue)
 ![astc-encoder v5.7.1](https://img.shields.io/badge/astc--encoder-v5.7.1-informational)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](Assets/ASTC%20Encoder/LICENSE.md)
 
-A production-ready **runtime ASTC texture compression package** for Unity (`com.aperture.astcenc`), combining a **real-time GPU encoder** (Compute Shaders on Mobile/Desktop/WebGPU + a **zero-readback Fragment+PBO GPU pipeline** on WebGL 2.0) and a **native / WebAssembly SIMD128 CPU encoder** (ARM [astc-encoder](https://github.com/ARM-software/astc-encoder) `v5.7.1`) behind a single unified `Encoder` API.
+A production-ready **runtime ASTC texture compression package** for Unity (`com.aperture.astcenc`). It unifies a **real-time GPU encoder** (Compute Shaders on Mobile/Desktop/WebGPU and a **zero-readback Fragment + FBO + PBO pipeline** on WebGL 2.0) with a **native / WebAssembly SIMD128 CPU encoder** (ARM [astc-encoder](https://github.com/ARM-software/astc-encoder) `v5.7.1`) behind a single `Encoder` API.
+
+| Metric | Real-Device Result / Capability |
+| :--- | :--- |
+| **VRAM Reduction** | **75.0%–97.2%** vs. RGBA8 · **87.5%–98.6%** vs. RGBA16F (`4×4`–`12×12`) |
+| **Real-Time `1024×1024` GPU** | **`0.49–1.19 ms`** Vulkan (`883–2,130 MP/s`) · **`0.84–1.49 ms`** GLES3 (`703–1,241 MP/s`) at `Fast` |
+| **Zero-Readback Delivery** | Native `CopyTexture`, Android GLES3 pure-GPU ASTC scratch (`0.08–0.20 ms`), and WebGL 2.0 dual-bound PBO |
+| **Cross-Platform Coverage** | **iOS · Android · macOS · Windows x64 · Linux x64 · WebGL 2.0 · Unity 6 WebGPU** |
+
+[Architecture](#architecture--backend-routing) · [Installation](#installation) · [Quick Start](#quick-start) · [Block Size Guide](#block-size--quality-guide) · [Platforms](#supported-platforms) · [Real-Device Benchmarks](#real-device-performance-benchmarks) · [Stripping](#build-size--shader-stripping) · [Documentation](#documentation)
 
 ---
 
-## Why Runtime ASTC Encoder?
+## Key Capabilities
 
-- **Cut Runtime VRAM by 75–97%**: Compress downloaded UGC, procedural textures, avatars, or `RenderTexture` captures directly into ASTC (`4x4`–`12x12`) on device instead of keeping uncompressed RGBA32 in memory.
-- **Zero-Readback GPU Pipeline Across Mobile, Desktop & WebGL 2.0**:
-  - **Mobile & Desktop (Metal / Vulkan / GLES 3.1+ / D3D11 / D3D12)**: Encode `Texture2D` (including non-readable) and `RenderTexture` directly into hardware ASTC textures via `CommandBuffer.CopyTexture` with zero CPU readback across **all 6 block sizes (`4x4`–`12x12`)**—including non-block-aligned resolutions and full 11-level mipmap chains on Android Vulkan and OpenGLES3 (pure-GPU two-step `glCopyImageSubData` ASTC scratch transfer).
-  - **WebGL 2.0 (Zero-Readback Fragment + FBO + PBO Pipeline, 100% MIT)**: Even without Compute Shaders or SSBOs, encodes all 6 block sizes (`4x4`–`12x12`), LDR/sRGB/Normal (`GGGR`)/HDR, and GPU mipmaps via `#version 300 es` fullscreen-triangle Fragment Shaders → `GL_RGBA32UI` FBO → dual-bound `PIXEL_PACK_BUFFER` + `PIXEL_UNPACK_BUFFER` → `gl.compressedTexSubImage2D/3D` with **zero CPU/JS readback**, plus non-blocking `gl.fenceSync` async byte export.
-  - **Unity 6 WebGPU & Emscripten WASM SIMD128**: Hardened WGSL Compute Shader + `AsyncGPUReadback` pipeline for Unity 6 WebGPU, paired with a source-level Emscripten C++ CPU backend (`__wasm_simd128__` 128-bit SIMD + scalar fallback), IndexedDB `AstcDiskCache` (`FS.syncfs`), and optional `FallbackToSoftwareDecompress` for desktop browsers without hardware ASTC.
-- **Unified Dual-Backend (`Auto` / `Gpu` / `Cpu`)**: Defaults to `EncodeBackend.Auto`, preferring GPU when supported and falling back seamlessly to pooled native / WASM `astc-encoder` on CPU.
-- **Built for Production**: Includes a frame-budgeted priority scheduler (`AstcCompressionQueue`) with tiled strip streaming (`GpuStripHeight`), unified CPU/GPU/WebGL2 shader & feature stripping (`ASTC_STRIP_*` + 100% Compute Shader stripping on pure WebGL 2.0 builds), standard KTX v1 container & persistent cache (`AstcKtxContainer` / `AstcDiskCache`), zero-allocation raw buffer encoding (`CompressRawPixelsInto`), and an Editor Quality Inspector.
+- **All 6 Square ASTC Block Sizes (`4×4`–`12×12`), LDR & HDR**: Supports sRGB, Linear, Tangent-Space Normal (`GGGR`), Alpha-Weighted, ORM/PBR, and HDR (`CEM 7/11/14/15`) across `Texture2D`, `RenderTexture`, `Cubemap`, `Texture2DArray`, and raw pixel buffers.
+- **Zero-Readback GPU Pipelines Everywhere**:
+  - **Mobile & Desktop**: Single-`CommandBuffer` GPU mipmap generation + ASTC encoding + direct hardware texture delivery—including non-block-aligned resolutions and full 11-level mip chains on Android Vulkan & OpenGLES3 (`glCopyImageSubData` ASTC scratch copy).
+  - **WebGL 2.0 (100% MIT, No Compute Shaders Required)**: Transpiled `#version 300 es` fullscreen-triangle Fragment Shaders → `GL_RGBA32UI` FBO → dual-bound `PIXEL_PACK_BUFFER` / `PIXEL_UNPACK_BUFFER` → `compressedTexSubImage2D/3D`, plus non-blocking `fenceSync` async byte export.
+  - **Unity 6 WebGPU & Emscripten WASM SIMD128**: WGSL-hardened async Compute + `AsyncGPUReadback` paired with a source-level Emscripten C++ CPU backend (`-msimd128` 128-bit SIMD + scalar fallback) and optional `FallbackToSoftwareDecompress` previewing on non-ASTC desktop browsers.
+- **Production Runtime Tooling**: Frame-budgeted priority queue (`AstcCompressionQueue`) with tiled strip streaming (`GpuStripHeight`), standard KTX v1 container (`AstcKtxContainer`), atomic disk / IndexedDB cache (`AstcDiskCache`), zero-allocation raw encoding (`CompressRawPixelsInto`), unified build-time stripping (`ASTC_STRIP_*`), and an Editor Quality Inspector.
 
 ---
 
-## CPU vs. GPU Backend
+## Architecture & Backend Routing
+
+`EncodeBackend.Auto` (the default) automatically selects the fastest supported path for the target device, texture format, and call mode:
+
+```mermaid
+flowchart LR
+    Src["Texture2D / RenderTexture / Cubemap / Texture2DArray / Raw Pixels"] --> Entry["Encoder / AstcCompressionQueue"]
+
+    Entry -->|"Native & Unity 6 WebGPU Compute"| Gpu["AstcGpuBackend (HLSL / WGSL)"]
+    Gpu -->|"Native Hardware ASTC"| Direct["CommandBuffer.CopyTexture / GLES3 Scratch (Zero Readback)"]
+    Gpu -->|"WebGPU / Bytes"| Raw["AstcRaw (Unmanaged)"]
+
+    Entry -->|"WebGL 2.0 GPU"| WebGL["AstcWebGLGpuBackend (#version 300 es Fragment + RGBA32UI FBO)"]
+    WebGL -->|"Dual-Bound PBO"| WebGLTex["compressedTexSubImage2D/3D (Zero Readback)"]
+    WebGL -->|"PBO + fenceSync"| Raw
+
+    Entry -->|"Native & WASM SIMD128 CPU"| Cpu["AstcCpuBackend + AstcContextPool (astc-encoder v5.7.1)"]
+    Cpu --> Raw
+
+    Raw --> Tex["ASTC Texture2D / KTX v1 / .astc / AstcDiskCache (Disk & IndexedDB)"]
+    Raw -->|"FallbackToSoftwareDecompress"| Sw["CPU/WASM Software Decode -> RGBA8 / RGBA16F"]
+```
+
+### GPU vs. CPU Backend Comparison
 
 | Dimension | GPU Backend (`EncodeBackend.Gpu`) | CPU Backend (`EncodeBackend.Cpu`) |
 | :--- | :--- | :--- |
-| **Best For** | Real-time `RenderTexture`, virtual textures, dynamic atlases, non-readable textures | Offline-grade quality, background UGC compression, software ASTC decompression |
-| **Input Requirements** | Any 2D `Texture2D` (no `isReadable` needed) or non-MSAA `RenderTexture` | Readable `Texture2D` (`isReadable == true`) or raw `NativeArray<byte>` / `byte[]` |
-| **Block Sizes & Formats** | All 6 (`4x4`–`12x12`), LDR / sRGB / Normal (`GGGR`) / HDR (`CEM 7/11/14/15`); dedicated micro-kernel pipelines + fused mip atlases across all 6 square blocks (`4x4`, `5x5`, `6x6`, `8x8`, `10x10`, `12x12`, LDR & HDR) | All 6 (`4x4`–`12x12`), 24 `GraphicsFormat`s (8/16-bit LDR, 16/32-bit HDR, Normal) |
-| **Quality Range** | Real-time `Fast` → `Medium` (Dual-Plane + refit) → `Thorough` (2-Partition); 0 illegal blocks, strict tier monotonicity, Vulkan/GLES3 parity | Full ARM `astc-encoder v5.7.1` range (`Fastest` ~ `Exhaustive`) |
-| **CPU Readback** | **Zero readback** via `CopyTexture` (Native), pure-GPU GLES3 ASTC scratch copy (Android), or dual-bound PBO `compressedTexSubImage2D/3D` (WebGL 2.0); non-blocking `AsyncGPUReadback` / `fenceSync` on WebGPU or when raw bytes are requested | Worker threads / Unity Job System on Native; single-threaded frame-yielding (`Task.Yield`) on WebGL/WebGPU with pooled `AstcContext` |
-| **GPU Requirement** | Compute Shaders + `R32G32B32A32_UInt` UAV (Native / Unity 6 WebGPU), or WebGL 2.0 (`GL_RGBA32UI` FBO + PBO) | None (works on all Native platforms & WebAssembly SIMD128/Scalar) |
+| **Primary Use Cases** | Real-time `RenderTexture`, virtual textures, dynamic atlases, non-readable textures | Offline-grade quality, background UGC compression, software ASTC decompression |
+| **Input Requirements** | Any 2D `Texture2D` (`isReadable` not required) or non-MSAA `RenderTexture` | Readable `Texture2D` (`isReadable == true`) or `NativeArray<byte>` / `byte[]` |
+| **Block Sizes & Formats** | All 6 (`4×4`–`12×12`), LDR / sRGB / Normal (`GGGR`) / HDR (`CEM 7/11/14/15`); dedicated micro-kernel pipelines & fused mip atlases on all 6 square footprints | All 6 (`4×4`–`12×12`), 24 `GraphicsFormat`s (8/16-bit LDR, 16/32-bit HDR, Normal) |
+| **Quality Tiers** | `Fast` → `Medium` (Dual-Plane + refit) → `Thorough` (2-Partition); 0 illegal blocks, strict monotonicity | Full ARM `astc-encoder v5.7.1` range (`Fastest` ~ `Exhaustive`) |
+| **Readback & Threading** | **Zero readback** on Native, Android GLES3 scratch, and WebGL 2.0 PBO; non-blocking `AsyncGPUReadback` / `fenceSync` on WebGPU or raw-byte export | Worker threads / Unity Job System on Native; cooperative `Task.Yield` single-threaded WASM on Web |
 
 ---
 
 ## Installation
 
-> **Requirements**: Unity **2022.3+** and **Git LFS** (prebuilt native binaries are stored in LFS).
+> **Requirements**: Unity **2022.3+** (including **Unity 6**). Git URL installation requires **Git LFS** (prebuilt native binaries are tracked in LFS); GitHub Release archives require no Git LFS.
 
-### Option 1: Unity Package Manager (Recommended)
+### Option 1: Unity Package Manager via Git URL (Recommended)
 
-In Unity, open **Window → Package Manager → `+` → Add package from git URL...**:
+Open **Window → Package Manager → `+` → Add package from git URL...**:
 
 ```text
 https://github.com/Overflowu/Runtime-ASTC-Encoder-For-Unity.git?path=/Assets/ASTC%20Encoder#v2.4.0
@@ -53,42 +84,28 @@ https://github.com/Overflowu/Runtime-ASTC-Encoder-For-Unity.git?path=/Assets/AST
 
 *(Omit `#v2.4.0` to track the latest `master` branch.)*
 
-### Option 2: Local Clone / Direct Copy
+### Option 2: UPM Tarball or Assets Archive (No Git LFS Required)
+
+Download from [GitHub Releases](https://github.com/Overflowu/Runtime-ASTC-Encoder-For-Unity/releases):
+- **UPM Tarball**: Download `com.aperture.astcenc-2.4.0.tgz` → **Package Manager → `+` → Add package from tarball...**
+- **Direct Assets Copy**: Download `Runtime-ASTC-Encoder-For-Unity-v2.4.0.zip` and extract `ASTC Encoder/` into your project's `Assets/` folder.
+
+### Option 3: Local Clone
 
 ```bash
 git lfs install
 git clone --recurse-submodules https://github.com/Overflowu/Runtime-ASTC-Encoder-For-Unity.git
 ```
 
-Point UPM's **Add package from disk...** to `Assets/ASTC Encoder/package.json`, or copy `Assets/ASTC Encoder/` into your project's `Assets/` folder. Its `Aperture.Astcenc.Runtime.asmdef` isolates `allowUnsafeCode` without affecting your host project.
+Point UPM's **Add package from disk...** to `Assets/ASTC Encoder/package.json`. `Aperture.Astcenc.Runtime.asmdef` isolates `allowUnsafeCode` without affecting your host project.
 
 ---
 
 ## Quick Start
 
-All public APIs live in `Aperture.Astcenc.Runtime`.
+All public APIs live in the `Aperture.Astcenc.Runtime` namespace.
 
-### 1. One-Shot Compression (Auto GPU → CPU Fallback)
-
-```csharp
-using Aperture.Astcenc.Runtime;
-using UnityEngine;
-
-public Texture2D CompressTexture(Texture source)
-{
-    if (!Encoder.IsSupport(source))
-        return null;
-
-    // Defaults to EncodeBackend.Auto (zero-readback GPU CopyTexture when supported)
-    return source.CompressToTexture(
-        textureType: TextureType.Default,
-        blockSize: BlockSize.ASTC_6x6,
-        quality: CompressQuality.Fast,
-        includeMipmaps: true);
-}
-```
-
-### 2. Non-Blocking Async Compression (Mobile Recommended)
+### 1. Non-Blocking Async Compression (Recommended Across Mobile & Web)
 
 ```csharp
 using System.Threading.Tasks;
@@ -97,6 +114,10 @@ using UnityEngine;
 
 public async Task<Texture2D> CompressAsync(Texture source)
 {
+    if (!Encoder.IsSupport(source))
+        return null;
+
+    // EncodeBackend.Auto prefers zero-readback GPU and falls back seamlessly to Native/WASM CPU.
     return await source.CompressToTextureAsync(
         textureType: TextureType.Default,
         blockSize: BlockSize.ASTC_6x6,
@@ -105,9 +126,7 @@ public async Task<Texture2D> CompressAsync(Texture source)
 }
 ```
 
-> For high-volume runtime streaming, use `AstcCompressionQueue` to enforce `MaxGpuTexelsPerFrame`, `GpuStripHeight` (incremental tiled streaming), `MaxConcurrentCpuTasks`, priority scheduling, and single-`CommandBuffer` GPU batching.
-
-### 3. Zero-Readback GPU Encoding + Mipmaps / `CommandBuffer` Atlas Updates
+### 2. Zero-Readback GPU Mipmaps & `CommandBuffer` Atlas Updates
 
 ```csharp
 using Aperture.Astcenc.Runtime;
@@ -116,8 +135,8 @@ using UnityEngine.Rendering;
 
 public Texture2D CompressRenderTextureWithMips(RenderTexture rt)
 {
-    // Generates and encodes the full mipmap chain in a single CommandBuffer
-    // with zero CPU readback (including Android Vulkan & OpenGLES3).
+    // Generates and encodes the full mipmap chain in a single CommandBuffer with zero CPU readback
+    // (including Android Vulkan, OpenGLES3 pure-GPU ASTC scratch, and WebGL 2.0 dual-bound PBO).
     var options = AstcCompressOptions.Default;
     options.BlockSize = BlockSize.ASTC_6x6;
     options.Quality = CompressQuality.Fast;
@@ -134,35 +153,109 @@ public void UpdateAtlasTile(CommandBuffer cmd, Texture tileSrc, Texture2D astcAt
 }
 ```
 
+### 3. Frame-Budgeted Streaming Queue (`AstcCompressionQueue`)
+
+```csharp
+using System.Threading.Tasks;
+using Aperture.Astcenc.Runtime;
+using UnityEngine;
+
+public sealed class TextureStreamingManager : MonoBehaviour
+{
+    private readonly AstcCompressionQueue _queue = new AstcCompressionQueue
+    {
+        MaxGpuTexelsPerFrame = 512 * 512, // Cap GPU work per frame
+        GpuStripHeight = 32,              // Incremental tiled strip streaming (0.18-1.30 ms P95)
+    };
+
+    public Task<Texture2D> Enqueue(Texture src, AstcTaskPriority priority = AstcTaskPriority.Normal) =>
+        _queue.EnqueueToTexture(src, AstcCompressOptions.Default, priority);
+
+    private void Update() => _queue.ProcessFrame();
+    private void OnDestroy() => _queue.Dispose();
+}
+```
+
+### 4. Persistent KTX v1 Disk / IndexedDB Cache & Non-ASTC Desktop Preview
+
+```csharp
+using System.IO;
+using System.Threading.Tasks;
+using Aperture.Astcenc.Runtime;
+using UnityEngine;
+
+public async Task<Texture2D> LoadOrCompressUgcAsync(string assetId, System.Func<Task<Texture>> downloadAsync)
+{
+    string cachePath = Path.Combine(Application.persistentDataPath, "astc-cache", $"{assetId}.ktx");
+
+    var options = AstcCompressOptions.Default;
+    options.BlockSize = BlockSize.ASTC_6x6;
+    options.GenerateMipmaps = true;
+    options.FallbackToSoftwareDecompress = true; // Auto-decodes on desktop GPUs/browsers lacking hardware ASTC
+
+    // Compresses once, writes atomic KTX v1 (and flushes IndexedDB on WebGL), and loads directly on repeat runs.
+    return await AstcDiskCache.LoadOrCompressAsync(cachePath, downloadAsync, options, destroySourceAfterCompress: true);
+}
+```
+
+---
+
+## Block Size & Quality Guide
+
+| Block Size | Bitrate | VRAM Saved (vs. RGBA8 / RGBA16F) | Recommended Use Cases |
+| :--- | ---: | ---: | :--- |
+| **`ASTC_4x4`** | 8.00 bpp | `-75.0%` / `-87.5%` | Crisp UI / glyphs, hero normal maps, high-contrast decals, precision HDR lightmaps |
+| **`ASTC_5x5`** | 5.12 bpp | `-84.0%` / `-92.0%` | High-quality character albedo, detailed PBR/ORM maps, normal maps requiring `< 0.8°` error |
+| **`ASTC_6x6`** | 3.56 bpp | `-88.8%` / `-94.4%` | **Default mobile sweet spot** — UGC, avatars, world albedo/ORM, general `RenderTexture` captures |
+| **`ASTC_8x8`** | 2.00 bpp | `-93.8%` / `-96.9%` | Environment textures, foliage, terrain splats, large virtual texture pages, HDR skyboxes |
+| **`ASTC_10x10`** | 1.28 bpp | `-96.0%` / `-98.0%` | Distant props, background panoramas, low-frequency lightmaps / reflection probes |
+| **`ASTC_12x12`** | 0.89 bpp | `-97.2%` / `-98.6%` | Extreme memory-constrained backgrounds, masks, ambient gradients, mobile WebGL texture budgets |
+
+- **GPU Quality Tiers**: `Fast` (sub-millisecond real-time capture) → `Medium` (anisotropic grids + dynamic-CCS Dual-Plane + endpoint refit) → `Thorough` (adds 2-Partition search, approaching `astcenc -medium`).
+
 ---
 
 ## Supported Platforms
 
-| Platform | CPU Native (`astc-encoder v5.7.1`) | GPU Compute Backend | Notes |
+| Platform | CPU Backend (`astc-encoder v5.7.1`) | GPU Backend | Platform Highlights |
 | :--- | :--- | :--- | :--- |
-| **iOS** (12.0+) | ARM64 NEON static (`__Internal`) | Metal | `Plugins/iOS/libastcenc-neon-static.a` prebuilt; CI also builds Device+Simulator `astcenc.xcframework` |
-| **Android** (API 21+) | `arm64-v8a` (NEON) & `armeabi-v7a` (NONE) | Vulkan / GLES 3.1+ | `c++_static`, 16 KB page aligned, auto 32/64-bit dispatch; zero-readback GPU direct copy across `4x4`–`12x12` (incl. GLES3 pure-GPU ASTC scratch for unaligned edges & mip tails) |
-| **macOS** (11.0+) | Universal (`arm64` NEON + `x86_64` SSE4.1 + `x86_64h` AVX2) | Metal | Editor & Standalone |
-| **Windows x64** | **AVX2** + **SSE4.1** (runtime auto-dispatch) | D3D11 / D3D12 | Both DLLs prebuilt in `Plugins/x64/`, static `/MT` |
-| **Linux x64** | SSE4.1 (CI artifact / local build script) | Vulkan / OpenGL | Built by GitHub Actions or `.github/scripts/build-linux-astcenc.sh` |
-| **WebGL 2.0** (Unity 2022.3+) | Source C++ → Emscripten **WASM SIMD128** / Scalar (`__Internal`) | **WebGL 2.0 Fragment+PBO GPU** (`#version 300 es` Fragment + `GL_RGBA32UI` FBO + dual-bound PBO) | Zero-readback `compressedTexSubImage2D/3D` across `4x4`–`12x12` + `1x1` mip tails; `fenceSync` async byte readback; IndexedDB `AstcDiskCache` (`FS.syncfs`); 100% Compute Shader bytecode stripped |
-| **WebGPU** (Unity 6+) | Source C++ → Emscripten **WASM SIMD128** / Scalar (`__Internal`) | **WebGPU Compute** (WGSL + `AsyncGPUReadback`) | Non-blocking async Compute → `LoadRawTextureData` / `AstcRaw`; synchronous `EncodeBackend.Auto` auto-routes to WASM CPU; optional `FallbackToSoftwareDecompress` on desktop browsers |
+| **iOS** (12.0+) | ARM64 NEON static (`__Internal`) | Metal Compute | Prebuilt `libastcenc-neon-static.a`; CI also builds Device+Simulator `astcenc.xcframework` |
+| **Android** (API 21+) | `arm64-v8a` (NEON) & `armeabi-v7a` (NONE) | Vulkan / GLES 3.1+ Compute | `c++_static`, 16 KB page aligned, 32/64-bit auto-dispatch; zero-readback across `4×4`–`12×12` (incl. GLES3 pure-GPU ASTC scratch) |
+| **macOS** (11.0+) | Universal (`arm64` NEON + `x86_64` SSE4.1 + `x86_64h` AVX2) | Metal Compute | Editor & Standalone |
+| **Windows x64** | **AVX2** + **SSE4.1** (runtime auto-dispatch) | D3D11 / D3D12 Compute | Prebuilt static `/MT` DLLs in `Plugins/x64/` |
+| **Linux x64** | SSE4.1 (CI artifact / local build script) | Vulkan / OpenGL Compute | Built via GitHub Actions or `.github/scripts/build-linux-astcenc.sh` |
+| **WebGL 2.0** (Unity 2022.3+) | Source C++ → Emscripten **WASM SIMD128** / Scalar (`__Internal`) | **Fragment + `GL_RGBA32UI` FBO + Dual-Bound PBO** (`#version 300 es`) | Zero-readback `compressedTexSubImage2D/3D` down to `1×1` mip tails; `fenceSync` async bytes; IndexedDB `AstcDiskCache`; 100% Compute Shader bytecode stripped |
+| **WebGPU** (Unity 6+) | Source C++ → Emscripten **WASM SIMD128** / Scalar (`__Internal`) | **WebGPU Compute** (WGSL + `AsyncGPUReadback`) | Non-blocking async Compute → `LoadRawTextureData` / `AstcRaw`; synchronous `Auto` routes cleanly to WASM CPU |
 
 ---
 
-## Performance Benchmarks
+## Real-Device Performance Benchmarks
 
-### Real-Device Mobile GPU Benchmarks (Android — Xiaomi 14 / Adreno 750)
+> **Physical Hardware Policy**: All published benchmarks are measured exclusively on **physical hardware devices** (virtualized CI runner measurements are never used as performance baselines).
 
-Measured directly on **Xiaomi 14 (Snapdragon 8 Gen 3 / Adreno 750, Android 15)** using hardware GPU Timestamps (Vulkan) and `GL_EXT_disjoint_timer_query` (OpenGLES3) across a 21-asset `1024×1024` test corpus (18 LDR assets covering UI, gradients, alpha, normal maps, ORM/PBR, and natural photos + 3 HDR assets, 21 measured runs after warmup):
+Measured on **Xiaomi 14 (`Snapdragon 8 Gen 3` / `Adreno 750`, Android 15)** using hardware GPU Timestamps (Vulkan) and `GL_EXT_disjoint_timer_query` (OpenGLES3) across the frozen 21-asset `1024×1024` standard corpus (18 LDR + 3 HDR, 21 measured runs after warmup, audited with `astcenc v5.7.1`):
 
-- **Sub-Millisecond `1024×1024` Real-Time Encoding (All 6 Square Blocks)**: `0.49–1.19 ms` (`883–2,130 MP/s`) on Vulkan and `0.84–1.49 ms` (`703–1,241 MP/s`) on OpenGLES3 at `Fast` quality across `4×4`–`12×12` LDR & HDR.
-- **Full 11-Mip Chain in 0.6–2.0 ms (Zero CPU Readback)**: GPU mipmap generation + full 11-level ASTC encoding + direct hardware texture delivery completes in `0.61–1.60 ms` (Vulkan) / `0.86–2.03 ms` (OpenGLES3) at `Fast` quality.
-- **Verified Correctness & Cross-API Parity**: **0 illegal blocks**, **0 non-finite HDR values**, strict tier & cross-block monotonicity (`Fast ≤ Medium ≤ Thorough`, `4×4 > 5×5 > 6×6 > 8×8 > 10×10 > 12×12`), **100% zero-readback texture delivery**, and **`max |Vulkan - OpenGLES3| < 0.005 dB`**.
+- **Verified Invariants**: **0 illegal blocks**, **0 non-finite HDR values**, **100% zero-readback delivery**, strict tier & cross-block monotonicity (`Fast ≤ Medium ≤ Thorough`, `4×4 > 5×5 > 6×6 > 8×8 > 10×10 > 12×12`), and **`max |Vulkan - OpenGLES3| < 0.005 dB`**.
+- **Tiled Streaming (`4×4`, `GpuStripHeight = 32`)**: **`0.18–1.30 ms` (P95)** per frame across all quality tiers, byte-identical to untiled output.
+- **GLES3 Pure-GPU Mip-Tail Transfer (`5×5`–`12×12`)**: **`0.08–0.20 ms`** for full 11-mip non-block-aligned delivery via two-step `glCopyImageSubData` ASTC scratch (**13–28× faster** than `2.24–2.62 ms` PBO upload).
+
+### Real-Time `Fast` Tier Highlights (`1024×1024`, Xiaomi 14 / Adreno 750)
+
+| Block Size | LDR Vulkan `Mip 0` / Full Mip | LDR GLES3 `Mip 0` / Full Mip | LDR Quality (Mean) | HDR Vulkan `Mip 0` / Full Mip | HDR GLES3 `Mip 0` / Full Mip | HDR mPSNR |
+| :--- | ---: | ---: | :--- | ---: | ---: | ---: |
+| **ASTC 4×4** | Full Mip `0.88–1.60 ms` | Full Mip `0.86–2.01 ms` | Full 11-mip zero-readback | `0.49–0.99 ms` | `1.47–1.49 ms` | 0 non-finite |
+| **ASTC 5×5** | `0.89` / `1.16 ms` (`1,172 MP/s`) | `0.94` / `1.49 ms` (`1,111 MP/s`) | `48.3 dB` · `0.9922` SSIM · `0.74°` | `0.69` / `0.96 ms` (`1,513 MP/s`) | `1.34` / `2.03 ms` | `49.3 dB` |
+| **ASTC 6×6** | `0.90` / `1.19 ms` (`1,161 MP/s`) | `0.88` / `1.46 ms` (`1,186 MP/s`) | `45.9 dB` · `0.9806` SSIM · `0.91°` | `0.73` / `1.01 ms` (`1,439 MP/s`) | `1.40` / `2.00 ms` | `46.9 dB` |
+| **ASTC 8×8** | `1.19` / `1.58 ms` (`883 MP/s`) | `1.38` / `1.71 ms` (`760 MP/s`) | `42.5 dB` · `0.9629` SSIM · `1.70°` | `0.65` / `0.85 ms` (`1,625 MP/s`) | `1.24` / `1.83 ms` | `43.9 dB` |
+| **ASTC 10×10** | `1.00` / `1.34 ms` (`1,046 MP/s`) | `1.01` / `1.54 ms` (`1,043 MP/s`) | `36.0 dB` · `0.9430` SSIM · `2.04°` | `0.55` / `0.65 ms` (`1,917 MP/s`) | `1.22` / `1.58 ms` | `42.8 dB` |
+| **ASTC 12×12** | `0.93` / `1.26 ms` (`1,122 MP/s`) | `0.84` / `1.37 ms` (`1,241 MP/s`) | `34.2 dB` · `0.9266` SSIM · `2.31°` | `0.49` / `0.61 ms` (`2,130 MP/s`) | `0.96` / `1.46 ms` | `41.3 dB` |
+
+<details>
+<summary><strong>Expand Full Real-Device Matrix (Fast / Medium / Thorough — LDR &amp; HDR)</strong></summary>
 
 #### LDR Real-Device Benchmarks (`1024×1024` RGBA8, 18-Asset Corpus)
 
-| Block Size | Quality | Vulkan `Mip 0` / Full Mip | Vulkan Throughput | GLES3 `Mip 0` / Full Mip | GLES3 Throughput | Measured Quality (Corpus Mean) | VRAM Saved (vs RGBA8) |
+| Block Size | Quality | Vulkan `Mip 0` / Full Mip | Vulkan Throughput | GLES3 `Mip 0` / Full Mip | GLES3 Throughput | Measured Quality (Corpus Mean) | VRAM Saved |
 | :--- | :--- | ---: | ---: | ---: | ---: | :--- | ---: |
 | **ASTC 4×4** | `Fast` | Full Mip `0.88–1.60 ms` | — | Full Mip `0.86–2.01 ms` | — | Full 11-mip zero-readback | -75.0% |
 | **ASTC 4×4** | `Medium` | Full Mip `2.92–6.14 ms` | — | Full Mip `0.99–4.86 ms` | — | Full 11-mip zero-readback | -75.0% |
@@ -185,7 +278,7 @@ Measured directly on **Xiaomi 14 (Snapdragon 8 Gen 3 / Adreno 750, Android 15)**
 
 #### HDR Real-Device Benchmarks (`1024×1024` RGBA16F, 3-Asset Corpus)
 
-| Block Size | Quality | Vulkan `Mip 0` / Full Mip | Vulkan Throughput | GLES3 `Mip 0` / Full Mip | GLES3 Throughput | Measured HDR mPSNR | VRAM Saved (vs RGBA16F) |
+| Block Size | Quality | Vulkan `Mip 0` / Full Mip | Vulkan Throughput | GLES3 `Mip 0` / Full Mip | GLES3 Throughput | Measured HDR mPSNR | VRAM Saved |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
 | **ASTC 4×4** | `Fast` | `0.49–0.99 ms` | **`1,059–2,119 MP/s`** | `1.47–1.49 ms` | `703–714 MP/s` | 0 non-finite / 0 illegal | -87.5% |
 | **ASTC 5×5** | `Fast` | `0.69` / `0.96 ms` | **`1,513 MP/s`** | `1.34` / `2.03 ms` | `785 MP/s` | `49.3 dB` | -92.0% |
@@ -204,52 +297,59 @@ Measured directly on **Xiaomi 14 (Snapdragon 8 Gen 3 / Adreno 750, Android 15)**
 | **ASTC 12×12** | `Medium` | `3.02` / `3.03 ms` | `347 MP/s` | `3.54` / `4.00 ms` | `297 MP/s` | `42.4 dB` | -98.6% |
 | **ASTC 12×12** | `Thorough` | `15.60` / `15.52 ms` | `67 MP/s` | `15.39` / `15.78 ms` | `68 MP/s` | `42.7 dB` | -98.6% |
 
-**Additional Real-Device Pipeline Measurements**:
-- **Frame-Budgeted Tiled Streaming (`4×4`, `GpuStripHeight = 32`)**: Per-frame GPU cost stays within **`0.18–1.30 ms` (P95)** across Fast / Medium / Thorough on both Vulkan and OpenGLES3, producing byte-identical output to untiled encoding.
-- **Pure-GPU GLES3 Mip-Tail Transfer (`5×5`–`12×12`)**: Non-block-aligned 11-mip edge and tail delivery completes in **`0.08–0.20 ms`** via two-step `glCopyImageSubData` ASTC scratch copy (down from `2.24–2.62 ms` with PBO upload, **13–28× faster**).
+</details>
 
-> `5×5`–`12×12` latencies report the corpus mean of per-asset `P50` GPU timestamps; `4×4` reports the full-corpus min–max `P50` range. `5×5` and `6×6` LDR PSNR means are computed over the 16 finite-PSNR assets (2 UI assets achieve lossless `∞ dB` reconstruction). All performance benchmarks are measured exclusively on physical hardware devices; see [docs/Benchmarks.md](docs/Benchmarks.md) for the full real-device summary.
+> `5×5`–`12×12` latencies report the corpus mean of per-asset `P50` GPU timestamps; `4×4` reports the full-corpus min–max `P50` range. `5×5` and `6×6` LDR PSNR means are computed over the 16 finite-PSNR assets (2 UI assets achieve lossless `∞ dB` reconstruction). Full benchmark details and local device runner instructions are in [docs/Benchmarks.md](docs/Benchmarks.md).
 
-**Run Benchmarks Locally on Real Hardware in Unity** (exports JSON / CSV / Markdown to `Logs/AstcBenchmarks/`):
-- **Editor Menu**: **Window → ASTC Encoder → Run Performance Benchmark Suite** (or **Run Full Suite** in Benchmark & Inspector)
-- **Test Runner**: EditMode `[Category("Performance")]` (`AstcPerformanceBenchmarks`)
-- **CLI / Player**: `Unity -batchmode -projectPath . -executeMethod Aperture.Astcenc.Editor.AstcPerformanceBenchmarkRunner.RunAllFromCli -quit` or launch a built Player with `-astc-benchmark -astc-bench-out report.json`
+---
+
+## Build Size & Shader Stripping
+
+Shipping only the block sizes and quality tiers your project uses dramatically reduces shader compile time and player size. Open **Window → ASTC Encoder → Shader & Feature Stripping** or define `ASTC_STRIP_*` symbols in Player Settings:
+
+| Dimension | Scripting Define Symbols | Effect |
+| :--- | :--- | :--- |
+| **Block Size** | `ASTC_STRIP_4X4`, `ASTC_STRIP_5X5`, `ASTC_STRIP_6X6`, `ASTC_STRIP_8X8`, `ASTC_STRIP_10X10`, `ASTC_STRIP_12X12` | Compile-time `CS0619` enum check + runtime `AstcStripConfig` guard + build-time Compute/WebGL2 shader stripping |
+| **Dynamic Range** | `ASTC_STRIP_HDR` | Strips all HDR Compute/WebGL2 shaders and disables `ASTCENC_PRF_HDR` |
+| **Quality Tier** | `ASTC_STRIP_FAST`, `ASTC_STRIP_MED`, `ASTC_STRIP_FULL` | Strips unused Fast / Medium / Thorough kernels while preserving shared seed passes |
+| **Pure WebGL 2.0** | *(Automatic)* | `AstcComputeShaderStripper` strips **100% of `.compute` variants** whenever WebGPU is not enabled |
 
 ---
 
 ## Editor Tools & Samples
 
-- **Benchmark & Quality Inspector**: Open **Window → ASTC Encoder → Benchmark & Inspector** to compare CPU vs. GPU outputs side-by-side with decoded previews, amplified error heatmaps, PSNR / RMSE / Normal angular error, memory savings, and `.ktx` / `.astc` export.
-- **Shader & Feature Stripping**: Open **Window → ASTC Encoder → Shader & Feature Stripping** to manage `ASTC_STRIP_*` Scripting Define Symbols across Block Sizes (`4x4`–`12x12`), HDR, and Quality Tiers (`Fast` / `Medium` / `Thorough`), enforcing compile-time enum checks, runtime validation (`AstcStripConfig`), and build-time `IPreprocessComputeShaders` stripping.
-- **EditMode Tests**: Golden cross-decoding NUnit tests are included under `Aperture.Astcenc.Tests`.
-- **Sample Scene**: Open `Assets/Scenes/SampleScene.unity` (`Assets/Scripts/Sample.cs`) to switch `EncodeBackend` (`Auto` / `Gpu` / `Cpu`) directly in the Inspector.
+- **Benchmark & Quality Inspector** (**Window → ASTC Encoder → Benchmark & Inspector**): Side-by-side CPU vs. GPU decoded previews, amplified error heatmaps, PSNR / RMSE / Normal angular error, memory savings, and `.ktx` / `.astc` export.
+- **Local Hardware Benchmark Runner** (**Window → ASTC Encoder → Run Performance Benchmark Suite**): Exports JSON / CSV / Markdown reports to `Logs/AstcBenchmarks/` from Editor, Test Runner (`AstcPerformanceBenchmarks`), or a built device Player (`-astc-benchmark -astc-bench-out report.json`).
+- **EditMode Test Suite** (`Aperture.Astcenc.Tests`): Cross-decoding golden tests, KTX/disk cache tests, stripping validation, and WebGL/WebGPU fallback tests.
+- **Sample Scene**: Open `Assets/Scenes/SampleScene.unity` (`Assets/Scripts/Sample.cs`) or import the UPM `Basic Usage` sample to switch `EncodeBackend` (`Auto` / `Gpu` / `Cpu`) in the Inspector.
+
+---
+
+## Production Best Practices
+
+- **Unmanaged Lifetimes**: Wrap `AstcRaw` and manually created `AstcContext` objects in `using`. Static CPU entry points reuse pooled contexts automatically (call `Encoder.ReleaseCpuContextPool()` to reclaim pool memory immediately).
+- **Shader Warmup**: Call `Encoder.PreloadGpu(blockSize)` during loading screens to pre-warm Compute pipelines (or `KHR_parallel_shader_compile` GLSL ES 3.00 programs on WebGL 2.0), and `Encoder.ReleaseGpuCache()` when idle.
+- **Alpha Weighting**: Set `UseAlphaWeight = true` only for transparent UI / sprites / foliage; keep `false` for channel-packed data maps (ORM / MRAO / masks).
+- **WebGL 2.0 & Unity 6 WebGPU**:
+  - Prefer async APIs (`CompressToTextureAsync`, `CompressTextureAsync`, `EncodeToKTXAsync`, `AstcCompressionQueue`) on Web targets; synchronous `Auto` calls on Unity 6 WebGPU automatically fall back to WASM CPU because browsers forbid synchronous GPU readback.
+  - Enable **WebAssembly 2023** (or `-msimd128`) in WebGL Player Settings to activate `__wasm_simd128__` (3–4× faster CPU/WASM encoding & software decoding).
+  - Set `FallbackToSoftwareDecompress = true` when targeting desktop browsers or GPUs that lack hardware ASTC sampling (`WEBGL_compressed_texture_astc` / `texture-compression-astc`).
+- **Texture Orientation**: Both backends encode in Unity's bottom-up `Texture2D` coordinate convention (`y = 0` at bottom) with no flip required for cameras or `Graphics.Blit`.
 
 ---
 
 ## Documentation
 
-- **[API Reference](docs/API.md)** — Full `Encoder`, `AstcContext`, `AstcCompressionQueue`, `AstcKtxContainer`, `AstcDiskCache`, `AstcRaw`, 24-format mapping table, and advanced code samples (zero-alloc raw pixels, KTX caching, `.astc` export).
-- **[Architecture & Implementation](docs/Architecture.md)** — Dataflow diagram, GPU Compute Shader internals, CPU context pooling & ISA dispatch, and GitHub Actions CI workflows.
-- **[Performance Benchmarks](docs/Benchmarks.md)** — Real-device hardware-verified GPU benchmark matrix across `4×4`–`12×12` LDR & HDR.
-- **[GPU Quality & Performance Standard](docs/benchmarks/ASTC_GPU_Quality_Performance_Standard.md)** — Acceptance standard, 21-asset corpus definition, and GPU timestamp measurement protocol.
-- **[GPU Compression Optimization Summary (CN)](docs/GPU-Compressed-Texture-Optimization-CN.md)** — Stage-by-stage real-device optimization techniques and Xiaomi 14 (Vulkan & GLES3) verification results across all 6 square ASTC block sizes (`4×4`–`12×12`).
-- **[Optimization Retrospective (CN)](docs/Runtime-ASTC-Optimization-Retrospective-CN.md)** — Engineering deep dive into GPU ASTC compression, mobile register/occupancy tuning, and measurement methodology.
-- **[Multi-Platform CI & E2E Guide](docs/CI_E2E_GUIDE.md)** — Setup and execution guide for GameCI EditMode tests and 5-platform end-to-end builds.
-- **[Changelog](Assets/ASTC%20Encoder/CHANGELOG.md)** — Version release history for `com.aperture.astcenc`.
-
----
-
-## Key Best Practices
-
-- **Dispose Unmanaged Buffers**: Always wrap `AstcRaw` and manually created `AstcContext` instances in `using`. Static CPU entry points automatically pool native contexts (call `Encoder.ReleaseCpuContextPool()` if you need to reclaim pool memory immediately).
-- **Warm Up GPU Shaders**: Call `Encoder.PreloadGpu(blockSize)` during loading screens to avoid first-frame shader hitching, and `Encoder.ReleaseGpuCache()` when idle.
-- **Alpha Weighting**: Enable `useAlphaWeight: true` for transparent UI/sprites/foliage; keep it `false` (default) for channel-packed maps (ORM / MRAO / masks).
-- **Desktop Non-ASTC GPUs & Browsers**: On Windows/Linux desktop GPUs or desktop WebGL 2.0 / WebGPU browsers without hardware ASTC sampling (`WEBGL_compressed_texture_astc` / `texture-compression-astc`), the GPU backend still hardware-accelerates raw byte / `.astc` / `.ktx` compression! Set `options.FallbackToSoftwareDecompress = true` on `CompressToTexture*`, `AstcCompressionQueue`, `CompressCubemap*`, or `CompressTexture2DArray*` to automatically decode compressed blocks via Native/WASM CPU into an `RGBA8`/`sRGB` or `RGBA16F` texture for cross-platform previewing.
-- **WebGL 2.0 & Unity 6 WebGPU**:
-  - Prefer async APIs (`CompressToTextureAsync`, `CompressTextureAsync`, `EncodeToKTXAsync`, `AstcCompressionQueue`) on Web targets; on Unity 6 WebGPU, synchronous GPU readback is forbidden by the browser event loop, so synchronous `EncodeBackend.Auto` calls seamlessly fall back to WASM CPU.
-  - Enable **WebAssembly 2023** (or `-msimd128`) in Unity WebGL Player Settings so the source-level `Plugins/WebGL/` C++ encoder compiles with `__wasm_simd128__` (3–4× faster than scalar WASM).
-  - Pure WebGL 2.0 builds automatically strip 100% of `.compute` shader variants via `AstcComputeShaderStripper`, while `ASTC_STRIP_*` defines compile out unused GLSL ES 3.00 shader strings in `AstcWebGL2Shaders` under IL2CPP.
-- **Y-Axis Orientation**: Both backends encode in Unity's bottom-up `Texture2D` orientation (`y = 0` at bottom) with no extra flip needed for cameras or `Graphics.Blit`.
+| Document | Contents |
+| :--- | :--- |
+| [API Reference](docs/API.md) | Complete `Encoder`, `AstcContext`, `AstcCompressionQueue`, `AstcKtxContainer`, `AstcDiskCache`, `AstcRaw`, 24-format table, and advanced examples |
+| [Architecture & Implementation](docs/Architecture.md) | Dataflow, tableless HLSL/WGSL Compute internals, WebGL 2.0 Fragment+PBO pipeline, Emscripten WASM SIMD128, and CI workflows |
+| [Real-Device Performance Benchmarks](docs/Benchmarks.md) | Full hardware-verified Xiaomi 14 (Vulkan & GLES3) LDR & HDR matrices across `4×4`–`12×12` |
+| [GPU Quality & Performance Standard](docs/benchmarks/ASTC_GPU_Quality_Performance_Standard.md) | Acceptance gates, 21-asset frozen corpus specification, and hardware GPU timestamp protocol |
+| [GPU Optimization Summary (CN)](docs/GPU-Compressed-Texture-Optimization-CN.md) | Stage-by-stage mobile GPU optimization log and verification results across all 6 square ASTC block sizes |
+| [Optimization Retrospective (CN)](docs/Runtime-ASTC-Optimization-Retrospective-CN.md) | Engineering deep dive on register pressure, wave occupancy, and mobile GPU measurement methodology |
+| [Multi-Platform CI & E2E Guide](docs/CI_E2E_GUIDE.md) | Setup and execution guide for GameCI EditMode tests and 6-platform (incl. WebGL 2.0) end-to-end builds |
+| [Changelog](Assets/ASTC%20Encoder/CHANGELOG.md) | Full release history for `com.aperture.astcenc` |
 
 ---
 
