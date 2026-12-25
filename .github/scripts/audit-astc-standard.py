@@ -681,7 +681,7 @@ def main():
     parser.add_argument("--require-pass", action="store_true", help="Exit with error if any requested batch is incomplete or fails.")
     args = parser.parse_args()
     try:
-        blocks = tuple(dict.fromkeys(map(dimensions, args.block))) if args.block else FOOTPRINTS
+        blocks = tuple(dict.fromkeys(map(dimensions, args.block))) if args.block else SQUARES
         manifest = {}
         manifest_digest = None
         if args.manifest.exists():
