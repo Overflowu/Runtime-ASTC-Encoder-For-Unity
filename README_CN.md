@@ -207,25 +207,9 @@ public void UpdateAtlasTile(CommandBuffer cmd, Texture tileSrc, Texture2D astcAt
 - **帧预算分条流式编码（`4×4`，`GpuStripHeight = 32`）**：Vulkan 与 OpenGLES3 下 Fast / Medium / Thorough 单帧 GPU 耗时稳定控制在 **`0.18–1.30 ms`（P95）**，与整图编码结果逐字节一致。
 - **GLES3 纯 GPU Mip 尾级传输（`5×5`–`12×12`）**：通过两步 `glCopyImageSubData` ASTC Scratch 直拷，非整除分辨率全 11 级 Mip 边缘与尾级传输耗时仅 **`0.08–0.20 ms`**（较传统 PBO 上传 `2.24–2.62 ms` 提速 **13–28×**）。
 
-> `5×5`–`12×12` 耗时为语料各图 `P50` GPU 时间戳的均值；`4×4` 展示全语料 `P50` 最小–最大区间。`5×5` 与 `6×6` LDR PSNR 均值按 16 张有限值图像统计（另有 2 张 UI 图像实现无损 `∞ dB` 重建）。
+> `5×5`–`12×12` 耗时为语料各图 `P50` GPU 时间戳的均值；`4×4` 展示全语料 `P50` 最小–最大区间。`5×5` 与 `6×6` LDR PSNR 均值按 16 张有限值图像统计（另有 2 张 UI 图像实现无损 `∞ dB` 重建）。所有性能数据均以物理真机实测为准，完整汇总见 [docs/Benchmarks.md](docs/Benchmarks.md)。
 
-### CI 自动化基准测试（macOS Metal 与跨平台 CPU）
-
-<!-- BENCHMARK_START -->
-
-#### 跨平台原生 CPU 指令集实测（`astc-encoder v5.7.1`，`512×512` RGBA8 `ASTC_6x6`）
-
-| 平台 / CPU | 指令集（ISA） | 线程 | `Fast` (ms) | `Medium` (ms) | `Fast` 吞吐 | CPU 软解 (ms) |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| Windows AMD64 (`AMD EPYC 9V74 80-Core Processor`) | `AVX2` | 4 | 40.03 | 173.31 | 6.55 | 1.28 |
-| Windows AMD64 (`AMD EPYC 9V74 80-Core Processor`) | `SSE4.1` | 4 | 43.81 | 184.24 | 5.98 | 1.86 |
-| Darwin arm64 (`Apple M1 (Virtual)`) | `ARM64_NEON` | 3 | 40.33 | 171.45 | 6.50 | 2.05 |
-| Linux x86_64 (`Intel(R) Xeon(R) 6975P-C`) | `SSE4.1` | 4 | 41.06 | 162.31 | 6.38 | 1.80 |
-
-> 基准溯源：Commit `af2a54f` · 2026-12-16 · [查看完整全矩阵与基线对比（docs/Benchmarks.md）](docs/Benchmarks.md) · [Actions Run](https://github.com/Overflowu/Runtime-ASTC-Encoder-For-Unity/actions/runs/49782387398)
-<!-- BENCHMARK_END -->
-
-**本地在 Unity 中运行完整基准套件**（自动导出 JSON / CSV / Markdown 至 `Logs/AstcBenchmarks/`）：
+**在真机 / 本地 Unity 中运行完整基准套件**（自动导出 JSON / CSV / Markdown 至 `Logs/AstcBenchmarks/`）：
 - **Editor 菜单**：**Window → ASTC Encoder → Run Performance Benchmark Suite**（或在 Benchmark & Inspector 窗口点击 **Run Full Suite**）
 - **Test Runner**：运行 EditMode `Performance` 分类（`AstcPerformanceBenchmarks`）
 - **CLI / Player**：`Unity -batchmode -projectPath . -executeMethod Aperture.Astcenc.Editor.AstcPerformanceBenchmarkRunner.RunAllFromCli -quit`，或对编译出的 Player 传入 `-astc-benchmark -astc-bench-out report.json`
@@ -245,7 +229,7 @@ public void UpdateAtlasTile(CommandBuffer cmd, Texture tileSrc, Texture2D astcAt
 
 - **[完整 API 参考（docs/API.md）](docs/API.md)** — `Encoder`、`AstcContext`、`AstcCompressionQueue`、`AstcKtxContainer`、`AstcDiskCache`、`AstcRaw`、24 种输入格式映射表，以及零分配原始像素直压、KTX 磁盘缓存、`.astc` 导出示例。
 - **[架构与实现细节（docs/Architecture.md）](docs/Architecture.md)** — 数据流架构图、GPU Compute Shader 算法与寄存器优化、CPU 上下文池化与指令集分派，以及 GitHub Actions CI 流水线。
-- **[完整性能基准报告（docs/Benchmarks.md）](docs/Benchmarks.md)** — 全矩阵 GPU/CPU 硬件实测数据与 CI 基准历史。
+- **[完整性能基准报告（docs/Benchmarks.md）](docs/Benchmarks.md)** — `4×4`–`12×12` LDR & HDR 全矩阵真机硬件实测数据。
 - **[GPU 质量与性能验收标准（docs/benchmarks/ASTC_GPU_Quality_Performance_Standard.md）](docs/benchmarks/ASTC_GPU_Quality_Performance_Standard.md)** — 21 张标准测试语料定义、质量与性能指标及 GPU 时间戳测量规程。
 - **[GPU 压缩贴图优化实践总结（docs/GPU-Compressed-Texture-Optimization-CN.md）](docs/GPU-Compressed-Texture-Optimization-CN.md)** — 全 6 种正方形块（`4×4`–`12×12`）分阶段优化手段与小米 14（Vulkan / OpenGLES3）真机验收实测汇总。
 - **[优化工程复盘（docs/Runtime-ASTC-Optimization-Retrospective-CN.md）](docs/Runtime-ASTC-Optimization-Retrospective-CN.md)** — 移动 GPU ASTC 编码器优化方法、寄存器/占用率调优与真机测量实践。

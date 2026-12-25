@@ -208,25 +208,9 @@ Measured directly on **Xiaomi 14 (Snapdragon 8 Gen 3 / Adreno 750, Android 15)**
 - **Frame-Budgeted Tiled Streaming (`4×4`, `GpuStripHeight = 32`)**: Per-frame GPU cost stays within **`0.18–1.30 ms` (P95)** across Fast / Medium / Thorough on both Vulkan and OpenGLES3, producing byte-identical output to untiled encoding.
 - **Pure-GPU GLES3 Mip-Tail Transfer (`5×5`–`12×12`)**: Non-block-aligned 11-mip edge and tail delivery completes in **`0.08–0.20 ms`** via two-step `glCopyImageSubData` ASTC scratch copy (down from `2.24–2.62 ms` with PBO upload, **13–28× faster**).
 
-> `5×5`–`12×12` latencies report the corpus mean of per-asset `P50` GPU timestamps; `4×4` reports the full-corpus min–max `P50` range. `5×5` and `6×6` LDR PSNR means are computed over the 16 finite-PSNR assets (2 UI assets achieve lossless `∞ dB` reconstruction).
+> `5×5`–`12×12` latencies report the corpus mean of per-asset `P50` GPU timestamps; `4×4` reports the full-corpus min–max `P50` range. `5×5` and `6×6` LDR PSNR means are computed over the 16 finite-PSNR assets (2 UI assets achieve lossless `∞ dB` reconstruction). All performance benchmarks are measured exclusively on physical hardware devices; see [docs/Benchmarks.md](docs/Benchmarks.md) for the full real-device summary.
 
-### Automated CI Benchmarks (macOS Metal & Cross-Platform CPU)
-
-<!-- BENCHMARK_START -->
-
-#### Cross-Platform Native CPU SIMD (`astc-encoder v5.7.1`, `512×512` RGBA8 `ASTC_6x6`)
-
-| Platform / CPU | ISA | Threads | `Fast` (ms) | `Medium` (ms) | `Fast` MP/s | Decompress (ms) |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| Windows AMD64 (`AMD EPYC 9V74 80-Core Processor`) | `AVX2` | 4 | 40.03 | 173.31 | 6.55 | 1.28 |
-| Windows AMD64 (`AMD EPYC 9V74 80-Core Processor`) | `SSE4.1` | 4 | 43.81 | 184.24 | 5.98 | 1.86 |
-| Darwin arm64 (`Apple M1 (Virtual)`) | `ARM64_NEON` | 3 | 40.33 | 171.45 | 6.50 | 2.05 |
-| Linux x86_64 (`Intel(R) Xeon(R) 6975P-C`) | `SSE4.1` | 4 | 41.06 | 162.31 | 6.38 | 1.80 |
-
-> Provenance: Commit `af2a54f` · 2026-12-16 · [Full Benchmark Matrix & Regression Baseline (docs/Benchmarks.md)](docs/Benchmarks.md) · [Actions Run](https://github.com/Overflowu/Runtime-ASTC-Encoder-For-Unity/actions/runs/49782387398)
-<!-- BENCHMARK_END -->
-
-**Run Benchmarks Locally in Unity** (exports JSON / CSV / Markdown to `Logs/AstcBenchmarks/`):
+**Run Benchmarks Locally on Real Hardware in Unity** (exports JSON / CSV / Markdown to `Logs/AstcBenchmarks/`):
 - **Editor Menu**: **Window → ASTC Encoder → Run Performance Benchmark Suite** (or **Run Full Suite** in Benchmark & Inspector)
 - **Test Runner**: EditMode `[Category("Performance")]` (`AstcPerformanceBenchmarks`)
 - **CLI / Player**: `Unity -batchmode -projectPath . -executeMethod Aperture.Astcenc.Editor.AstcPerformanceBenchmarkRunner.RunAllFromCli -quit` or launch a built Player with `-astc-benchmark -astc-bench-out report.json`
@@ -246,7 +230,7 @@ Measured directly on **Xiaomi 14 (Snapdragon 8 Gen 3 / Adreno 750, Android 15)**
 
 - **[API Reference](docs/API.md)** — Full `Encoder`, `AstcContext`, `AstcCompressionQueue`, `AstcKtxContainer`, `AstcDiskCache`, `AstcRaw`, 24-format mapping table, and advanced code samples (zero-alloc raw pixels, KTX caching, `.astc` export).
 - **[Architecture & Implementation](docs/Architecture.md)** — Dataflow diagram, GPU Compute Shader internals, CPU context pooling & ISA dispatch, and GitHub Actions CI workflows.
-- **[Performance Benchmarks](docs/Benchmarks.md)** — Full hardware-verified GPU/CPU matrix and CI benchmark history.
+- **[Performance Benchmarks](docs/Benchmarks.md)** — Real-device hardware-verified GPU benchmark matrix across `4×4`–`12×12` LDR & HDR.
 - **[GPU Quality & Performance Standard](docs/benchmarks/ASTC_GPU_Quality_Performance_Standard.md)** — Acceptance standard, 21-asset corpus definition, and GPU timestamp measurement protocol.
 - **[GPU Compression Optimization Summary (CN)](docs/GPU-Compressed-Texture-Optimization-CN.md)** — Stage-by-stage real-device optimization techniques and Xiaomi 14 (Vulkan & GLES3) verification results across all 6 square ASTC block sizes (`4×4`–`12×12`).
 - **[Optimization Retrospective (CN)](docs/Runtime-ASTC-Optimization-Retrospective-CN.md)** — Engineering deep dive into GPU ASTC compression, mobile register/occupancy tuning, and measurement methodology.
