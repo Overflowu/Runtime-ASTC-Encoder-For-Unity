@@ -9,7 +9,7 @@
   - **0 illegal blocks** and **0 non-finite HDR RGB values** across all cases and APIs
   - **100% zero-readback texture delivery** (`owned_delivery_verified = true`, including full 11-level mip chains and non-block-aligned resolutions)
   - **Strict quality tier monotonicity** (`Fast ≤ Medium ≤ Thorough`) and **strict cross-block bitrate monotonicity** (`4×4 > 5×5 > 6×6 > 8×8 > 10×10 > 12×12`)
-  - **Cross-API parity**: `max |Vulkan - OpenGLES3| < 0.005 dB` (`≤ 0.0001 dB` on `4×4`, `6×6`, `8×8`, `12×12`; `0.0004 dB` on `5×5`; `0.0044 dB` on `10×10`)
+  - **Cross-API parity**: `max |Vulkan - OpenGLES3| < 0.005 dB` (`≤ 0.0002 dB` on `4×4`, `6×6`, `8×8`, `12×12`; `0.0004 dB` on `5×5`; `0.0044 dB` on `10×10`)
 
 ---
 
@@ -17,9 +17,9 @@
 
 | Block Size | Quality | Vulkan `Mip 0` / Full Mip | Vulkan Throughput | GLES3 `Mip 0` / Full Mip | GLES3 Throughput | Measured Quality (Corpus Mean) | VRAM Saved (vs RGBA8) |
 | :--- | :--- | ---: | ---: | ---: | ---: | :--- | ---: |
-| **ASTC 4×4** | `Fast` | Full Mip `0.88–1.60 ms` | — | Full Mip `0.86–2.01 ms` | — | Full 11-mip zero-readback | -75.0% |
-| **ASTC 4×4** | `Medium` | Full Mip `2.92–6.14 ms` | — | Full Mip `0.99–4.86 ms` | — | Full 11-mip zero-readback | -75.0% |
-| **ASTC 4×4** | `Thorough` | Full Mip `6.18–23.10 ms` | — | Full Mip `4.62–26.11 ms` | — | Full 11-mip zero-readback | -75.0% |
+| **ASTC 4×4** | `Fast` | `0.65` / `1.08 ms` | **`1,603 MP/s`** | `0.72` / `1.10 ms` | **`1,458 MP/s`** | `54.6 dB` PSNR · `0.9966` SSIM · `0.25°` Normal | -75.0% |
+| **ASTC 4×4** | `Medium` | `1.63` / `5.18 ms` | `644 MP/s` | `1.60` / `2.81 ms` | `655 MP/s` | `56.3 dB` PSNR · `0.9971` SSIM · `0.22°` Normal | -75.0% |
+| **ASTC 4×4** | `Thorough` | `4.35` / `16.75 ms` | `241 MP/s` | `3.74` / `15.79 ms` | `280 MP/s` | `56.6 dB` PSNR · `0.9974` SSIM · `0.20°` Normal | -75.0% |
 | **ASTC 5×5** | `Fast` | `0.89` / `1.16 ms` | **`1,172 MP/s`** | `0.94` / `1.49 ms` | **`1,111 MP/s`** | `48.3 dB` PSNR · `0.9922` SSIM · `0.74°` Normal | -84.0% |
 | **ASTC 5×5** | `Medium` | `2.63` / `2.90 ms` | `399 MP/s` | `2.69` / `3.24 ms` | `390 MP/s` | `51.5 dB` PSNR · `0.9937` SSIM · `0.55°` Normal | -84.0% |
 | **ASTC 5×5** | `Thorough` | `7.55` / `7.84 ms` | `139 MP/s` | `8.20` / `8.76 ms` | `128 MP/s` | `52.0 dB` PSNR · `0.9947` SSIM · `0.52°` Normal | -84.0% |
@@ -36,7 +36,7 @@
 | **ASTC 12×12** | `Medium` | `3.21` / `3.53 ms` | `326 MP/s` | `3.28` / `3.79 ms` | `319 MP/s` | `36.1 dB` PSNR · `0.9378` SSIM · `2.07°` Normal | -97.2% |
 | **ASTC 12×12** | `Thorough` | `9.56` / `9.92 ms` | `110 MP/s` | `10.65` / `11.14 ms` | `98 MP/s` | `36.7 dB` PSNR · `0.9440` SSIM · `2.03°` Normal | -97.2% |
 
-> `5×5`–`12×12` latencies report the corpus mean of per-asset `P50` GPU timestamps; `4×4` reports the full-corpus min–max `P50` range. `5×5` and `6×6` LDR PSNR means are computed over the 16 finite-PSNR assets (2 UI assets achieve lossless `∞ dB` reconstruction).
+> All latencies report the corpus mean of per-asset `P50` GPU timestamps across all 6 block sizes (`4×4`–`12×12`). `4×4`, `5×5`, and `6×6` LDR PSNR means are computed over the 16 finite-PSNR assets (2 UI assets achieve lossless `∞ dB` reconstruction).
 
 ---
 
@@ -44,7 +44,9 @@
 
 | Block Size | Quality | Vulkan `Mip 0` / Full Mip | Vulkan Throughput | GLES3 `Mip 0` / Full Mip | GLES3 Throughput | Measured HDR mPSNR | VRAM Saved (vs RGBA16F) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **ASTC 4×4** | `Fast` | `0.49–0.99 ms` | **`1,059–2,119 MP/s`** | `1.47–1.49 ms` | `703–714 MP/s` | 0 non-finite / 0 illegal | -87.5% |
+| **ASTC 4×4** | `Fast` | `0.86` / `1.46 ms` | **`1,223 MP/s`** | `1.48` / `2.00 ms` | `709 MP/s` | `52.7 dB` | -87.5% |
+| **ASTC 4×4** | `Medium` | `2.21` / `2.63 ms` | `474 MP/s` | `3.76` / `4.56 ms` | `279 MP/s` | `53.5 dB` | -87.5% |
+| **ASTC 4×4** | `Thorough` | `15.32` / `21.49 ms` | `68 MP/s` | `16.43` / `24.31 ms` | `64 MP/s` | `54.1 dB` | -87.5% |
 | **ASTC 5×5** | `Fast` | `0.69` / `0.96 ms` | **`1,513 MP/s`** | `1.34` / `2.03 ms` | `785 MP/s` | `49.3 dB` | -92.0% |
 | **ASTC 5×5** | `Medium` | `3.66` / `3.73 ms` | `287 MP/s` | `4.13` / `4.83 ms` | `254 MP/s` | `50.3 dB` | -92.0% |
 | **ASTC 5×5** | `Thorough` | `11.88` / `12.02 ms` | `88 MP/s` | `13.20` / `13.72 ms` | `79 MP/s` | `51.1 dB` | -92.0% |

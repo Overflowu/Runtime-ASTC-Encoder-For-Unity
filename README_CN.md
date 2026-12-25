@@ -16,7 +16,7 @@
 | 核心指标 | 真机实测结果 / 覆盖能力 |
 | :--- | :--- |
 | **运行时显存节省** | 较 RGBA8 节省 **75.0%–97.2%** · 较 RGBA16F 节省 **87.5%–98.6%**（`4×4`–`12×12`） |
-| **`1024×1024` 实时 GPU 编码** | Vulkan **`0.49–1.19 ms`**（`883–2,130 MP/s`） · GLES3 **`0.84–1.49 ms`**（`703–1,241 MP/s`）（`Fast`） |
+| **`1024×1024` 实时 GPU 编码** | Vulkan **`0.49–1.19 ms`**（`883–2,130 MP/s`） · GLES3 **`0.72–1.48 ms`**（`709–1,458 MP/s`）（`Fast`） |
 | **全程零 CPU 回读交付** | 原生 `CopyTexture`、Android GLES3 纯 GPU ASTC Scratch（`0.08–0.20 ms`）与 WebGL 2.0 双绑 PBO |
 | **全平台覆盖** | **iOS · Android · macOS · Windows x64 · Linux x64 · WebGL 2.0 · Unity 6 WebGPU** |
 
@@ -243,7 +243,7 @@ public async Task<Texture2D> LoadOrCompressUgcAsync(string assetId, System.Func<
 
 | 块尺寸 | LDR Vulkan `Mip 0` / 全 Mip | LDR GLES3 `Mip 0` / 全 Mip | LDR 画质均值 | HDR Vulkan `Mip 0` / 全 Mip | HDR GLES3 `Mip 0` / 全 Mip | HDR mPSNR |
 | :--- | ---: | ---: | :--- | ---: | ---: | ---: |
-| **ASTC 4×4** | 全 Mip `0.88–1.60 ms` | 全 Mip `0.86–2.01 ms` | 完整 11 级 Mip 零回读 | `0.49–0.99 ms` | `1.47–1.49 ms` | 0 非有限值 |
+| **ASTC 4×4** | `0.65` / `1.08 ms`（`1,603 MP/s`） | `0.72` / `1.10 ms`（`1,458 MP/s`） | `54.6 dB` · `0.9966` SSIM · `0.25°` | `0.86` / `1.46 ms`（`1,223 MP/s`） | `1.48` / `2.00 ms` | `52.7 dB` |
 | **ASTC 5×5** | `0.89` / `1.16 ms`（`1,172 MP/s`） | `0.94` / `1.49 ms`（`1,111 MP/s`） | `48.3 dB` · `0.9922` SSIM · `0.74°` | `0.69` / `0.96 ms`（`1,513 MP/s`） | `1.34` / `2.03 ms` | `49.3 dB` |
 | **ASTC 6×6** | `0.90` / `1.19 ms`（`1,161 MP/s`） | `0.88` / `1.46 ms`（`1,186 MP/s`） | `45.9 dB` · `0.9806` SSIM · `0.91°` | `0.73` / `1.01 ms`（`1,439 MP/s`） | `1.40` / `2.00 ms` | `46.9 dB` |
 | **ASTC 8×8** | `1.19` / `1.58 ms`（`883 MP/s`） | `1.38` / `1.71 ms`（`760 MP/s`） | `42.5 dB` · `0.9629` SSIM · `1.70°` | `0.65` / `0.85 ms`（`1,625 MP/s`） | `1.24` / `1.83 ms` | `43.9 dB` |
@@ -257,9 +257,9 @@ public async Task<Texture2D> LoadOrCompressUgcAsync(string assetId, System.Func<
 
 | 块尺寸 | 质量档位 | Vulkan `Mip 0` / 全 Mip | Vulkan 吞吐 | GLES3 `Mip 0` / 全 Mip | GLES3 吞吐 | 实测画质（语料均值） | 显存节省 |
 | :--- | :--- | ---: | ---: | ---: | ---: | :--- | ---: |
-| **ASTC 4×4** | `Fast` | 全 Mip `0.88–1.60 ms` | — | 全 Mip `0.86–2.01 ms` | — | 完整 11 级 Mip 零回读 | -75.0% |
-| **ASTC 4×4** | `Medium` | 全 Mip `2.92–6.14 ms` | — | 全 Mip `0.99–4.86 ms` | — | 完整 11 级 Mip 零回读 | -75.0% |
-| **ASTC 4×4** | `Thorough` | 全 Mip `6.18–23.10 ms` | — | 全 Mip `4.62–26.11 ms` | — | 完整 11 级 Mip 零回读 | -75.0% |
+| **ASTC 4×4** | `Fast` | `0.65` / `1.08 ms` | **`1,603 MP/s`** | `0.72` / `1.10 ms` | **`1,458 MP/s`** | `54.6 dB` PSNR · `0.9966` SSIM · `0.25°` 法线 | -75.0% |
+| **ASTC 4×4** | `Medium` | `1.63` / `5.18 ms` | `644 MP/s` | `1.60` / `2.81 ms` | `655 MP/s` | `56.3 dB` PSNR · `0.9971` SSIM · `0.22°` 法线 | -75.0% |
+| **ASTC 4×4** | `Thorough` | `4.35` / `16.75 ms` | `241 MP/s` | `3.74` / `15.79 ms` | `280 MP/s` | `56.6 dB` PSNR · `0.9974` SSIM · `0.20°` 法线 | -75.0% |
 | **ASTC 5×5** | `Fast` | `0.89` / `1.16 ms` | **`1,172 MP/s`** | `0.94` / `1.49 ms` | **`1,111 MP/s`** | `48.3 dB` PSNR · `0.9922` SSIM · `0.74°` 法线 | -84.0% |
 | **ASTC 5×5** | `Medium` | `2.63` / `2.90 ms` | `399 MP/s` | `2.69` / `3.24 ms` | `390 MP/s` | `51.5 dB` PSNR · `0.9937` SSIM · `0.55°` 法线 | -84.0% |
 | **ASTC 5×5** | `Thorough` | `7.55` / `7.84 ms` | `139 MP/s` | `8.20` / `8.76 ms` | `128 MP/s` | `52.0 dB` PSNR · `0.9947` SSIM · `0.52°` 法线 | -84.0% |
@@ -280,7 +280,9 @@ public async Task<Texture2D> LoadOrCompressUgcAsync(string assetId, System.Func<
 
 | 块尺寸 | 质量档位 | Vulkan `Mip 0` / 全 Mip | Vulkan 吞吐 | GLES3 `Mip 0` / 全 Mip | GLES3 吞吐 | 实测 HDR mPSNR | 显存节省 |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **ASTC 4×4** | `Fast` | `0.49–0.99 ms` | **`1,059–2,119 MP/s`** | `1.47–1.49 ms` | `703–714 MP/s` | 0 非有限值 / 0 非法块 | -87.5% |
+| **ASTC 4×4** | `Fast` | `0.86` / `1.46 ms` | **`1,223 MP/s`** | `1.48` / `2.00 ms` | `709 MP/s` | `52.7 dB` | -87.5% |
+| **ASTC 4×4** | `Medium` | `2.21` / `2.63 ms` | `474 MP/s` | `3.76` / `4.56 ms` | `279 MP/s` | `53.5 dB` | -87.5% |
+| **ASTC 4×4** | `Thorough` | `15.32` / `21.49 ms` | `68 MP/s` | `16.43` / `24.31 ms` | `64 MP/s` | `54.1 dB` | -87.5% |
 | **ASTC 5×5** | `Fast` | `0.69` / `0.96 ms` | **`1,513 MP/s`** | `1.34` / `2.03 ms` | `785 MP/s` | `49.3 dB` | -92.0% |
 | **ASTC 5×5** | `Medium` | `3.66` / `3.73 ms` | `287 MP/s` | `4.13` / `4.83 ms` | `254 MP/s` | `50.3 dB` | -92.0% |
 | **ASTC 5×5** | `Thorough` | `11.88` / `12.02 ms` | `88 MP/s` | `13.20` / `13.72 ms` | `79 MP/s` | `51.1 dB` | -92.0% |
@@ -299,7 +301,7 @@ public async Task<Texture2D> LoadOrCompressUgcAsync(string assetId, System.Func<
 
 </details>
 
-> `5×5`–`12×12` 耗时为语料各图 `P50` GPU 时间戳均值；`4×4` 展示全语料 `P50` 最小–最大区间。`5×5` 与 `6×6` LDR PSNR 均值按 16 张有限值图像统计（另有 2 张 UI 图像实现无损 `∞ dB` 重建）。完整数据与自有设备测速方法见 [docs/Benchmarks.md](docs/Benchmarks.md)。
+> 全部 6 种块尺寸（`4×4`–`12×12`）耗时均为语料各图 `P50` GPU 时间戳均值。`4×4`、`5×5` 与 `6×6` LDR PSNR 均值按 16 张有限值图像统计（另有 2 张 UI 图像实现无损 `∞ dB` 重建）。完整数据与自有设备测速方法见 [docs/Benchmarks.md](docs/Benchmarks.md)。
 
 ---
 
