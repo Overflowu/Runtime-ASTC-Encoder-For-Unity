@@ -88,6 +88,35 @@ uint4 AstcFitPackLiteralQ256(uint4 low, uint4 high, bool alpha)
     return block;
 }
 
+uint AstcFitQ6SampleErr4x4(float3 px, uint k, uint2 extent, uint4 l, uint4 h, float3 projection, float bias, inout uint errX)
+{
+    uint rk = (uint)clamp(dot(px, projection) + bias, 0.0, 5.0);
+    if ((k & 3u) < extent.x && (k >> 2u) < extent.y)
+    {
+        uint cw = (rk == 0u) ? 0u : ((rk == 1u) ? 13u : ((rk == 2u) ? 26u : ((rk == 3u) ? 38u : ((rk == 4u) ? 51u : 64u))));
+        uint3 dec = AstcFitDecodeBytes(l * (64u - cw) + h * cw).rgb;
+        int3 delta = (int3)dec - (int3)px;
+        uint3 sq = (uint3)(delta * delta);
+        errX += sq.r + sq.g + sq.b;
+    }
+    return rk;
+}
+
+uint AstcFitPack5Q6_4x4(uint r0, uint r1, uint r2, uint r3, uint r4)
+{
+    uint c0 = min(r0, 5u - r0) * 2u + (uint)(r0 > 2u);
+    uint c1 = min(r1, 5u - r1) * 2u + (uint)(r1 > 2u);
+    uint c2 = min(r2, 5u - r2) * 2u + (uint)(r2 > 2u);
+    uint c3 = min(r3, 5u - r3) * 2u + (uint)(r3 > 2u);
+    uint c4 = min(r4, 5u - r4) * 2u + (uint)(r4 > 2u);
+    uint tr = AstcPack5Trits(c0 >> 1u, c1 >> 1u, c2 >> 1u, c3 >> 1u, c4 >> 1u);
+    return ((c0 & 1u) | ((tr & 3u) << 1u))
+         | (((c1 & 1u) | (((tr >> 2u) & 3u) << 1u)) << 3u)
+         | (((c2 & 1u) | (((tr >> 4u) & 1u) << 1u)) << 6u)
+         | (((c3 & 1u) | (((tr >> 5u) & 3u) << 1u)) << 8u)
+         | (((c4 & 1u) | ((tr >> 7u) << 1u)) << 11u);
+}
+
 uint4 AstcFitPackQ192(uint4 l, uint4 h, bool alpha)
 {
     uint t = AstcPack5Trits(l.r>>6,h.r>>6,l.g>>6,h.g>>6,l.b>>6);
@@ -343,10 +372,72 @@ uint4 AstcFitFast4x4(float4 pixels[16], float4 low, float4 high, float4 sum, uin
     float rgbSpan = max(spread.r, max(spread.g, spread.b));
     bool opaque = low.a == 255.0;
     bool opaqueNarrow = opaque && rgbSpan <= 12.0;
+#if defined(ASTC_FIT_TIERS) && defined(ASTC_FIT_CONST_ALPHA_Q6)
+    [branch] if (spread.a == 0.0 && !opaque && rgbSpan <= 12.0)
+    {
+        uint alphaByte = (uint)low.a;
+        float3 rgbAxis = spread.r == rgbSpan ? float3(1.0, 0.0, 0.0) :
+                         spread.g == rgbSpan ? float3(0.0, 1.0, 0.0) : float3(0.0, 0.0, 1.0);
+        float3 meanRgb = sum.rgb / 16.0;
+        float3 ch0 = pixels[0].rgb  - pixels[14].rgb;
+        float3 ch1 = pixels[3].rgb  - pixels[13].rgb;
+        float3 ch2 = pixels[12].rgb - pixels[2].rgb;
+        float3 ch3 = pixels[15].rgb - pixels[1].rgb;
+        float3 rgbCov = (ch0 * dot(ch0, rgbAxis) + ch1 * dot(ch1, rgbAxis) +
+                         ch2 * dot(ch2, rgbAxis) + ch3 * dot(ch3, rgbAxis)) * 2.0;
+        float axisEnergy = dot(rgbCov, rgbAxis);
+        float3 slope = axisEnergy > 0.0 ? rgbCov / axisEnergy : spread.rgb / max(dot(spread.rgb, rgbAxis), 1.0);
+        float3 firstRgb = meanRgb + slope * dot(low.rgb - meanRgb, rgbAxis);
+        float3 lastRgb = meanRgb + slope * dot(high.rgb - meanRgb, rgbAxis);
+        uint4 l = uint4((uint3)floor(clamp(firstRgb, 0.0, 255.0) + 0.5), alphaByte);
+        uint4 h = uint4((uint3)floor(clamp(lastRgb, 0.0, 255.0) + 0.5), alphaByte);
+        if (l.r + l.g + l.b > h.r + h.g + h.b)
+        {
+            uint4 t = l; l = h; h = t;
+        }
+        uint4 block = AstcFitPackLiteralQ256(l, h, true);
+        block.x = (block.x & ~2047u) | 0x043u; // 4x4 Q6 (42b weights) + Q256 exact RGBA endpoints
+        float3 direction = (float3)h.rgb - (float3)l.rgb;
+        float3 projection = direction * (5.0 / max(dot(direction, direction), 1e-6));
+        float bias = 0.5 - dot((float3)l.rgb, projection);
+        if (!AstcFitUsesSrgbSource())
+            bias += dot(0.49805 - meanRgb / 257.0, projection);
+        uint g0 = AstcFitPack5Q6_4x4(
+            AstcFitQ6SampleErr4x4(pixels[0].rgb,  0u,  extent, l, h, projection, bias, error.x),
+            AstcFitQ6SampleErr4x4(pixels[1].rgb,  1u,  extent, l, h, projection, bias, error.x),
+            AstcFitQ6SampleErr4x4(pixels[2].rgb,  2u,  extent, l, h, projection, bias, error.x),
+            AstcFitQ6SampleErr4x4(pixels[3].rgb,  3u,  extent, l, h, projection, bias, error.x),
+            AstcFitQ6SampleErr4x4(pixels[4].rgb,  4u,  extent, l, h, projection, bias, error.x));
+        uint g1 = AstcFitPack5Q6_4x4(
+            AstcFitQ6SampleErr4x4(pixels[5].rgb,  5u,  extent, l, h, projection, bias, error.x),
+            AstcFitQ6SampleErr4x4(pixels[6].rgb,  6u,  extent, l, h, projection, bias, error.x),
+            AstcFitQ6SampleErr4x4(pixels[7].rgb,  7u,  extent, l, h, projection, bias, error.x),
+            AstcFitQ6SampleErr4x4(pixels[8].rgb,  8u,  extent, l, h, projection, bias, error.x),
+            AstcFitQ6SampleErr4x4(pixels[9].rgb,  9u,  extent, l, h, projection, bias, error.x));
+        uint g2 = AstcFitPack5Q6_4x4(
+            AstcFitQ6SampleErr4x4(pixels[10].rgb, 10u, extent, l, h, projection, bias, error.x),
+            AstcFitQ6SampleErr4x4(pixels[11].rgb, 11u, extent, l, h, projection, bias, error.x),
+            AstcFitQ6SampleErr4x4(pixels[12].rgb, 12u, extent, l, h, projection, bias, error.x),
+            AstcFitQ6SampleErr4x4(pixels[13].rgb, 13u, extent, l, h, projection, bias, error.x),
+            AstcFitQ6SampleErr4x4(pixels[14].rgb, 14u, extent, l, h, projection, bias, error.x));
+        uint r15 = AstcFitQ6SampleErr4x4(pixels[15].rgb, 15u, extent, l, h, projection, bias, error.x);
+        uint c15 = min(r15, 5u - r15) * 2u + (uint)(r15 > 2u);
+        uint g3 = (c15 & 1u) | ((AstcPack5Trits(c15 >> 1u, 0u, 0u, 0u, 0u) & 3u) << 1u);
+        uint wLo = g0 | (g1 << 13u) | (g2 << 26u);
+        uint wHi = (g2 >> 6u) | (g3 << 7u);
+        block.z |= reversebits(wHi);
+        block.w = reversebits(wLo);
+        return block;
+    }
+#endif
 #if !defined(ASTC_FIT_TIERS)
     [branch] if (spread.a == 0.0)
     {
+#if defined(ASTC_FIT_CONST_ALPHA_Q6) && !defined(ASTC_FIT_ALWAYS_SRGB)
+        bool constNarrow = opaque ? opaqueNarrow : (rgbSpan <= 12.0);
+#else
         bool constNarrow = opaque ? opaqueNarrow : (rgbSpan <= 2.0);
+#endif
         uint alphaByte = (uint)low.a;
         float3 rgbAxis = spread.r == rgbSpan ? float3(1.0, 0.0, 0.0) :
                          spread.g == rgbSpan ? float3(0.0, 1.0, 0.0) : float3(0.0, 0.0, 1.0);
@@ -381,6 +472,44 @@ uint4 AstcFitFast4x4(float4 pixels[16], float4 low, float4 high, float4 sum, uin
             uint4 t = l; l = h; h = t;
             float4 c = decodedLow; decodedLow = decodedHigh; decodedHigh = c;
         }
+#if defined(ASTC_FIT_CONST_ALPHA_Q6) && !defined(ASTC_FIT_ALWAYS_SRGB)
+        [branch] if (constNarrow && !opaque)
+        {
+            uint4 block = AstcFitPackLiteralQ256(l, h, true);
+            block.x = (block.x & ~2047u) | 0x043u; // 4x4 Q6 (42b weights) + Q256 exact RGBA endpoints
+            float3 direction = decodedHigh.rgb - decodedLow.rgb;
+            float3 projection = direction * (5.0 / max(dot(direction, direction), 1e-6));
+            float bias = 0.5 - dot(decodedLow.rgb, projection);
+            if (!AstcFitUsesSrgbSource())
+                bias += dot(0.49805 - meanRgb / 257.0, projection);
+            uint g0 = AstcFitPack5Q6_4x4(
+                (uint)clamp(dot(pixels[0].rgb,  projection) + bias, 0.0, 5.0),
+                (uint)clamp(dot(pixels[1].rgb,  projection) + bias, 0.0, 5.0),
+                (uint)clamp(dot(pixels[2].rgb,  projection) + bias, 0.0, 5.0),
+                (uint)clamp(dot(pixels[3].rgb,  projection) + bias, 0.0, 5.0),
+                (uint)clamp(dot(pixels[4].rgb,  projection) + bias, 0.0, 5.0));
+            uint g1 = AstcFitPack5Q6_4x4(
+                (uint)clamp(dot(pixels[5].rgb,  projection) + bias, 0.0, 5.0),
+                (uint)clamp(dot(pixels[6].rgb,  projection) + bias, 0.0, 5.0),
+                (uint)clamp(dot(pixels[7].rgb,  projection) + bias, 0.0, 5.0),
+                (uint)clamp(dot(pixels[8].rgb,  projection) + bias, 0.0, 5.0),
+                (uint)clamp(dot(pixels[9].rgb,  projection) + bias, 0.0, 5.0));
+            uint g2 = AstcFitPack5Q6_4x4(
+                (uint)clamp(dot(pixels[10].rgb, projection) + bias, 0.0, 5.0),
+                (uint)clamp(dot(pixels[11].rgb, projection) + bias, 0.0, 5.0),
+                (uint)clamp(dot(pixels[12].rgb, projection) + bias, 0.0, 5.0),
+                (uint)clamp(dot(pixels[13].rgb, projection) + bias, 0.0, 5.0),
+                (uint)clamp(dot(pixels[14].rgb, projection) + bias, 0.0, 5.0));
+            uint r15 = (uint)clamp(dot(pixels[15].rgb, projection) + bias, 0.0, 5.0);
+            uint c15 = min(r15, 5u - r15) * 2u + (uint)(r15 > 2u);
+            uint g3 = (c15 & 1u) | ((AstcPack5Trits(c15 >> 1u, 0u, 0u, 0u, 0u) & 3u) << 1u);
+            uint wLo = g0 | (g1 << 13u) | (g2 << 26u);
+            uint wHi = (g2 >> 6u) | (g3 << 7u);
+            block.z |= reversebits(wHi);
+            block.w = reversebits(wLo);
+            return block;
+        }
+#endif
         uint4 block = constNarrow ? AstcFitPackLiteralQ256(l, h, !opaque) : AstcFitPackQ192(l, h, !opaque);
         float3 direction = decodedHigh.rgb - decodedLow.rgb;
         float weightLimit = opaque ? (opaqueNarrow ? 7.0 : 15.0) : (constNarrow ? 3.0 : 7.0);

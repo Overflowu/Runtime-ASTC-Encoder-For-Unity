@@ -15,7 +15,8 @@ namespace Aperture.Astcenc.Runtime
         private static int s_F10Ex2_2DSrgb = -1, s_F10Ex2_2DLin = -1;
         private static int s_F10Ex2MedSrgb = -1, s_F10Ex2MedLin = -1;
         private static int s_F10LinDpOnly = -1;
-        private static int s_F10AlphaOnlySrgb = -1, s_F10AlphaOnlyLin = -1;
+        private static int s_F10AnisoOnlySrgb = -1;
+        private static int s_F10AlphaOnlySrgb = -1, s_F10AlphaOnlyLin = -1, s_F10AlphaDpLin = -1;
         private static int s_F10OpaqueSrgb = -1, s_F10OpaqueLin = -1;
         private static int s_F10OpaqueRefitSrgb = -1, s_F10OpaqueRefitMedSrgb = -1, s_F10OpaqueRefitLin = -1;
         private static int s_F10AlphaSrgb = -1, s_F10AlphaMedSrgb = -1, s_F10AlphaLin = -1;
@@ -52,13 +53,14 @@ namespace Aperture.Astcenc.Runtime
             int cap = Mathf.Max(blocks, 11000);
             int words = 4 + cap;
             int wordsA = 4 + cap * 7;
+            int wordsD = 4 + cap * 3;
             const ComputeBufferType queueType = ComputeBufferType.Raw | ComputeBufferType.IndirectArguments;
             try
             {
                 s_TenLdrQueueA = new ComputeBuffer(wordsA, sizeof(uint), queueType);
                 s_TenLdrQueueB = new ComputeBuffer(words, sizeof(uint), queueType);
                 s_TenLdrQueueC = new ComputeBuffer(words, sizeof(uint), queueType);
-                s_TenLdrQueueD = new ComputeBuffer(words, sizeof(uint), queueType);
+                s_TenLdrQueueD = new ComputeBuffer(wordsD, sizeof(uint), queueType);
                 s_TenLdrQueueCap = cap;
                 return true;
             }
@@ -97,8 +99,10 @@ namespace Aperture.Astcenc.Runtime
                     s_F10Ex2MedSrgb = FindSupportedHdrKernel(s_Ldr10FastShader, "Fast10Ex2_Med_Srgb");
                     s_F10Ex2MedLin = FindSupportedHdrKernel(s_Ldr10FastShader, "Fast10Ex2_Med_Lin");
                     s_F10LinDpOnly = FindSupportedHdrKernel(s_Ldr10FastShader, "Fast10LinDp_Only");
+                    s_F10AnisoOnlySrgb = FindSupportedHdrKernel(s_Ldr10FastShader, "Fast10Aniso_Only_Srgb");
                     s_F10AlphaOnlySrgb = FindSupportedHdrKernel(s_Ldr10FastShader, "Fast10Alpha_Only_Srgb");
                     s_F10AlphaOnlyLin = FindSupportedHdrKernel(s_Ldr10FastShader, "Fast10Alpha_Only_Lin");
+                    s_F10AlphaDpLin = FindSupportedHdrKernel(s_Ldr10FastShader, "Fast10Alpha_Dp_Lin");
                     s_F10OpaqueSrgb = FindSupportedHdrKernel(s_Ldr10FastShader, "Fast10Opaque_Srgb");
                     s_F10OpaqueLin = FindSupportedHdrKernel(s_Ldr10FastShader, "Fast10Opaque_Lin");
                     s_F10OpaqueRefitSrgb = FindSupportedHdrKernel(s_Ldr10FastShader, "Fast10Opaque_Refit_Srgb");
@@ -135,7 +139,7 @@ namespace Aperture.Astcenc.Runtime
             {
                 if (qualityTier == 0u)
                     fastOk = s_Ten10ResetQueues >= 0 && (isSRGB
-                        ? (s_F10RgbOnlySrgb >= 0 && s_F10Ex2OnlySrgb >= 0 && s_F10Ex2_2DSrgb >= 0)
+                        ? (s_F10RgbOnlySrgb >= 0 && s_F10Ex2OnlySrgb >= 0 && s_F10Ex2_2DSrgb >= 0 && s_F10AnisoOnlySrgb >= 0)
                         : (s_F10RgbOnlyLin >= 0 && s_F10Ex2OnlyLin >= 0 && s_F10Ex2_2DLin >= 0 && s_F10LinDpOnly >= 0));
                 else
                     fastOk = s_Ten10ResetQueues >= 0 && s_Ten10CompactQueue >= 0 && (isSRGB
@@ -144,8 +148,8 @@ namespace Aperture.Astcenc.Runtime
             }
             else if (qualityTier == 0u)
                 fastOk = s_Ten10ResetQueues >= 0 && s_F10LinDpOnly >= 0 && (isSRGB
-                    ? (s_F10OpaqueOnlySrgb >= 0 && s_F10AlphaOnlySrgb >= 0)
-                    : (s_F10OpaqueOnlyLin >= 0 && s_F10AlphaOnlyLin >= 0));
+                    ? (s_F10OpaqueOnlySrgb >= 0 && s_F10AlphaOnlySrgb >= 0 && s_F10AnisoOnlySrgb >= 0)
+                    : (s_F10OpaqueOnlyLin >= 0 && s_F10AlphaOnlyLin >= 0 && s_F10AlphaDpLin >= 0));
             else
                 fastOk = s_Ten10ResetQueues >= 0 && s_Ten10CompactQueue >= 0 && (isSRGB
                     ? (s_F10OpaqueSrgb >= 0 && s_F10OpaqueRefitSrgb >= 0 && s_F10AlphaSrgb >= 0)
@@ -225,8 +229,7 @@ namespace Aperture.Astcenc.Runtime
                     cmd.SetComputeTextureParam(s_Ldr10FastShader, kRgb, s_PropSourceTex, source);
                     cmd.SetComputeTextureParam(s_Ldr10FastShader, kRgb, s_PropDestTex, dest);
                     cmd.SetComputeBufferParam(s_Ldr10FastShader, kRgb, s_PropSixQueueC, s_TenLdrQueueC);
-                    if (!isSRGB)
-                        cmd.SetComputeBufferParam(s_Ldr10FastShader, kRgb, s_PropEightQueueD, s_TenLdrQueueD);
+                    cmd.SetComputeBufferParam(s_Ldr10FastShader, kRgb, s_PropEightQueueD, s_TenLdrQueueD);
                     cmd.DispatchCompute(s_Ldr10FastShader, kRgb, gx, gy, 1);
 
                     int kEx2 = isSRGB ? s_F10Ex2OnlySrgb : s_F10Ex2OnlyLin;
@@ -234,6 +237,7 @@ namespace Aperture.Astcenc.Runtime
                     cmd.SetComputeTextureParam(s_Ldr10FastShader, kEx2, s_PropDestTex, dest);
                     cmd.SetComputeBufferParam(s_Ldr10FastShader, kEx2, s_PropSixQueueRead, s_TenLdrQueueC);
                     cmd.SetComputeBufferParam(s_Ldr10FastShader, kEx2, s_PropSixQueueA, s_TenLdrQueueA);
+                    cmd.SetComputeBufferParam(s_Ldr10FastShader, kEx2, s_PropEightQueueD, s_TenLdrQueueD);
                     cmd.DispatchCompute(s_Ldr10FastShader, kEx2, s_TenLdrQueueC, 0u);
 
                     int kEx2_2D = isSRGB ? s_F10Ex2_2DSrgb : s_F10Ex2_2DLin;
@@ -242,13 +246,11 @@ namespace Aperture.Astcenc.Runtime
                     cmd.SetComputeBufferParam(s_Ldr10FastShader, kEx2_2D, s_PropSixQueueRead, s_TenLdrQueueA);
                     cmd.DispatchCompute(s_Ldr10FastShader, kEx2_2D, s_TenLdrQueueA, 0u);
 
-                    if (!isSRGB)
-                    {
-                        cmd.SetComputeTextureParam(s_Ldr10FastShader, s_F10LinDpOnly, s_PropSourceTex, source);
-                        cmd.SetComputeTextureParam(s_Ldr10FastShader, s_F10LinDpOnly, s_PropDestTex, dest);
-                        cmd.SetComputeBufferParam(s_Ldr10FastShader, s_F10LinDpOnly, s_PropSixQueueRead, s_TenLdrQueueD);
-                        cmd.DispatchCompute(s_Ldr10FastShader, s_F10LinDpOnly, s_TenLdrQueueD, 0u);
-                    }
+                    int kQueueD = isSRGB ? s_F10AnisoOnlySrgb : s_F10LinDpOnly;
+                    cmd.SetComputeTextureParam(s_Ldr10FastShader, kQueueD, s_PropSourceTex, source);
+                    cmd.SetComputeTextureParam(s_Ldr10FastShader, kQueueD, s_PropDestTex, dest);
+                    cmd.SetComputeBufferParam(s_Ldr10FastShader, kQueueD, s_PropSixQueueRead, s_TenLdrQueueD);
+                    cmd.DispatchCompute(s_Ldr10FastShader, kQueueD, s_TenLdrQueueD, 0u);
                 }
                 else
                 {
@@ -260,8 +262,7 @@ namespace Aperture.Astcenc.Runtime
                     cmd.SetComputeBufferParam(s_Ldr10FastShader, kOp, s_PropSixQueueB, s_TenLdrQueueB);
                     if (isSRGB)
                         cmd.SetComputeBufferParam(s_Ldr10FastShader, kOp, s_PropSixQueueC, s_TenLdrQueueC);
-                    else
-                        cmd.SetComputeBufferParam(s_Ldr10FastShader, kOp, s_PropEightQueueD, s_TenLdrQueueD);
+                    cmd.SetComputeBufferParam(s_Ldr10FastShader, kOp, s_PropEightQueueD, s_TenLdrQueueD);
                     cmd.DispatchCompute(s_Ldr10FastShader, kOp, gx, gy, 1);
 
                     if (isSRGB)
@@ -270,6 +271,7 @@ namespace Aperture.Astcenc.Runtime
                         cmd.SetComputeTextureParam(s_Ldr10FastShader, s_F10Ex2OnlySrgb, s_PropDestTex, dest);
                         cmd.SetComputeBufferParam(s_Ldr10FastShader, s_F10Ex2OnlySrgb, s_PropSixQueueRead, s_TenLdrQueueC);
                         cmd.SetComputeBufferParam(s_Ldr10FastShader, s_F10Ex2OnlySrgb, s_PropSixQueueA, s_TenLdrQueueA);
+                        cmd.SetComputeBufferParam(s_Ldr10FastShader, s_F10Ex2OnlySrgb, s_PropEightQueueD, s_TenLdrQueueD);
                         cmd.DispatchCompute(s_Ldr10FastShader, s_F10Ex2OnlySrgb, s_TenLdrQueueC, 0u);
 
                         cmd.SetComputeTextureParam(s_Ldr10FastShader, s_F10Ex2_2DSrgb, s_PropSourceTex, source);
@@ -282,15 +284,23 @@ namespace Aperture.Astcenc.Runtime
                     cmd.SetComputeTextureParam(s_Ldr10FastShader, kAl, s_PropSourceTex, source);
                     cmd.SetComputeTextureParam(s_Ldr10FastShader, kAl, s_PropDestTex, dest);
                     cmd.SetComputeBufferParam(s_Ldr10FastShader, kAl, s_PropSixQueueRead, s_TenLdrQueueB);
+                    if (!isSRGB)
+                        cmd.SetComputeBufferParam(s_Ldr10FastShader, kAl, s_PropSixQueueA, s_TenLdrQueueA);
                     cmd.DispatchCompute(s_Ldr10FastShader, kAl, s_TenLdrQueueB, 0u);
 
                     if (!isSRGB)
                     {
-                        cmd.SetComputeTextureParam(s_Ldr10FastShader, s_F10LinDpOnly, s_PropSourceTex, source);
-                        cmd.SetComputeTextureParam(s_Ldr10FastShader, s_F10LinDpOnly, s_PropDestTex, dest);
-                        cmd.SetComputeBufferParam(s_Ldr10FastShader, s_F10LinDpOnly, s_PropSixQueueRead, s_TenLdrQueueD);
-                        cmd.DispatchCompute(s_Ldr10FastShader, s_F10LinDpOnly, s_TenLdrQueueD, 0u);
+                        cmd.SetComputeTextureParam(s_Ldr10FastShader, s_F10AlphaDpLin, s_PropSourceTex, source);
+                        cmd.SetComputeTextureParam(s_Ldr10FastShader, s_F10AlphaDpLin, s_PropDestTex, dest);
+                        cmd.SetComputeBufferParam(s_Ldr10FastShader, s_F10AlphaDpLin, s_PropSixQueueRead, s_TenLdrQueueA);
+                        cmd.DispatchCompute(s_Ldr10FastShader, s_F10AlphaDpLin, s_TenLdrQueueA, 0u);
                     }
+
+                    int kQueueD = isSRGB ? s_F10AnisoOnlySrgb : s_F10LinDpOnly;
+                    cmd.SetComputeTextureParam(s_Ldr10FastShader, kQueueD, s_PropSourceTex, source);
+                    cmd.SetComputeTextureParam(s_Ldr10FastShader, kQueueD, s_PropDestTex, dest);
+                    cmd.SetComputeBufferParam(s_Ldr10FastShader, kQueueD, s_PropSixQueueRead, s_TenLdrQueueD);
+                    cmd.DispatchCompute(s_Ldr10FastShader, kQueueD, s_TenLdrQueueD, 0u);
                 }
                 return true;
             }

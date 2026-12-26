@@ -10,12 +10,13 @@ namespace Aperture.Astcenc.Runtime
         private static int s_Eight8ResetQueues = -1;
         private static int s_Eight8CompactQueue = -1;
         private static int s_F8OpaqueOnlySrgb = -1, s_F8OpaqueOnlyLin = -1;
-        private static int s_F8SpecialOnlySrgb = -1, s_F8SpecialOnlyLin = -1;
+        private static int s_F8SpecialOnlySrgb = -1, s_F8SpecialDp2pSrgb = -1, s_F8SpecialOnlyLin = -1;
+        private static int s_F8SmoothOnlySrgb = -1;
         private static int s_F8OpaqueSrgb = -1, s_F8OpaqueLin = -1;
         private static int s_F8OpaqueRefitSrgb = -1, s_F8OpaqueRefitLin = -1;
         private static int s_F8AlphaOnlySrgb = -1, s_F8AlphaOnlyLin = -1;
         private static int s_F8AlphaSrgb = -1, s_F8AlphaLin = -1;
-        private static int s_F8NormOnly = -1, s_F8Norm = -1;
+        private static int s_F8NormOnly = -1, s_F8NormCornerOnly = -1, s_F8Norm = -1;
 
         private static ComputeShader s_Ldr8MediumShader;
         private static int s_M8Opaque1pSrgb = -1, s_M8Opaque1pLin = -1;
@@ -86,7 +87,9 @@ namespace Aperture.Astcenc.Runtime
                     s_F8OpaqueOnlySrgb = FindSupportedHdrKernel(s_Ldr8FastShader, "Fast8Opaque_Only_Srgb");
                     s_F8OpaqueOnlyLin = FindSupportedHdrKernel(s_Ldr8FastShader, "Fast8Opaque_Only_Lin");
                     s_F8SpecialOnlySrgb = FindSupportedHdrKernel(s_Ldr8FastShader, "Fast8Special_Only_Srgb");
+                    s_F8SpecialDp2pSrgb = FindSupportedHdrKernel(s_Ldr8FastShader, "Fast8Special_Dp2P_Srgb");
                     s_F8SpecialOnlyLin = FindSupportedHdrKernel(s_Ldr8FastShader, "Fast8Special_Only_Lin");
+                    s_F8SmoothOnlySrgb = FindSupportedHdrKernel(s_Ldr8FastShader, "Fast8Smooth_Only_Srgb");
                     s_F8OpaqueSrgb = FindSupportedHdrKernel(s_Ldr8FastShader, "Fast8Opaque_Srgb");
                     s_F8OpaqueLin = FindSupportedHdrKernel(s_Ldr8FastShader, "Fast8Opaque_Lin");
                     s_F8OpaqueRefitSrgb = FindSupportedHdrKernel(s_Ldr8FastShader, "Fast8Opaque_Refit_Srgb");
@@ -96,6 +99,7 @@ namespace Aperture.Astcenc.Runtime
                     s_F8AlphaSrgb = FindSupportedHdrKernel(s_Ldr8FastShader, "Fast8Alpha_Srgb");
                     s_F8AlphaLin = FindSupportedHdrKernel(s_Ldr8FastShader, "Fast8Alpha_Lin");
                     s_F8NormOnly = FindSupportedHdrKernel(s_Ldr8FastShader, "Fast8Norm_Only");
+                    s_F8NormCornerOnly = FindSupportedHdrKernel(s_Ldr8FastShader, "Fast8Norm_Corner_Only");
                     s_F8Norm = FindSupportedHdrKernel(s_Ldr8FastShader, "Fast8Norm");
                 }
                 s_Ldr8MediumShader = Resources.Load<ComputeShader>("AstcLdr8Medium");
@@ -118,10 +122,10 @@ namespace Aperture.Astcenc.Runtime
 
             bool fastOk;
             if (mode == k_ModeLdrNormal)
-                fastOk = s_Eight8ResetQueues >= 0 && (qualityTier == 0u ? (s_F8NormOnly >= 0) : (s_F8Norm >= 0));
+                fastOk = s_Eight8ResetQueues >= 0 && (qualityTier == 0u ? (s_F8NormOnly >= 0 && s_F8NormCornerOnly >= 0) : (s_F8Norm >= 0));
             else if (qualityTier == 0u)
                 fastOk = s_Eight8ResetQueues >= 0 && (isSRGB
-                    ? (s_F8OpaqueOnlySrgb >= 0 && s_F8SpecialOnlySrgb >= 0 && s_F8AlphaOnlySrgb >= 0)
+                    ? (s_F8OpaqueOnlySrgb >= 0 && s_F8SpecialOnlySrgb >= 0 && s_F8SpecialDp2pSrgb >= 0 && s_F8SmoothOnlySrgb >= 0 && s_F8AlphaOnlySrgb >= 0)
                     : (s_F8OpaqueOnlyLin >= 0 && s_F8SpecialOnlyLin >= 0 && s_F8AlphaOnlyLin >= 0));
             else
                 fastOk = s_Eight8ResetQueues >= 0 && s_Eight8CompactQueue >= 0 && (isSRGB
@@ -161,9 +165,8 @@ namespace Aperture.Astcenc.Runtime
                 return false;
             if (!EnsureEightLdrLoaded(qualityTier, mode, isSRGB))
                 return false;
-            bool needsQueues = (qualityTier != 0u) || (mode != k_ModeLdrNormal);
             int totalBlocks = blockCountX * blockCountY;
-            if (needsQueues && (!SystemInfo.supportsIndirectArgumentsBuffer || !EnsureEightLdrQueues(totalBlocks)))
+            if (!SystemInfo.supportsIndirectArgumentsBuffer || !EnsureEightLdrQueues(totalBlocks))
                 return false;
 
             int gx = (blockCountX + 7) >> 3;
@@ -186,13 +189,23 @@ namespace Aperture.Astcenc.Runtime
             {
                 if (isNorm)
                 {
+                    cmd.SetComputeIntParam(s_Ldr8FastShader, s_PropSixPassParam, 1);
+                    cmd.SetComputeBufferParam(s_Ldr8FastShader, s_Eight8ResetQueues, s_PropSixQueueA, s_EightLdrQueueA);
+                    cmd.DispatchCompute(s_Ldr8FastShader, s_Eight8ResetQueues, 1, 1, 1);
+
                     cmd.SetComputeTextureParam(s_Ldr8FastShader, s_F8NormOnly, s_PropSourceTex, source);
                     cmd.SetComputeTextureParam(s_Ldr8FastShader, s_F8NormOnly, s_PropDestTex, dest);
+                    cmd.SetComputeBufferParam(s_Ldr8FastShader, s_F8NormOnly, s_PropSixQueueA, s_EightLdrQueueA);
                     cmd.DispatchCompute(s_Ldr8FastShader, s_F8NormOnly, gx, gy, 1);
+
+                    cmd.SetComputeTextureParam(s_Ldr8FastShader, s_F8NormCornerOnly, s_PropSourceTex, source);
+                    cmd.SetComputeTextureParam(s_Ldr8FastShader, s_F8NormCornerOnly, s_PropDestTex, dest);
+                    cmd.SetComputeBufferParam(s_Ldr8FastShader, s_F8NormCornerOnly, s_PropSixQueueRead, s_EightLdrQueueA);
+                    cmd.DispatchCompute(s_Ldr8FastShader, s_F8NormCornerOnly, s_EightLdrQueueA, 0u);
                 }
                 else
                 {
-                    // Lean unified constant-alpha 2D pass (opaque + zeroA) + indirect mixed-alpha only (QueueB) + Linear DP (QueueC)
+                    // Lean unified constant-alpha 2D pass (opaque + zeroA) + indirect mixed-alpha (QueueB) + Special (QueueC) + Smooth/ZeroA (QueueD)
                     cmd.SetComputeIntParam(s_Ldr8FastShader, s_PropSixPassParam, 0);
                     cmd.SetComputeBufferParam(s_Ldr8FastShader, s_Eight8ResetQueues, s_PropSixQueueA, s_EightLdrQueueA);
                     cmd.SetComputeBufferParam(s_Ldr8FastShader, s_Eight8ResetQueues, s_PropSixQueueB, s_EightLdrQueueB);
@@ -205,6 +218,8 @@ namespace Aperture.Astcenc.Runtime
                     cmd.SetComputeTextureParam(s_Ldr8FastShader, kOp, s_PropDestTex, dest);
                     cmd.SetComputeBufferParam(s_Ldr8FastShader, kOp, s_PropSixQueueB, s_EightLdrQueueB);
                     cmd.SetComputeBufferParam(s_Ldr8FastShader, kOp, s_PropSixQueueC, s_EightLdrQueueC);
+                    if (isSRGB)
+                        cmd.SetComputeBufferParam(s_Ldr8FastShader, kOp, s_PropEightQueueD, s_EightLdrQueueD);
                     cmd.DispatchCompute(s_Ldr8FastShader, kOp, gx, gy, 1);
 
                     if (mode != k_ModeLdrRgb)
@@ -220,7 +235,22 @@ namespace Aperture.Astcenc.Runtime
                     cmd.SetComputeTextureParam(s_Ldr8FastShader, kSp, s_PropSourceTex, source);
                     cmd.SetComputeTextureParam(s_Ldr8FastShader, kSp, s_PropDestTex, dest);
                     cmd.SetComputeBufferParam(s_Ldr8FastShader, kSp, s_PropSixQueueRead, s_EightLdrQueueC);
+                    if (isSRGB)
+                        cmd.SetComputeBufferParam(s_Ldr8FastShader, kSp, s_PropSixQueueA, s_EightLdrQueueA);
                     cmd.DispatchCompute(s_Ldr8FastShader, kSp, s_EightLdrQueueC, 0u);
+
+                    if (isSRGB)
+                    {
+                        cmd.SetComputeTextureParam(s_Ldr8FastShader, s_F8SpecialDp2pSrgb, s_PropSourceTex, source);
+                        cmd.SetComputeTextureParam(s_Ldr8FastShader, s_F8SpecialDp2pSrgb, s_PropDestTex, dest);
+                        cmd.SetComputeBufferParam(s_Ldr8FastShader, s_F8SpecialDp2pSrgb, s_PropSixQueueRead, s_EightLdrQueueA);
+                        cmd.DispatchCompute(s_Ldr8FastShader, s_F8SpecialDp2pSrgb, s_EightLdrQueueA, 0u);
+
+                        cmd.SetComputeTextureParam(s_Ldr8FastShader, s_F8SmoothOnlySrgb, s_PropSourceTex, source);
+                        cmd.SetComputeTextureParam(s_Ldr8FastShader, s_F8SmoothOnlySrgb, s_PropDestTex, dest);
+                        cmd.SetComputeBufferParam(s_Ldr8FastShader, s_F8SmoothOnlySrgb, s_PropSixQueueRead, s_EightLdrQueueD);
+                        cmd.DispatchCompute(s_Ldr8FastShader, s_F8SmoothOnlySrgb, s_EightLdrQueueD, 0u);
+                    }
                 }
                 return true;
             }

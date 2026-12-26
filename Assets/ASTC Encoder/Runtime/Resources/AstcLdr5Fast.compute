@@ -3446,12 +3446,122 @@ void Fast5Alpha_Hard_Core(uint tid)
 // ---------- FAST-ONLY & SEED NORMAL KERNEL (Single 2D Dispatch, Zero Tile5Px) ----------
 
 #if defined(F5_NORM)
-[numthreads(8, 8, 1)]
 #if defined(F5_NORM_ONLY)
+float3 PinvCol3_5(uint idx)
+{
+    if (idx == 0u) return float3(+0.828571, -0.142857, +0.028571);
+    if (idx == 1u) return float3(+0.342857, +0.285714, -0.057143);
+    if (idx == 2u) return float3(-0.142857, +0.714286, -0.142857);
+    if (idx == 3u) return float3(-0.057143, +0.285714, +0.342857);
+    return                float3(+0.028571, -0.142857, +0.828571);
+}
+
+[numthreads(8, 8, 1)]
 void Fast5Norm_Only(uint3 id : SV_DispatchThreadID)
+{
+    uint2 tile = id.xy;
+    if (tile.x >= _AstcBlockCountX || tile.y >= _AstcBlockCountY) return;
+    uint2 origin = tile * 5u;
+    uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
+
+    // 1-Pass 25-load separable Pinv3x3 accumulation (ZERO gpL/gpA, ZERO Pass 2 texture loads for DP, FXC temps <= 21!)
+    uint2 minLA = uint2(255u, 255u), maxLA = 0u;
+    float2 sumLA = 0.0, sumLA2 = 0.0;
+    float sumXY = 0.0;
+    float3 g0L = 0.0, g1L = 0.0, g2L = 0.0;
+    float3 g0A = 0.0, g1A = 0.0, g2A = 0.0;
+
+    [loop] for (uint y = 0u; y < 5u; ++y)
+    {
+        float3 rvL = 0.0, rvA = 0.0;
+        [unroll] for (uint x = 0u; x < 5u; ++x)
+        {
+            uint2 p = LoadPxNorm5(origin, last, x, y);
+            minLA = min(minLA, p); maxLA = max(maxLA, p);
+            float2 pf = (float2)p;
+            sumLA += pf; sumLA2 += pf * pf; sumXY += pf.x * pf.y;
+            float3 wx = PinvCol3_5(x);
+            rvL += wx * pf.x;
+            rvA += wx * pf.y;
+        }
+        float3 wy = PinvCol3_5(y);
+        g0L += wy.x * rvL; g1L += wy.y * rvL; g2L += wy.z * rvL;
+        g0A += wy.x * rvA; g1A += wy.y * rvA; g2A += wy.z * rvA;
+    }
+
+    if (all(minLA == maxLA))
+    {
+        _AstcDestTex[tile] = AstcEncodeVoidExtentLDR(uint4(minLA.x, minLA.x, minLA.x, minLA.y) * 257u);
+        return;
+    }
+
+    float2 meanLA = sumLA * (1.0 / 25.0);
+    float2 varLA = max(sumLA2 - sumLA * meanLA, 0.0);
+    float covXY = sumXY - sumLA.x * meanLA.y;
+    float tr = varLA.x + varLA.y;
+    float disc = sqrt(max((varLA.x - varLA.y) * (varLA.x - varLA.y) + 4.0 * covXY * covXY, 0.0));
+    float perpVar = max(0.5 * (tr - disc), 0.0);
+
+    if (perpVar > 16.0)
+    {
+        float2 de0 = (float2)minLA;
+        float2 de1 = (float2)maxLA;
+        float invL = (maxLA.x > minLA.x) ? (1.0 / (float)(maxLA.x - minLA.x)) : 0.0;
+        float invA = (maxLA.y > minLA.y) ? (1.0 / (float)(maxLA.y - minLA.y)) : 0.0;
+        uint3 a0 = uint3(QuantW5_Pow2(saturate((g0L.x - de0.x) * invL), ASTC_QUANT_16), QuantW5_Pow2(saturate((g0L.y - de0.x) * invL), ASTC_QUANT_16), QuantW5_Pow2(saturate((g0L.z - de0.x) * invL), ASTC_QUANT_16));
+        uint3 a1 = uint3(QuantW5_Pow2(saturate((g1L.x - de0.x) * invL), ASTC_QUANT_16), QuantW5_Pow2(saturate((g1L.y - de0.x) * invL), ASTC_QUANT_16), QuantW5_Pow2(saturate((g1L.z - de0.x) * invL), ASTC_QUANT_16));
+        uint3 a2 = uint3(QuantW5_Pow2(saturate((g2L.x - de0.x) * invL), ASTC_QUANT_16), QuantW5_Pow2(saturate((g2L.y - de0.x) * invL), ASTC_QUANT_16), QuantW5_Pow2(saturate((g2L.z - de0.x) * invL), ASTC_QUANT_16));
+        uint3 b0 = uint3(QuantW5_Pow2(saturate((g0A.x - de0.y) * invA), ASTC_QUANT_16), QuantW5_Pow2(saturate((g0A.y - de0.y) * invA), ASTC_QUANT_16), QuantW5_Pow2(saturate((g0A.z - de0.y) * invA), ASTC_QUANT_16));
+        uint3 b1 = uint3(QuantW5_Pow2(saturate((g1A.x - de0.y) * invA), ASTC_QUANT_16), QuantW5_Pow2(saturate((g1A.y - de0.y) * invA), ASTC_QUANT_16), QuantW5_Pow2(saturate((g1A.z - de0.y) * invA), ASTC_QUANT_16));
+        uint3 b2 = uint3(QuantW5_Pow2(saturate((g2A.x - de0.y) * invA), ASTC_QUANT_16), QuantW5_Pow2(saturate((g2A.y - de0.y) * invA), ASTC_QUANT_16), QuantW5_Pow2(saturate((g2A.z - de0.y) * invA), ASTC_QUANT_16));
+        uint4 pr33 = PackDp3x3_Pow2_5(a0, a1, a2, b0, b1, b2, 0u);
+        uint4 ep0 = 0u; uint2 ep1 = 0u, u0, u1;
+        QuantNormPow2_5(de0, de1, 8u, 0u, ep0, ep1, u0, u1);
+        _AstcDestTex[tile] = Finalize1P_DP_Pow2_5(0x7aeu, 4u, 3u, 8u, 4u, ep0, ep1, pr33, 72u);
+        return;
+    }
+
+    float2 e0 = (float2)minLA, e1 = (float2)maxLA;
+    if (covXY < 0.0) { float t = e0.y; e0.y = e1.y; e1.y = t; }
+    float2 dv = e1 - e0;
+    float2 proj = dv / max(dot(dv, dv), 1e-4);
+    uint r0 = 0u, r1 = 0u, r2 = 0u, r3 = 0u, r4 = 0u;
+    float sw = 0.0, sw2 = 0.0;
+    float2 sp = 0.0, swp = 0.0;
+    [loop] for (uint py = 0u; py < 5u; ++py)
+    {
+        uint rowBits = 0u;
+        [unroll] for (uint px = 0u; px < 5u; ++px)
+        {
+            float2 pf = (float2)LoadPxNorm5(origin, last, px, py);
+            uint rk = QuantW5_Pow2(saturate(dot(pf - e0, proj)), ASTC_QUANT_8);
+            rowBits |= (rk << (px * 3u));
+            float wf = (float)UnquantW5_Q8(rk) * (1.0 / 64.0);
+            float2 dp = pf - e0;
+            sw += wf; sw2 += wf * wf; sp += dp; swp += dp * wf;
+        }
+        if (py == 0u) r0 = rowBits;
+        else if (py == 1u) r1 = rowBits;
+        else if (py == 2u) r2 = rowBits;
+        else if (py == 3u) r3 = rowBits;
+        else r4 = rowBits;
+    }
+    float2 ne0 = e0, ne1 = e1;
+    float dt = 25.0 * sw2 - sw * sw;
+    if (dt > 1e-4)
+    {
+        float2 d = (25.0 * swp - sw * sp) / dt;
+        float2 raw0 = e0 + (sp - d * sw) * (1.0 / 25.0);
+        ne0 = clamp(raw0, 0.0, 255.0);
+        ne1 = clamp(raw0 + d, 0.0, 255.0);
+    }
+    uint4 ep0 = 0u; uint2 ep1 = 0u, u0, u1;
+    QuantNormPow2_5(ne0, ne1, 8u, 0u, ep0, ep1, u0, u1);
+    _AstcDestTex[tile] = Finalize1P_Pow2_5(0x0f3u, 4u, 8u, 4u, ep0, ep1, PackRows5x5_3b_5(r0, r1, r2, r3, r4), 75u, 0u);
+}
 #else
+[numthreads(8, 8, 1)]
 void Fast5Norm(uint3 id : SV_DispatchThreadID)
-#endif
 {
     uint2 tile = id.xy;
     if (tile.x >= _AstcBlockCountX || tile.y >= _AstcBlockCountY) return;
@@ -3663,4 +3773,5 @@ void Fast5Norm(uint3 id : SV_DispatchThreadID)
     }
 #endif
 }
+#endif
 #endif

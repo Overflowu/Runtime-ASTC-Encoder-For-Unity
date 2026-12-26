@@ -555,19 +555,53 @@ void Fast6Opaque_Impl(uint3 id, uint groupIdx)
     else if (!isSharpOpaque && (firstA != 255u || (!dpLikely && maxSpan <= 44u)))
     {
         bool isConstA = (firstA != 255u);
-        float3 dv = e1 - e0, prj = dv / max(dot(dv, dv), 1e-6);
         uint3 pr;
-        Project1P_4x4_Bilin16(origin, e0, prj, isConstA ? ASTC_QUANT_4 : ASTC_QUANT_8, isConstA ? 2u : 3u, pr);
         uint4 ep0 = 0u; uint2 ep1 = 0u; uint fl = 0u;
         uint3 u0 = 0u, u1 = 0u; uint4 u0a = 0u, u1a = 0u;
         if (isConstA)
         {
+            float3 dv = e1 - e0, prj = dv / max(dot(dv, dv), 1e-6);
+            Project1P_4x4_Bilin16(origin, e0, prj, ASTC_QUANT_4, 2u, pr);
             QuantRgbaPow2_6(float4(e0, (float)firstA), float4(e1, (float)firstA), 8u, 0u, ep0, ep1, u0a, u1a, fl);
             _AstcDestTex[id.xy] = Finalize1P_Pow2_6(0x042u, 12u, 8u, 8u, ep0, ep1, pr, 32u, fl);
         }
         else
         {
-            QuantRgbPow2_6(e0, e1, 8u, 0u, ep0, ep1, u0, u1, fl);
+            // Quantize endpoints first, then single-pass continuous-float 16-tap Q8 projection directly onto (u0, u1).
+            // For ultra-flat 1-2 LSB gradients (maxSpan <= 2, e.g. gradient-sky), run exact 36-px LS refit so Med >= Fast on all GPUs with 0% impact on natural/orm/ui!
+            float3 se0 = e0, se1 = e1;
+            [branch] if (maxSpan <= 2u)
+            {
+                float3 dv0 = e1 - e0;
+                Project1P_4x4_Bilin16_Q8(origin, e0, dv0 / max(dot(dv0, dv0), 1e-6), pr);
+                float sw = 0.0, sw2 = 0.0; float3 sp = 0.0, swp = 0.0;
+                [loop] for (uint yr = 0u; yr < validH; ++yr)
+                {
+                    uint4 w03; uint2 w45;
+                    EvalGridRow_4x4(pr, 3u, ASTC_QUANT_8, yr, w03, w45);
+                    [loop] for (uint xr = 0u; xr < validW; ++xr)
+                    {
+                        float wf = (float)PickFastRowW6(w03, w45, xr) * (1.0 / 64.0);
+                        float3 dp = (float3)LoadPxRgb(origin, last, xr, yr) - e0;
+                        sw += wf; sw2 += wf * wf; sp += dp; swp += dp * wf;
+                    }
+                }
+                float nPxR = (float)(validW * validH);
+                float dt = nPxR * sw2 - sw * sw;
+                if (dt > 1e-4)
+                {
+                    float3 d = (nPxR * swp - sw * sp) / dt;
+                    float3 r0 = e0 + (sp - d * sw) / nPxR;
+                    se0 = clamp(r0, 0.0, 255.0);
+                    se1 = clamp(r0 + d, 0.0, 255.0);
+                }
+            }
+            QuantRgbPow2_6(se0, se1, 8u, 0u, ep0, ep1, u0, u1, fl);
+            float3 dvU = (float3)u1 - (float3)u0;
+            float ddU = dot(dvU, dvU);
+            float3 pe0 = (ddU > 0.5) ? (float3)u0 : se0;
+            float3 pdv = (ddU > 0.5) ? dvU : (se1 - se0);
+            Project1P_4x4_Bilin16_Q8(origin, pe0, pdv / max(dot(pdv, pdv), 1e-6), pr);
             _AstcDestTex[id.xy] = Finalize1P_Pow2_6(0x053u, 8u, 8u, 6u, ep0, ep1, pr, 48u, fl);
         }
         bool skipSse = (_AstcQuality < 2u)

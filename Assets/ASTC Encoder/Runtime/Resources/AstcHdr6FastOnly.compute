@@ -11,6 +11,19 @@
 #include "../Gpu/Shaders/AstcGpuSixHdrTile.hlsl"
 
 #if defined(F6HO_MAIN) || defined(F6HO_4X4)
+uint3 FloatToU0Raw_6(float3 c)
+{
+    return (uint3)clamp((int3)asuint(c), 0x38000000, 0x477FE000) >> 12u;
+}
+
+float3 AddLnsHump3_6(float3 u0)
+{
+    float3 v = clamp(u0, 0.0, 65535.0);
+    float3 f = frac(v * (1.0 / 2048.0));
+    float3 hump = min(min(f * (2048.0 / 3.0) + 1.0, 129.0), 410.6 - f * 409.6);
+    return min(v + hump, 65535.0);
+}
+
 float3 FloatToLnsQuadFast3_6(float3 c)
 {
     float3 v = max(c, 3.0517578125e-5);
@@ -128,73 +141,70 @@ void Fast6Hdr_Only_Main_Impl(uint3 id, uint3 groupId, uint groupIdx)
     }
     else if (wgMode >= 2u && inBounds != 0u)
     {
-        float3 cMinLum = 0.0, cMaxLum = 0.0;
-        float3 sumC = 0.0;
-        float minLum = 1e30, maxLum = -1.0;
+        uint3 sumURaw = 0u, uMinLumRaw = 229376u, uMaxLumRaw = 229376u;
+        uint minLumRaw = 0xFFFFFFFFu, maxLumRaw = 0u;
 #if defined(F6H_RGBA)
         float minA = 1.0;
 #endif
         uint4 lumPk0 = 0u, lumPk1 = 0u, lumPk2 = 0u;
 
-        [loop] for (uint bi = 0u; bi < 3u; ++bi)
+        // Fast integer FloatToU0Raw_6 (zero frac/float-LNS per pixel, matches AstcHdr5FastOnly speed!)
+        [loop] for (uint y = 0u; y < 6u; ++y)
         {
-            uint4 pk = 0u;
-            [unroll] for (uint r = 0u; r < 2u; ++r)
+            uint py = min(origin.y + y, last.y);
+            uint tri0 = 0u, tri1 = 0u;
+            [loop] for (uint x = 0u; x < 6u; ++x)
             {
-                uint py = min(origin.y + bi * 2u + r, last.y);
-                uint tri0 = 0u, tri1 = 0u;
-                [unroll] for (uint t = 0u; t < 2u; ++t)
-                {
-                    uint col0 = t * 3u;
-                    uint tri = 0u;
-                    [unroll] for (uint k = 0u; k < 3u; ++k)
-                    {
-                        uint px = min(origin.x + col0 + k, last.x);
-                        float4 raw = _AstcSourceTex.Load(int3(px, py, (int)_AstcMipLevel));
-                        float3 lns = FloatToLnsQuadFast3_6(raw.rgb);
-                        float lum = lns.r + lns.g + lns.b;
-                        sumC += lns;
-                        if (lum < minLum) { minLum = lum; cMinLum = lns; }
-                        if (lum > maxLum) { maxLum = lum; cMaxLum = lns; }
+                uint px = min(origin.x + x, last.x);
+                float4 raw = _AstcSourceTex.Load(int3(px, py, (int)_AstcMipLevel));
+                uint3 uRaw = FloatToU0Raw_6(raw.rgb);
+                uint lumRaw = uRaw.r + uRaw.g + uRaw.b;
+                sumURaw += uRaw;
+                if (lumRaw < minLumRaw) { minLumRaw = lumRaw; uMinLumRaw = uRaw; }
+                if (lumRaw > maxLumRaw) { maxLumRaw = lumRaw; uMaxLumRaw = uRaw; }
 #if defined(F6H_RGBA)
-                        minA = min(minA, raw.a);
+                minA = min(minA, raw.a);
 #endif
-                        uint lq = (uint)(lum * (1023.0 / 196608.0) + 0.5);
-                        tri |= lq << (k * 10u);
-                    }
-                    if (t == 0u) tri0 = tri; else tri1 = tri;
-                }
-                if (r == 0u) { pk.x = tri0; pk.y = tri1; } else { pk.z = tri0; pk.w = tri1; }
+                uint lq = ((lumRaw - 688128u) * 5u + 512u) >> 10u;
+                if (x < 3u) tri0 |= lq << (x * 10u);
+                else        tri1 |= lq << ((x - 3u) * 10u);
             }
-            if (bi == 0u) lumPk0 = pk; else if (bi == 1u) lumPk1 = pk; else lumPk2 = pk;
+            if (y == 0u)      { lumPk0.x = tri0; lumPk0.y = tri1; }
+            else if (y == 1u) { lumPk0.z = tri0; lumPk0.w = tri1; }
+            else if (y == 2u) { lumPk1.x = tri0; lumPk1.y = tri1; }
+            else if (y == 3u) { lumPk1.z = tri0; lumPk1.w = tri1; }
+            else if (y == 4u) { lumPk2.x = tri0; lumPk2.y = tri1; }
+            else              { lumPk2.z = tri0; lumPk2.w = tri1; }
         }
 
+        float3 cMinLum = (float3)(uMinLumRaw - 229376u);
+        float3 cMaxLum = (float3)(uMaxLumRaw - 229376u);
         float3 lumDir = cMaxLum - cMinLum;
         float3 lumPerp = lumDir - dot(lumDir, 1.0 / 3.0);
 #if defined(F6H_RGBA)
-        uint useCem7 = (minA >= 0.999 && dot(lumPerp, lumPerp) <= 0.205 * dot(lumDir, lumDir)) ? 1u : 0u;
+        uint useCem7 = (minA >= 0.999 && dot(lumPerp, lumPerp) <= 0.140 * dot(lumDir, lumDir)) ? 1u : 0u;
         if (useCem7 == 0u && minA >= 0.999 && _AstcQueueB.Load(16u) == 2u) useCem7 = 1u;
 #else
-        uint useCem7 = (dot(lumPerp, lumPerp) <= 0.205 * dot(lumDir, lumDir)) ? 1u : 0u;
+        uint useCem7 = (dot(lumPerp, lumPerp) <= 0.140 * dot(lumDir, lumDir)) ? 1u : 0u;
         if (useCem7 == 0u && _AstcQueueB.Load(16u) == 2u) useCem7 = 1u;
 #endif
         if (useCem7 != 0u)
         {
-            uint minLq = min((uint)(minLum * (1023.0 / 196608.0) + 0.5), 1023u);
-            uint maxLq = min((uint)(maxLum * (1023.0 / 196608.0) + 0.5), 1023u);
+            uint minLq = ((minLumRaw - 688128u) * 5u + 512u) >> 10u;
+            uint maxLq = ((maxLumRaw - 688128u) * 5u + 512u) >> 10u;
             float fMinLq = (float)minLq;
             float invSpanLq = (maxLq > minLq) ? (4.0 / (float)(maxLq - minLq)) : 0.0;
             float biasLq = 0.5 - fMinLq * invSpanLq;
 
             uint4 ws = 0u;
-            uint iT = 0u, iTT = 0u;
+            uint iT = 0u, iTT = 0u, iSumLq = 0u;
             float fTLq = 0.0;
 
             [loop] for (uint bi2 = 0u; bi2 < 3u; ++bi2)
             {
                 uint4 pk = (bi2 == 0u) ? lumPk0 : ((bi2 == 1u) ? lumPk1 : lumPk2);
                 uint w28 = 0u;
-                [unroll] for (uint q = 0u; q < 4u; ++q)
+                [loop] for (uint q = 0u; q < 4u; ++q)
                 {
                     uint tri = (q == 0u) ? pk.x : ((q == 1u) ? pk.y : ((q == 2u) ? pk.z : pk.w));
                     uint l0 = tri & 1023u;
@@ -205,6 +215,7 @@ void Fast6Hdr_Only_Main_Impl(uint3 id, uint3 groupId, uint groupIdx)
                     uint rk2 = (uint)clamp(mad((float)l2, invSpanLq, biasLq), 0.0, 4.0);
                     iT  += rk0 + rk1 + rk2;
                     iTT += rk0 * rk0 + rk1 * rk1 + rk2 * rk2;
+                    iSumLq += l0 + l1 + l2;
                     fTLq += (float)l0 * (float)rk0 + (float)l1 * (float)rk1 + (float)l2 * (float)rk2;
                     w28 |= AstcPack3Quints(rk0, rk1, rk2) << (q * 7u);
                 }
@@ -217,10 +228,9 @@ void Fast6Hdr_Only_Main_Impl(uint3 id, uint3 groupId, uint groupIdx)
             float s00 = 36.0 - sT - s01;
             float sU = s00 + s01;
             float meanU = sU * (1.0 / 36.0);
-            float3 meanC = sumC * (1.0 / 36.0);
-            float meanLum = meanC.r + meanC.g + meanC.b;
-            float sTLum = fTLq * (0.25 * (196608.0 / 1023.0));
-            float covUC = sT * meanLum - sTLum;
+            float3 meanC = (float3)(sumURaw - 8257536u) * (1.0 / 36.0);
+            float meanLq = (float)iSumLq * (1.0 / 36.0);
+            float covUC = (sT * meanLq - fTLq * 0.25) * 204.8;
             float varU = 3.0 * max(s00 - sU * meanU, 0.0);
 
             float3 ref0, ref1;
@@ -229,13 +239,13 @@ void Fast6Hdr_Only_Main_Impl(uint3 id, uint3 groupId, uint groupIdx)
                 float sc = -covUC / varU;
                 float3 c1 = meanC + meanU * sc;
                 float3 c0 = c1 - sc;
-                ref1 = clamp(c1, 0.0, 65535.0);
-                ref0 = clamp(c0, 0.0, 65535.0);
+                ref1 = AddLnsHump3_6(c1);
+                ref0 = AddLnsHump3_6(c0);
             }
             else
             {
-                ref0 = min(cMinLum, cMaxLum);
-                ref1 = max(cMinLum, cMaxLum);
+                ref0 = AddLnsHump3_6(min(cMinLum, cMaxLum));
+                ref1 = AddLnsHump3_6(max(cMinLum, cMaxLum));
             }
 
             uint4 qc; uint flip;
@@ -246,7 +256,7 @@ void Fast6Hdr_Only_Main_Impl(uint3 id, uint3 groupId, uint groupIdx)
         {
             uint slot;
             _AstcQueueB.InterlockedAdd(12u, 1u, slot);
-            _AstcQueueB.Store3(32u + slot * 12u, uint3(id.x | (id.y << 16u), PackLns10_10_10_Flag(cMinLum), PackLns10_10_10_Flag(cMaxLum)));
+            _AstcQueueB.Store3(32u + slot * 12u, uint3(id.x | (id.y << 16u), PackLns10_10_10_Flag(AddLnsHump3_6(cMinLum)), PackLns10_10_10_Flag(AddLnsHump3_6(cMaxLum))));
             if ((slot & 63u) == 0u)
                 _AstcQueueB.InterlockedMax(0u, (slot >> 6u) + 1u);
         }

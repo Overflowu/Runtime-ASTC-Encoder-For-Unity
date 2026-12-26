@@ -22,6 +22,7 @@
 #define BLOCK_X 4
 #define BLOCK_Y 4
 #define ASTC_FIT_SRGB_SOURCE
+#define ASTC_FIT_CONST_ALPHA_Q6
 #define ASTC_FIT_TIERS
 #define ASTC_FIT_MEDIUM
 #define ASTC_FIT_NARROW_PLANES

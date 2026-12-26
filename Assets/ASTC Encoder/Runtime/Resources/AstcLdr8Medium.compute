@@ -645,7 +645,7 @@ void Med8Rgba_DP_Impl(uint tid)
     if (_AstcQuality == 1u)
     {
         uint dpL = (flags >> 3u) & 1u;
-        uint gateDp = (isZeroA != 0u) ? ((_AstcIsSRGB != 0u) ? 20000u : 3000u) : ((_AstcIsSRGB != 0u) ? 36000u : 3000u);
+        uint gateDp = (isZeroA != 0u) ? ((_AstcIsSRGB != 0u) ? 20000u : 250u) : ((_AstcIsSRGB != 0u) ? 36000u : 250u);
         if (aSpan != 0u || dpL == 0u || prevErr <= gateDp) return;
     }
     uint2 origin = tile * 8u;

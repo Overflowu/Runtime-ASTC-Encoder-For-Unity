@@ -1692,8 +1692,9 @@ void StatsPcaNormBbox6_Fast(
             float2 fp = saturate(_AstcSourceTex.Load(int3(min(origin + uint2(x, y), last), _AstcMipLevel)).rg).yx;
             minF = min(minF, fp); maxF = max(maxF, fp);
             sumAll += fp;
-            c00 += fp.x * fp.x; c01 += fp.x * fp.y; c11 += fp.y * fp.y;
-            uint2 pu = (uint2)floor(fp * 255.0 + 0.5);
+            float2 fp255 = fp * 255.0;
+            c00 += fp255.x * fp255.x; c01 += fp255.x * fp255.y; c11 += fp255.y * fp255.y;
+            uint2 pu = (uint2)floor(fp255 + 0.5);
             uint pk = pu.x | (pu.y << 8u);
             uint idx = y * 6u + x;
             if (idx == 0u)
@@ -1719,7 +1720,6 @@ void StatsPcaNormBbox6_Fast(
     minLA = (uint2)floor(minF * 255.0 + 0.5);
     maxLA = (uint2)floor(maxF * 255.0 + 0.5);
     sumAll *= 255.0;
-    c00 *= (255.0 * 255.0); c01 *= (255.0 * 255.0); c11 *= (255.0 * 255.0);
     maxStep = maxStepF * 255.0;
     meanAll = sumAll * (1.0 / 36.0);
     float s00 = max(0.0, c00 - sumAll.x * meanAll.x);

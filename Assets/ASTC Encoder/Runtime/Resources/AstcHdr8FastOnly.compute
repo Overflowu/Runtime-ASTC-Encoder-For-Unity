@@ -9,6 +9,19 @@
 #include "../Gpu/Shaders/AstcGpuEightHdrTile.hlsl"
 
 #if defined(F8HO_MAIN) || defined(F8HO_CEM11)
+uint3 FloatToU0Raw_8(float3 c)
+{
+    return (uint3)clamp((int3)asuint(c), 0x38000000, 0x477FE000) >> 12u;
+}
+
+float3 AddLnsHump3_8(float3 u0)
+{
+    float3 v = clamp(u0, 0.0, 65535.0);
+    float3 f = frac(v * (1.0 / 2048.0));
+    float3 hump = min(min(f * (2048.0 / 3.0) + 1.0, 129.0), 410.6 - f * 409.6);
+    return min(v + hump, 65535.0);
+}
+
 float3 FloatToLnsQuadFast3_8(float3 c)
 {
     float3 v = max(c, 3.0517578125e-5);
@@ -86,94 +99,85 @@ uint PackLns10_10_10_Flag(float3 c)
     return r | (g << 10u) | (b << 20u) | 0x80000000u;
 }
 
-void EnqueueCem11Tile(uint2 tile, uint p0, uint p1)
-{
-    uint slot;
-    _AstcQueueA.InterlockedAdd(12u, 1u, slot);
-    _AstcQueueA.Store3(32u + slot * 12u, uint3(tile.x | (tile.y << 16u), p0, p1));
-    if ((slot & 63u) == 0u)
-        _AstcQueueA.InterlockedMax(0u, (slot >> 6u) + 1u);
-}
+groupshared uint gsHdr8Q;
+groupshared uint gsHdr8B;
 
-void Fast8Hdr_Only_Main_Impl(uint3 id)
+uint Fast8Hdr_Only_Main_Core(uint3 id, out uint2 enqPay)
 {
-    if (id.x >= _AstcBlockCountX || id.y >= _AstcBlockCountY) return;
+    enqPay = 0u;
+    if (id.x >= _AstcBlockCountX || id.y >= _AstcBlockCountY) return 0u;
     uint imgMode = _AstcQueueA.Load(16u);
-    if (imgMode == 1u) return;
+    if (imgMode == 1u) return 0u;
 
     uint2 origin = id.xy * 8u;
     uint2 last = uint2(_AstcSrcWidth - 1u, _AstcSrcHeight - 1u);
 
-    float3 cMinLum = 0.0, cMaxLum = 0.0;
-    float3 sumC = 0.0;
-    float minLum = 1e30, maxLum = -1.0;
+    uint3 sumURaw = 0u, uMinLumRaw = 229376u, uMaxLumRaw = 229376u;
+    uint minLumRaw = 0xFFFFFFFFu, maxLumRaw = 0u;
 #if defined(F8H_RGBA)
     float minA = 1.0;
 #endif
     uint4 lumPk0 = 0u, lumPk1 = 0u, lumPk2 = 0u;
 
-    // 6x6 grid across 8x8 tile at exact MapGridCoord8H(g, 6) = {0, 1, 3, 4, 6, 7} (sy = bi * 3 + r)
-    [loop] for (uint bi = 0u; bi < 3u; ++bi)
+    // Lean [loop] + integer FloatToU0Raw_8 on 6x6 grid {0, 1, 3, 4, 6, 7} (matches AstcHdr6FastOnly speed!)
+    [loop] for (uint gy = 0u; gy < 6u; ++gy)
     {
-        uint4 pk = 0u;
-        [unroll] for (uint r = 0u; r < 2u; ++r)
+        uint sy = (gy == 0u) ? 0u : ((gy == 1u) ? 1u : ((gy == 2u) ? 3u : ((gy == 3u) ? 4u : ((gy == 4u) ? 6u : 7u))));
+        uint py = min(origin.y + sy, last.y);
+        uint tri0 = 0u, tri1 = 0u;
+        [loop] for (uint gx = 0u; gx < 6u; ++gx)
         {
-            uint py = min(origin.y + bi * 3u + r, last.y);
-            uint tri0 = 0u, tri1 = 0u;
-            [unroll] for (uint t = 0u; t < 2u; ++t)
-            {
-                uint col0 = t * 3u;
-                uint tri = 0u;
-                [unroll] for (uint k = 0u; k < 3u; ++k)
-                {
-                    uint gx = col0 + k;
-                    uint sx = (gx == 0u) ? 0u : ((gx == 1u) ? 1u : ((gx == 2u) ? 3u : ((gx == 3u) ? 4u : ((gx == 4u) ? 6u : 7u))));
-                    uint px = min(origin.x + sx, last.x);
-                    float4 raw = _AstcSourceTex.Load(int3(px, py, (int)_AstcMipLevel));
-                    float3 lns = FloatToLnsQuadFast3_8(raw.rgb);
-                    float lum = lns.r + lns.g + lns.b;
-                    sumC += lns;
-                    if (lum < minLum) { minLum = lum; cMinLum = lns; }
-                    if (lum > maxLum) { maxLum = lum; cMaxLum = lns; }
+            uint sx = (gx == 0u) ? 0u : ((gx == 1u) ? 1u : ((gx == 2u) ? 3u : ((gx == 3u) ? 4u : ((gx == 4u) ? 6u : 7u))));
+            uint px = min(origin.x + sx, last.x);
+            float4 raw = _AstcSourceTex.Load(int3(px, py, (int)_AstcMipLevel));
+            uint3 uRaw = FloatToU0Raw_8(raw.rgb);
+            uint lumRaw = uRaw.r + uRaw.g + uRaw.b;
+            sumURaw += uRaw;
+            if (lumRaw < minLumRaw) { minLumRaw = lumRaw; uMinLumRaw = uRaw; }
+            if (lumRaw > maxLumRaw) { maxLumRaw = lumRaw; uMaxLumRaw = uRaw; }
 #if defined(F8H_RGBA)
-                    minA = min(minA, raw.a);
+            minA = min(minA, raw.a);
 #endif
-                    uint lq = (uint)(lum * (1023.0 / 196608.0) + 0.5);
-                    tri |= lq << (k * 10u);
-                }
-                if (t == 0u) tri0 = tri; else tri1 = tri;
-            }
-            if (r == 0u) { pk.x = tri0; pk.y = tri1; } else { pk.z = tri0; pk.w = tri1; }
+            uint lq = ((lumRaw - 688128u) * 5u + 512u) >> 10u;
+            if (gx < 3u) tri0 |= lq << (gx * 10u);
+            else         tri1 |= lq << ((gx - 3u) * 10u);
         }
-        if (bi == 0u) lumPk0 = pk; else if (bi == 1u) lumPk1 = pk; else lumPk2 = pk;
+        if (gy == 0u)      { lumPk0.x = tri0; lumPk0.y = tri1; }
+        else if (gy == 1u) { lumPk0.z = tri0; lumPk0.w = tri1; }
+        else if (gy == 2u) { lumPk1.x = tri0; lumPk1.y = tri1; }
+        else if (gy == 3u) { lumPk1.z = tri0; lumPk1.w = tri1; }
+        else if (gy == 4u) { lumPk2.x = tri0; lumPk2.y = tri1; }
+        else               { lumPk2.z = tri0; lumPk2.w = tri1; }
     }
 
+    float3 cMinLum = (float3)(uMinLumRaw - 229376u);
+    float3 cMaxLum = (float3)(uMaxLumRaw - 229376u);
     float3 lumDir = cMaxLum - cMinLum;
     float3 lumPerp = lumDir - dot(lumDir, 1.0 / 3.0);
 #if defined(F8H_RGBA)
-    uint useCem7 = (minA >= 0.999 && ((maxLum - minLum) <= 600.0 || dot(lumPerp, lumPerp) <= 0.30 * dot(lumDir, lumDir))) ? 1u : 0u;
-    if (useCem7 == 0u && minA >= 0.999 && _AstcQueueA.Load(16u) == 2u) useCem7 = 1u;
+    uint useCem7 = (minA >= 0.999 && ((maxLumRaw - minLumRaw) <= 600u || dot(lumPerp, lumPerp) <= 0.30 * dot(lumDir, lumDir))) ? 1u : 0u;
+    if (useCem7 == 0u && minA >= 0.999 && imgMode == 2u) useCem7 = 1u;
 #else
-    uint useCem7 = (((maxLum - minLum) <= 600.0 || dot(lumPerp, lumPerp) <= 0.30 * dot(lumDir, lumDir))) ? 1u : 0u;
-    if (useCem7 == 0u && _AstcQueueA.Load(16u) == 2u) useCem7 = 1u;
+    uint useCem7 = (((maxLumRaw - minLumRaw) <= 600u || dot(lumPerp, lumPerp) <= 0.30 * dot(lumDir, lumDir))) ? 1u : 0u;
+    if (useCem7 == 0u && imgMode == 2u) useCem7 = 1u;
 #endif
     if (useCem7 != 0u)
     {
-        uint minLq = min((uint)(minLum * (1023.0 / 196608.0) + 0.5), 1023u);
-        uint maxLq = min((uint)(maxLum * (1023.0 / 196608.0) + 0.5), 1023u);
+        uint minLq = ((minLumRaw - 688128u) * 5u + 512u) >> 10u;
+        uint maxLq = ((maxLumRaw - 688128u) * 5u + 512u) >> 10u;
         float fMinLq = (float)minLq;
         float invSpanLq = (maxLq > minLq) ? (4.0 / (float)(maxLq - minLq)) : 0.0;
         float biasLq = 0.5 - fMinLq * invSpanLq;
 
         uint4 ws = 0u;
-        uint iT = 0u, iTT = 0u;
+        uint iT = 0u, iTT = 0u, iSumLq = 0u;
         float fTLq = 0.0;
 
         [loop] for (uint bi2 = 0u; bi2 < 3u; ++bi2)
         {
             uint4 pk = (bi2 == 0u) ? lumPk0 : ((bi2 == 1u) ? lumPk1 : lumPk2);
             uint w28 = 0u;
-            [unroll] for (uint q = 0u; q < 4u; ++q)
+            [loop] for (uint q = 0u; q < 4u; ++q)
             {
                 uint tri = (q == 0u) ? pk.x : ((q == 1u) ? pk.y : ((q == 2u) ? pk.z : pk.w));
                 uint l0 = tri & 1023u;
@@ -184,6 +188,7 @@ void Fast8Hdr_Only_Main_Impl(uint3 id)
                 uint rk2 = (uint)clamp(mad((float)l2, invSpanLq, biasLq), 0.0, 4.0);
                 iT  += rk0 + rk1 + rk2;
                 iTT += rk0 * rk0 + rk1 * rk1 + rk2 * rk2;
+                iSumLq += l0 + l1 + l2;
                 fTLq += (float)l0 * (float)rk0 + (float)l1 * (float)rk1 + (float)l2 * (float)rk2;
                 w28 |= AstcPack3Quints(rk0, rk1, rk2) << (q * 7u);
             }
@@ -196,10 +201,9 @@ void Fast8Hdr_Only_Main_Impl(uint3 id)
         float s00 = 36.0 - sT - s01;
         float sU = s00 + s01;
         float meanU = sU * (1.0 / 36.0);
-        float3 meanC = sumC * (1.0 / 36.0);
-        float meanLum = meanC.r + meanC.g + meanC.b;
-        float sTLum = fTLq * (0.25 * (196608.0 / 1023.0));
-        float covUC = sT * meanLum - sTLum;
+        float3 meanC = (float3)(sumURaw - 8257536u) * (1.0 / 36.0);
+        float meanLq = (float)iSumLq * (1.0 / 36.0);
+        float covUC = (sT * meanLq - fTLq * 0.25) * 204.8;
         float varU = 3.0 * max(s00 - sU * meanU, 0.0);
 
         float3 ref0, ref1;
@@ -208,36 +212,58 @@ void Fast8Hdr_Only_Main_Impl(uint3 id)
             float sc = -covUC / varU;
             float3 c1 = meanC + meanU * sc;
             float3 c0 = c1 - sc;
-            ref1 = clamp(c1, 0.0, 65535.0);
-            ref0 = clamp(c0, 0.0, 65535.0);
+            ref1 = AddLnsHump3_8(c1);
+            ref0 = AddLnsHump3_8(c0);
         }
         else
         {
-            ref0 = min(cMinLum, cMaxLum);
-            ref1 = max(cMinLum, cMaxLum);
+            ref0 = AddLnsHump3_8(min(cMinLum, cMaxLum));
+            ref1 = AddLnsHump3_8(max(cMinLum, cMaxLum));
         }
 
         uint4 qc; uint flip;
         EncodeHdrCem7_Q96_CodeOnly(ref0, ref1, qc, flip);
         _AstcDestTex[id.xy] = Finalize1P_HdrCem7_Q96(0x118u, qc, ws);
+        return 0u;
     }
-    else
+    enqPay = uint2(PackLns10_10_10_Flag(AddLnsHump3_8(cMinLum)), PackLns10_10_10_Flag(AddLnsHump3_8(cMaxLum)));
+    return 1u;
+}
+
+void Fast8Hdr_Only_Main_Entry(uint3 id, uint gIdx)
+{
+    if (gIdx == 0u) gsHdr8Q = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    uint2 pay;
+    uint enq = Fast8Hdr_Only_Main_Core(id, pay);
+    uint loc = 0u;
+    if (enq != 0u) InterlockedAdd(gsHdr8Q, 1u, loc);
+    GroupMemoryBarrierWithGroupSync();
+    if (gIdx == 0u && gsHdr8Q != 0u)
     {
-        EnqueueCem11Tile(id.xy, PackLns10_10_10_Flag(cMinLum), PackLns10_10_10_Flag(cMaxLum));
+        uint baseS, ign;
+        _AstcQueueA.InterlockedAdd(12u, gsHdr8Q, baseS);
+        _AstcQueueA.InterlockedMax(0u, (baseS + gsHdr8Q + 63u) >> 6u, ign);
+        gsHdr8B = baseS;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (enq != 0u)
+    {
+        _AstcQueueA.Store3(32u + (gsHdr8B + loc) * 12u, uint3(id.x | (id.y << 16u), pay.x, pay.y));
     }
 }
 
 #if defined(F8H_RGBA)
 [numthreads(8, 8, 1)]
-void Fast8Hdr_Only_Main_Rgba(uint3 id : SV_DispatchThreadID)
+void Fast8Hdr_Only_Main_Rgba(uint3 id : SV_DispatchThreadID, uint gIdx : SV_GroupIndex)
 {
-    Fast8Hdr_Only_Main_Impl(id);
+    Fast8Hdr_Only_Main_Entry(id, gIdx);
 }
 #else
 [numthreads(8, 8, 1)]
-void Fast8Hdr_Only_Main_Rgb(uint3 id : SV_DispatchThreadID)
+void Fast8Hdr_Only_Main_Rgb(uint3 id : SV_DispatchThreadID, uint gIdx : SV_GroupIndex)
 {
-    Fast8Hdr_Only_Main_Impl(id);
+    Fast8Hdr_Only_Main_Entry(id, gIdx);
 }
 #endif
 #endif
@@ -362,7 +388,7 @@ void Fast8Hdr_Only_Cem11_Impl(uint3 id)
         StoreBits2H(pr2, 35u, rk);
         iT += rk; iTT += rk * rk; sC += dc; sTC += dc * (float)rk;
 
-        [unroll] for (uint si = 0u; si < 4u; ++si)
+        [loop] for (uint si = 0u; si < 4u; ++si)
         {
             uint ox = (is42 != 0u) ? (((si & 1u) != 0u) ? 5u : 2u) : (((si & 1u) != 0u) ? 7u : 0u);
             uint oy = (is42 != 0u) ? (((si & 2u) != 0u) ? 7u : 0u) : (((si & 2u) != 0u) ? 5u : 2u);
@@ -415,7 +441,7 @@ void Fast8Hdr_Only_Cem11_Impl(uint3 id)
             uint sy = (yi == 0u) ? 0u : ((yi == 1u) ? 2u : ((yi == 2u) ? 5u : 7u));
             uint py = min(origin.y + sy, last.y);
             uint row12 = 0u;
-            [unroll] for (uint xi = 0u; xi < 4u; ++xi)
+            [loop] for (uint xi = 0u; xi < 4u; ++xi)
             {
                 uint px = (xi == 0u) ? px0 : ((xi == 1u) ? px1 : ((xi == 2u) ? px2 : px3));
                 float4 raw = _AstcSourceTex.Load(int3(px, py, (int)_AstcMipLevel));
@@ -462,7 +488,7 @@ void Fast8Hdr_Only_Cem11_Impl(uint3 id)
         {
             uint sy = (gyi == 0u) ? 0u : ((gyi == 1u) ? 2u : ((gyi == 2u) ? 5u : 7u));
             uint py = min(origin.y + sy, last.y);
-            [unroll] for (uint gxi = 0u; gxi < 4u; ++gxi)
+            [loop] for (uint gxi = 0u; gxi < 4u; ++gxi)
             {
                 uint sx = (gxi == 0u) ? 0u : ((gxi == 1u) ? 2u : ((gxi == 2u) ? 5u : 7u));
                 uint px = min(origin.x + sx, last.x);
